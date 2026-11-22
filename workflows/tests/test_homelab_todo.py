@@ -1,0 +1,153 @@
+"""/todo and /shop: add to and list Home Assistant to-do lists. Synthetic data only."""
+
+import json
+
+import httpx
+import pytest
+
+from errors import UpstreamError
+from homelab import sources, todo
+from homelab.config import HomelabConfig
+
+TOKEN = "ha-secret-token"
+CFG = HomelabConfig.from_block(
+    {"home_assistant": {"url": "http://192.0.2.5:8123", "token": TOKEN}}
+)
+
+
+# ─── Pure: list config and item text ────────────────────────────────
+
+
+def test_parse_todo_lists_accepts_known_words():
+    assert todo.parse_todo_lists(
+        {"todo": "todo.todo", "shop": "todo.shopping_list"}
+    ) == (("shop", "todo.shopping_list"), ("todo", "todo.todo"))
+
+
+def test_parse_todo_lists_none_is_empty():
+    assert todo.parse_todo_lists(None) == ()
+
+
+@pytest.mark.parametrize(
+    "raw, match",
+    [
+        (["todo.todo"], "mapping"),
+        ({"chores": "todo.todo"}, "unknown list words"),
+        ({"todo": "light.lamp"}, "todo entity"),
+        ({"todo": "todo.*"}, "todo entity"),
+        ({"todo": 5}, "todo entity"),
+    ],
+)
+def test_parse_todo_lists_rejects_bad_values(raw, match):
+    with pytest.raises(ValueError, match=match):
+        todo.parse_todo_lists(raw)
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("  buy milk  ", "buy milk"),
+        ("call   the\tdentist", "call the dentist"),
+        ("bad\x00char", "badchar"),
+        ("Café ☕", "Café ☕"),
+        ("", None),
+        ("   ", None),
+        ("x" * (todo.ITEM_MAX + 1), None),
+    ],
+)
+def test_clean_item(raw, expected):
+    assert todo.clean_item(raw) == expected
+
+
+def test_render_items_escapes_and_counts():
+    text = todo.render_items("Todo", ["buy *milk*", "fix [link](http://e.example)"])
+    assert text.startswith("Todo (2 open)")
+    assert "\\*milk\\*" in text
+    assert "\\[link]" in text
+
+
+def test_render_items_empty():
+    assert todo.render_items("Shopping", []) == "Shopping: nothing open."
+
+
+# ─── Local file key ─────────────────────────────────────────────────
+
+
+def test_local_file_sets_todo_lists(tmp_path):
+    path = tmp_path / "ha-local.yaml"
+    path.write_text(
+        "ignore_entities: [sensor.dead]\n"
+        "todo_lists: {todo: todo.todo, shop: todo.shopping_list}\n"
+    )
+    cfg = HomelabConfig.from_block({"home_assistant": {"local_file": str(path)}})
+    assert cfg.local_error == ""
+    assert dict(cfg.todo_lists) == {"todo": "todo.todo", "shop": "todo.shopping_list"}
+    assert cfg.watch.ignore_entities == ("sensor.dead",)
+
+
+def test_bad_todo_lists_drops_the_file_without_echoing_it(tmp_path):
+    path = tmp_path / "ha-local.yaml"
+    path.write_text("todo_lists: {todo: light.secret_lamp}\n")
+    cfg = HomelabConfig.from_block({"home_assistant": {"local_file": str(path)}})
+    assert "todo_lists" in cfg.local_error
+    assert "secret_lamp" not in cfg.local_error
+    assert cfg.todo_lists == ()
+
+
+# ─── HA calls ───────────────────────────────────────────────────────
+
+
+def _transport(routes, seen):
+    def handler(request):
+        seen.append(request)
+        status, body = routes[request.url.path]
+        return httpx.Response(status, json=body)
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_add_todo_item_posts_item_text():
+    seen = []
+    t = _transport({"/api/services/todo/add_item": (200, [])}, seen)
+    await sources.add_todo_item(CFG, "todo.todo", "buy milk", transport=t)
+    assert json.loads(seen[0].content) == {"entity_id": "todo.todo", "item": "buy milk"}
+    assert seen[0].headers["authorization"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.asyncio
+async def test_fetch_todo_items_reads_open_summaries():
+    seen = []
+    body = {
+        "changed_states": [],
+        "service_response": {
+            "todo.todo": {
+                "items": [
+                    {"summary": "a", "uid": "1", "status": "needs_action"},
+                    {"summary": "b", "uid": "2", "status": "needs_action"},
+                ]
+            }
+        },
+    }
+    t = _transport({"/api/services/todo/get_items": (200, body)}, seen)
+    assert await sources.fetch_todo_items(CFG, "todo.todo", transport=t) == ["a", "b"]
+    assert "return_response" in str(seen[0].url)
+    assert json.loads(seen[0].content) == {
+        "entity_id": "todo.todo",
+        "status": "needs_action",
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_todo_items_wrong_shape_raises():
+    t = _transport({"/api/services/todo/get_items": (200, {"nope": 1})}, [])
+    with pytest.raises(UpstreamError, match="shape"):
+        await sources.fetch_todo_items(CFG, "todo.todo", transport=t)
+
+
+@pytest.mark.asyncio
+async def test_add_todo_failure_raises_without_token():
+    t = _transport({"/api/services/todo/add_item": (500, "boom")}, [])
+    with pytest.raises(UpstreamError, match="500") as exc:
+        await sources.add_todo_item(CFG, "todo.todo", "x", transport=t)
+    assert TOKEN not in str(exc.value)

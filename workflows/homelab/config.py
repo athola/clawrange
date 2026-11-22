@@ -17,6 +17,7 @@ import yaml
 
 from .actions import ActionRule, parse_rules
 from .models import WatchConfig
+from .todo import parse_todo_lists
 
 DEFAULT_KUMA_SLUG = "home"
 
@@ -43,7 +44,7 @@ def _str_list(value: Any) -> tuple[str, ...]:
     return tuple(x for x in value if isinstance(x, str) and x)
 
 
-LOCAL_KEYS = frozenset({"ignore_entities", "actions", "kev_reviewed"})
+LOCAL_KEYS = frozenset({"ignore_entities", "actions", "kev_reviewed", "todo_lists"})
 _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}", re.IGNORECASE | re.ASCII)
 
 
@@ -52,6 +53,7 @@ class _Local:
     ignores: tuple[str, ...] = ()
     rules: tuple[ActionRule, ...] = ()
     kev_reviewed: frozenset[str] = frozenset()
+    todo_lists: tuple[tuple[str, str], ...] = ()
     error: str = ""
 
 
@@ -99,7 +101,12 @@ def _read_local(path: str) -> _Local:
         or not all(isinstance(x, str) and _CVE.fullmatch(x) for x in reviewed)
     ):
         return _Local(error="local_file kev_reviewed must be a list of CVE ids")
+    try:
+        todo_lists = parse_todo_lists(data.get("todo_lists"))
+    except ValueError as exc:
+        return _Local(error=f"local_file {exc}")
     return _Local(
+        todo_lists=todo_lists,
         ignores=_str_list(ignore),
         rules=rules,
         kev_reviewed=frozenset(x.upper() for x in reviewed or ()),
@@ -121,6 +128,8 @@ class HomelabConfig:
     incomplete: frozenset[str] = frozenset()
     # Why home_assistant.local_file was discarded ("" when fine or unset).
     local_error: str = ""
+    # (chat word, todo entity id) pairs, from local_file only.
+    todo_lists: tuple[tuple[str, str], ...] = ()
 
     @property
     def configured(self) -> frozenset[str]:
@@ -181,6 +190,7 @@ class HomelabConfig:
             rules=rules + local.rules,
             incomplete=frozenset(incomplete),
             local_error=local.error,
+            todo_lists=local.todo_lists,
         )
 
     @classmethod

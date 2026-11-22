@@ -129,22 +129,67 @@ async def call_ha_service(
     service: str,
     entity_id: str,
     *,
+    data: dict[str, Any] | None = None,
+    return_response: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
-) -> None:
-    """Call one HA service on one entity. Raises UpstreamError on failure."""
+) -> Any:
+    """Call one HA service on one entity. Raises UpstreamError on failure.
+
+    ``data`` adds service fields beside ``entity_id``. With
+    ``return_response`` the service's response body is parsed and returned;
+    otherwise the result is None.
+    """
     url = (
         f"{cfg.ha_url}/api/services/{quote(domain, safe='')}/{quote(service, safe='')}"
     )
+    if return_response:
+        url += "?return_response"
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {cfg.ha_token}"},
-                json={"entity_id": entity_id},
+                json={"entity_id": entity_id, **(data or {})},
             )
             resp.raise_for_status()
-    except httpx.HTTPError as exc:
+            return resp.json() if return_response else None
+    except (httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise UpstreamError(_reason(exc)) from None
+
+
+async def add_todo_item(
+    cfg: HomelabConfig,
+    entity_id: str,
+    item: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    await call_ha_service(
+        cfg, "todo", "add_item", entity_id, data={"item": item}, transport=transport
+    )
+
+
+async def fetch_todo_items(
+    cfg: HomelabConfig,
+    entity_id: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[str]:
+    """Summaries of the open items on one to-do list, in list order."""
+    body = await call_ha_service(
+        cfg,
+        "todo",
+        "get_items",
+        entity_id,
+        data={"status": "needs_action"},
+        return_response=True,
+        transport=transport,
+    )
+    try:
+        items = body["service_response"][entity_id]["items"]
+        return [i["summary"] for i in items if isinstance(i.get("summary"), str)]
+    except (KeyError, TypeError, AttributeError):
+        raise UpstreamError("unexpected response shape") from None
 
 
 # ─── Uptime Kuma ────────────────────────────────────────────────────

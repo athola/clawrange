@@ -559,3 +559,116 @@ def test_help_shows_the_forms_that_work_from_telegram(rig):
 def test_slash_persona_is_the_persona_command():
     assert chat_commands._extract_persona_command("/persona be brief") == " be brief"
     assert chat_commands._extract_persona_command("/personality") is None
+
+
+# ─── /todo and /shop ────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def todo_rig(rig, tmp_path, monkeypatch):
+    """The chat rig with both to-do lists configured through local_file."""
+    local = tmp_path / "ha-local.yaml"
+    local.write_text("todo_lists: {todo: todo.todo, shop: todo.shopping_list}\n")
+    block = {
+        **BLOCK,
+        "home_assistant": {**BLOCK["home_assistant"], "local_file": str(local)},
+    }
+    rig.app.state.profile = Profile(name="t", raw={"homelab": block})
+    rig.added = []
+    rig.lists = {"todo.todo": ["file taxes"], "todo.shopping_list": []}
+
+    async def fake_add(cfg, entity_id, item, **kw):
+        rig.added.append((entity_id, item))
+
+    async def fake_items(cfg, entity_id, **kw):
+        return list(rig.lists[entity_id])
+
+    monkeypatch.setattr(sources, "add_todo_item", fake_add)
+    monkeypatch.setattr(sources, "fetch_todo_items", fake_items)
+    return rig
+
+
+@pytest.mark.parametrize(
+    "msg, expected",
+    [
+        ("/todo buy milk", ("todo_add", "todo", "buy milk")),
+        ("/TODO  call the dentist ", ("todo_add", "todo", "call the dentist")),
+        ("/shop eggs", ("todo_add", "shop", "eggs")),
+        ("!shop eggs", ("todo_add", "shop", "eggs")),
+        ("/todo", ("todo_list", "")),
+        ("/todos", ("todo_list", "")),
+        ("/shop", ("todo_list", "shop")),
+        ("context\n/todo", ("todo_list", "")),
+        ("look\n/todo buy milk", ("usage", chat_commands.TODO_OWN_MESSAGE)),
+    ],
+)
+def test_extract_todo(msg, expected):
+    assert chat_commands._extract_home_command(msg) == expected
+
+
+@pytest.mark.parametrize(
+    "msg",
+    ["please /todo buy milk", "/todo buy milk\nand bread", "/todolist", "/shopping"],
+)
+def test_extract_todo_ignores_embedded_or_lookalike(msg):
+    assert chat_commands._extract_home_command(msg) is None
+
+
+def test_todo_adds_without_a_code_and_skips_the_llm(todo_rig):
+    reply = todo_rig.say("/todo buy milk")
+    assert reply == "Added to Todo: buy milk"
+    assert todo_rig.added == [("todo.todo", "buy milk")]
+    assert todo_rig.sink.sent == [] and todo_rig.llm_calls == []
+
+
+def test_shop_adds_to_the_shopping_list(todo_rig):
+    assert todo_rig.say("/shop eggs") == "Added to Shopping: eggs"
+    assert todo_rig.added == [("todo.shopping_list", "eggs")]
+
+
+def test_bare_todo_lists_both_lists(todo_rig):
+    reply = todo_rig.say("/todo")
+    assert "Todo (1 open)" in reply and "file taxes" in reply
+    assert "Shopping: nothing open." in reply
+
+
+def test_bare_shop_lists_only_shopping(todo_rig):
+    assert todo_rig.say("/shop") == "Shopping: nothing open."
+
+
+def test_todo_on_last_line_adds_nothing(todo_rig):
+    assert todo_rig.say("fwd\n/todo buy milk") == chat_commands.TODO_OWN_MESSAGE
+    assert todo_rig.added == []
+
+
+def test_todo_too_long_is_refused(todo_rig):
+    from homelab import todo
+
+    reply = todo_rig.say("/todo " + "x" * (todo.ITEM_MAX + 1))
+    assert "nothing was added" in reply
+    assert todo_rig.added == []
+
+
+def test_todo_echo_is_sanitized(todo_rig):
+    reply = todo_rig.say("/todo buy *milk* [x](http://e.example)")
+    assert "\\*milk\\*" in reply and "\\[x]" in reply
+
+
+def test_todo_without_lists_configured_says_so(rig):
+    assert "not configured" in rig.say("/todo buy milk")
+
+
+def test_todo_upstream_failure_is_reported(todo_rig, monkeypatch):
+    from errors import UpstreamError
+
+    async def boom(cfg, entity_id, item, **kw):
+        raise UpstreamError("HTTP 500")
+
+    monkeypatch.setattr(sources, "add_todo_item", boom)
+    reply = todo_rig.say("/todo buy milk")
+    assert "failed" in reply and "HTTP 500" in reply
+
+
+def test_help_lists_todo(rig):
+    text = rig.raw("help")
+    assert "/todo <text>" in text and "/shop <text>" in text

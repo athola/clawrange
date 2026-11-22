@@ -209,8 +209,8 @@ checkout.
    recreate workflows once (`docker compose up -d --no-deps workflows`).
    After that the watch and the chat commands re-read the file on every
    use. The file may hold only `ignore_entities` and `actions`, which are
-   added to the profile's lists and checked by the same rules, and
-   `kev_reviewed`, a list of CVE ids you have checked against the running
+   added to the profile's lists and checked by the same rules,
+   `todo_lists` (step 8), and `kev_reviewed`, a list of CVE ids you have checked against the running
    RouterOS (they are counted, not listed, and never alert; re-check them
    after a downgrade):
 
@@ -236,6 +236,30 @@ checkout.
    Send `/home do light.turn_on light.<entity_id>`. A code arrives as its own
    message. Reply `/home confirm <code>` within 120 s. With a non-admin HA
    user, try one allowed action once to confirm HA permits the call.
+
+8. **Optional: add to-do items from Telegram.** Map the two fixed chat words
+   to HA `todo.*` entities in `ha-local.yaml`:
+
+   ```yaml
+   todo_lists:
+     todo: todo.<your_todo_list>     # e.g. a Local To-do list named "Todo"
+     shop: todo.shopping_list        # the Shopping list integration
+   ```
+
+   Only the words `todo` and `shop` are accepted, and each value must be one
+   `todo.*` entity id. Upgrade clawrange before you add the key: an older
+   build rejects the unknown key and drops the whole file, including
+   `ignore_entities`. Then send:
+
+   - `/todo <text>` or `/shop <text>`: adds one item. No code is needed,
+     because it only appends text that anyone can delete in HA. Like
+     `/home do`, it must be the whole message.
+   - `/todo` (or `/todos`): the open items on both lists. `/shop` shows the
+     Shopping list only.
+
+   The non-admin HA user can call `todo.add_item` and `todo.get_items`
+   without extra permissions. Item text is escaped in every reply, and
+   those replies never reach the LLM.
 
 ## Rollback
 

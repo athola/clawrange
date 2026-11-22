@@ -17,7 +17,7 @@ from typing import Any
 import telegram
 from errors import UpstreamError
 
-from . import findings, sources
+from . import findings, sources, todo
 from .actions import PendingActions, authorize
 from .config import HomelabConfig
 from .models import SOURCES, Observation, WatchState
@@ -449,3 +449,49 @@ async def confirm_action(
     except UpstreamError as exc:
         return f"Home Assistant call failed: {safe_label(str(exc), 80)}."
     return f"Done: {safe_label(service)} on {safe_label(entity_id)}."
+
+
+# ─── /todo and /shop ────────────────────────────────────────────────
+
+TODO_NOT_CONFIGURED = (
+    "To-do lists are not configured (todo_lists in the homelab local_file)."
+)
+
+
+async def add_todo(cfg: HomelabConfig, word: str, text: str) -> str:
+    """Add one chat message's item(s) to the list named by ``word``."""
+    lists = dict(cfg.todo_lists)
+    if "ha" not in cfg.configured or word not in lists:
+        return TODO_NOT_CONFIGURED
+    label = todo.LIST_LABELS[word]
+    cleaned = [todo.clean_item(raw) for raw in todo.split_items(word, text)]
+    items = [item for item in cleaned if item is not None]
+    if not items or len(items) != len(cleaned):
+        return f"Each item needs 1 to {todo.ITEM_MAX} characters; nothing was added."
+    added: list[str] = []
+    for item in items:
+        try:
+            await sources.add_todo_item(cfg, lists[word], item)
+        except UpstreamError as exc:
+            done = f" after adding {len(added)}" if added else ""
+            return f"Adding to {label} failed{done}: {safe_label(str(exc), 80)}."
+        added.append(item)
+    return f"Added to {label}: " + "; ".join(safe_label(i, 80) for i in added)
+
+
+async def list_todos(cfg: HomelabConfig, word: str = "") -> str:
+    """Open items on one list, or on every configured list when ``word`` is ""."""
+    lists = dict(cfg.todo_lists)
+    if "ha" not in cfg.configured or not lists or (word and word not in lists):
+        return TODO_NOT_CONFIGURED
+    words = [word] if word else [w for w in todo.LIST_LABELS if w in lists]
+    parts = []
+    for w in words:
+        label = todo.LIST_LABELS[w]
+        try:
+            items = await sources.fetch_todo_items(cfg, lists[w])
+        except UpstreamError as exc:
+            parts.append(f"{label}: could not read ({safe_label(str(exc), 60)}).")
+            continue
+        parts.append(todo.render_items(label, items))
+    return "\n\n".join(parts)
