@@ -43,7 +43,10 @@ def _str_list(value: Any) -> tuple[str, ...]:
     return tuple(x for x in value if isinstance(x, str) and x)
 
 
-LOCAL_KEYS = frozenset({"ignore_entities", "actions", "kev_reviewed"})
+LOCAL_KEYS = frozenset(
+    {"ignore_entities", "actions", "kev_reviewed", "attention_entity"}
+)
+_ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+", re.ASCII)
 _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}", re.IGNORECASE | re.ASCII)
 
 
@@ -52,6 +55,7 @@ class _Local:
     ignores: tuple[str, ...] = ()
     rules: tuple[ActionRule, ...] = ()
     kev_reviewed: frozenset[str] = frozenset()
+    attention_entity: str = ""
     error: str = ""
 
 
@@ -99,10 +103,16 @@ def _read_local(path: str) -> _Local:
         or not all(isinstance(x, str) and _CVE.fullmatch(x) for x in reviewed)
     ):
         return _Local(error="local_file kev_reviewed must be a list of CVE ids")
+    attention = data.get("attention_entity")
+    if attention is not None and (
+        not isinstance(attention, str) or not _ENTITY_ID.fullmatch(attention)
+    ):
+        return _Local(error="local_file attention_entity must be one entity id")
     return _Local(
         ignores=_str_list(ignore),
         rules=rules,
         kev_reviewed=frozenset(x.upper() for x in reviewed or ()),
+        attention_entity=attention or "",
     )
 
 
@@ -152,6 +162,7 @@ class HomelabConfig:
             flood_threshold=_int(ha.get("flood_threshold"), defaults.flood_threshold),
             ignore_entities=ignore_entities + local.ignores,
             kev_reviewed=local.kev_reviewed,
+            attention_entity=local.attention_entity,
             census_max_age_hours=_int(
                 census.get("max_age_hours"), defaults.census_max_age_hours
             ),

@@ -7,7 +7,14 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-from .models import Device, EntityState, KevEntry, Monitor
+from .models import (
+    ATTENTION_LEVELS,
+    AttentionItem,
+    Device,
+    EntityState,
+    KevEntry,
+    Monitor,
+)
 
 # ─── RouterOS CLI tables ────────────────────────────────────────────
 
@@ -236,6 +243,25 @@ def _parse_time(value: Any) -> datetime | None:
 parse_time = _parse_time
 
 
+ATTENTION_CAP = 20
+
+
+def _attention_items(raw: Any) -> tuple[AttentionItem, ...]:
+    """Keep only {text: str, level: urgent|warn|info} items, at most 20."""
+    if not isinstance(raw, list):
+        return ()
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text, level = item.get("text"), item.get("level")
+        if isinstance(text, str) and text and level in ATTENTION_LEVELS:
+            out.append(AttentionItem(text, level))
+        if len(out) == ATTENTION_CAP:
+            break
+    return tuple(out)
+
+
 def entities_from_states(states: Any) -> tuple[EntityState, ...]:
     """Home Assistant ``/api/states`` payload to entity states."""
     if not isinstance(states, list):
@@ -259,6 +285,7 @@ def entities_from_states(states: Any) -> tuple[EntityState, ...]:
                 device_class=device_class if isinstance(device_class, str) else None,
                 unit=unit if isinstance(unit, str) else None,
                 last_changed=_parse_time(item.get("last_changed")),
+                items=_attention_items(attrs.get("items")),
             )
         )
     return tuple(out)

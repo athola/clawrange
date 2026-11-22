@@ -14,5 +14,8 @@ in it except this README is gitignored.
   `homelab.home_assistant`), both added to the profile's lists, and
   `kev_reviewed`: CVE ids you have checked against the running RouterOS,
   which the report and `/net` count without listing and which never alert.
+  Optionally `attention_entity`: an HA sensor whose `items` attribute lists
+  `{text, level}` items, shown under "Needs attention" in `/home` and the
+  daily report.
   A file that is missing or invalid is ignored as a whole: none of its
   actions are allowed, and `/healthz/homelab` reports `ha_local_file`.

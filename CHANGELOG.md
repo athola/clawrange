@@ -8,6 +8,14 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ## [Unreleased]
 
+### Added
+
+- **Homelab: the house's own "needs attention" list.** Set
+  `attention_entity` in `config/homelab/ha-local.yaml` to an HA sensor
+  whose `items` attribute lists `{text, level}` items. `/home` and the
+  daily report then show them, with urgent items marked. They are
+  report-only, and a missing or unavailable sensor reads as an outage.
+
 ## [0.2.0] - 2026-11-21
 
 The first entry. It summarises the work since `v0.1.0` by theme rather
