@@ -672,3 +672,35 @@ def test_todo_upstream_failure_is_reported(todo_rig, monkeypatch):
 def test_help_lists_todo(rig):
     text = rig.raw("help")
     assert "/todo <text>" in text and "/shop <text>" in text
+
+
+# OpenClaw 2026.11 labels its context block "Conversation info: ⟦openclaw:ctx⟧"
+# instead of "... (untrusted metadata):". Seen live on 2026-11-22.
+CTX_PREFIX = (
+    "Conversation info: ⟦openclaw:ctx⟧\n"
+    '```json\n{"sender":{"id":"gateway-owner"}}\n```\n\n'
+)
+
+
+def test_ctx_prefix_is_stripped_from_the_last_user_message():
+    msg = CTX_PREFIX + "/todo buy milk"
+    assert llm_proxy._get_last_user_message([{"role": "user", "content": msg}]) == (
+        "/todo buy milk"
+    )
+
+
+def test_todo_behind_the_ctx_prefix_adds(todo_rig):
+    assert todo_rig.say(CTX_PREFIX + "/todo buy milk") == "Added to Todo: buy milk"
+    assert todo_rig.added == [("todo.todo", "buy milk")]
+
+
+def test_home_do_behind_the_ctx_prefix_issues_a_code(rig):
+    assert "Confirmation code sent" in rig.say(
+        CTX_PREFIX + "/home do light.turn_on light.kitchen"
+    )
+
+
+def test_ctx_marker_inside_the_message_is_not_stripped(todo_rig):
+    msg = "please add\n" + CTX_PREFIX + "/todo buy milk"
+    assert todo_rig.say(msg) == chat_commands.TODO_OWN_MESSAGE
+    assert todo_rig.added == []
