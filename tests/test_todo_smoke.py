@@ -15,6 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+# The proxy's own prefix stripper, so the stub cannot accept a ctx block the
+# real proxy would leave in place (an unfenced one did, 2026-11-26).
+from llm_proxy import _OPENCLAW_META_RE
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "tests", "todo_smoke.sh")
 PROXY_TOKEN = "proxy-tok"
@@ -32,9 +36,7 @@ class Stub:
 
     # ── proxy side ──
     def chat(self, content: str) -> str:
-        if content.startswith("Conversation info:"):
-            content = content.split("\n\n", 1)[1]
-        text = content.strip()
+        text = _OPENCLAW_META_RE.sub("", content).strip()
         if m := ADD.fullmatch(text):
             word, item = m.group(1), m.group(2).strip()
             if len(item) > 200 and self.bug != "oversize":

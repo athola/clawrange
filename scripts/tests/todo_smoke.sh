@@ -29,7 +29,9 @@ BASE=${WORKFLOWS_BASE:-http://localhost:${WORKFLOWS_PORT:-5678}}
 : "${PROXY_AUTH_TOKEN:?PROXY_AUTH_TOKEN unset}" "${HA_URL:?HA_URL unset}" "${HA_TOKEN:?HA_TOKEN unset}"
 
 SENT="dogfood-$(date +%s)-$$"
-CTX=$'Conversation info: ⟦openclaw:ctx⟧\n{"chat":"todo-smoke"}\n\n'
+# Exactly what OpenClaw 2026.11 sends: the JSON must be fenced, or the proxy
+# keeps the block and every add looks like a multi-line message.
+CTX=$'Conversation info: ⟦openclaw:ctx⟧\n```json\n{"chat":"todo-smoke"}\n```\n\n'
 
 # "word entity" per line, from todo_lists in the private local_file.
 mapfile -t LISTS < <(python3 - "$LISTS_FILE" <<'PY'
@@ -48,16 +50,25 @@ fi
 
 fail() { echo "FAIL: $*"; exit 1; }
 
+# Tokens go in 0600 header files, never argv, so ps cannot show them.
+# shellcheck source=scripts/workflows_auth.sh
+. "$ROOT/scripts/workflows_auth.sh"
+workflows_auth_init || exit 1
+HA_AUTH_HEADER=$(umask 077 && mktemp "${TMPDIR:-/tmp}/clawrange-ha.XXXXXX")
+trap 'rm -f "$HA_AUTH_HEADER"; workflows_auth_cleanup' EXIT
+printf 'Authorization: Bearer %s\n' "$HA_TOKEN" >"$HA_AUTH_HEADER"
+
+# shellcheck disable=SC2153  # WF_AUTH_HEADER is set by workflows_auth_init
 chat() {  # $1 = message; prints the reply text
   jq -n --arg m "$CTX$1" '{messages:[{role:"user",content:$m}]}' |
     curl -sSf --max-time 20 -X POST "$BASE/v1/chat/completions" \
-      -H "Authorization: Bearer $PROXY_AUTH_TOKEN" -H 'Content-Type: application/json' -d @- |
+      -H @"$WF_AUTH_HEADER" -H 'Content-Type: application/json' -d @- |
     jq -r '.choices[0].message.content'
 }
 
 ha() {  # $1 = service, $2 = JSON body, $3 = optional query; prints body
   curl -sSf --max-time 15 -X POST "$HA_URL/api/services/todo/$1${3:-}" \
-    -H "Authorization: Bearer $HA_TOKEN" -H 'Content-Type: application/json' -d "$2"
+    -H @"$HA_AUTH_HEADER" -H 'Content-Type: application/json' -d "$2"
 }
 
 summaries() {  # $1 = entity; one open item summary per line
@@ -78,7 +89,8 @@ cleanup() {
     done < <(summaries "$ent" 2>/dev/null || true)
   done
 }
-trap cleanup EXIT
+# Replaces workflows_auth_init's trap, so remove both header files here.
+trap 'cleanup; rm -f "$HA_AUTH_HEADER"; workflows_auth_cleanup' EXIT
 
 for line in "${LISTS[@]}"; do
   read -r word ent <<<"$line"
