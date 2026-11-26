@@ -1,6 +1,6 @@
 # Planning assistant and a command registry for the proxy
 
-Status: draft for owner review, 2026-11-26. Branch `planning`, off
+Status: approved 2026-11-26. Branch `planning`, off
 `todo-smoke`.
 
 ## Intent
@@ -447,15 +447,13 @@ Each step ships on its own and keeps `make test` green:
 - How private chunks are pruned (a delete or a filter).
 - The exact Ollama JSON-mode gate inputs (section 4).
 
-## Open for the owner
+## Decided by the owner (2026-11-26)
 
-- Whether day-job content may go to the hosted tiers at all, or only to
-  local Ollama. The default is local only: `work/*` pages, filed work
-  items, and lists in `planning_private_lists`. That means a 3B model
-  plans work, or work gets the deterministic view only if the model fails
-  its gate. Unfiled todo items do go to the hosted tier, so if work todos
-  land on the `todo` list, consider a separate HA list marked private.
-- When the weekly review runs. The default is Sunday 18:00.
-- Whether work items with a tearline (section 4a, item 2) may use the
-  hosted tier. This is the middle path between "local only" and
-  "anything goes".
+The owner said "I trust your judgement", so these are the recommended
+options, approved:
+
+- **Day-job content:** only owner-written tearlines (section 4a, item 2)
+  may reach a hosted tier. Everything else that is `private` is local
+  Ollama or skipped.
+- **Weekly review:** Sunday 18:00 local, configurable in the profile.
+- **Status:** design approved. The next step is the implementation plan.
