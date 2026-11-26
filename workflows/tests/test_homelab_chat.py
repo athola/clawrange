@@ -608,7 +608,14 @@ def test_extract_todo(msg, expected):
 
 @pytest.mark.parametrize(
     "msg",
-    ["please /todo buy milk", "/todo buy milk\nand bread", "/todolist", "/shopping"],
+    [
+        "please /todo buy milk",
+        "/todo buy milk\nand bread",
+        "/todolist",
+        "/shopping",
+        "/todos buy milk",  # the alias only lists
+        "/todo-x",
+    ],
 )
 def test_extract_todo_ignores_embedded_or_lookalike(msg):
     assert chat_commands._extract_home_command(msg) is None
