@@ -1508,6 +1508,16 @@ _ANTI_HALLUCINATION_PLAIN = (
 )
 
 
+# TR-022: OpenClaw sees no host files except what the owner granted. Say so
+# on every turn, so the model asks for a grant instead of guessing contents.
+_FILE_ACCESS_HINT = (
+    "You cannot see the owner's computer. Files the owner granted are in "
+    "granted/ in your workspace; read granted/INDEX.md for the list. If you "
+    "need a file that is not there, ask the owner to run `make grant "
+    "P=<path>` on the host, and never guess what a file contains."
+)
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -1654,6 +1664,7 @@ async def chat_completions(
     )
     if hints := REGISTRY.llm_hints():
         reminder = f"{reminder}\n{hints}"
+    reminder = f"{reminder}\n{_FILE_ACCESS_HINT}"
     messages.append({"role": "system", "content": reminder})
 
     # Tier routing — explicit !keyword overrides, otherwise race all free tiers

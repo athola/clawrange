@@ -3813,6 +3813,8 @@ class TestAntiHallucinationTrailer:
         assert r.status_code == 200
         content = mock_call.call_args.args[2]["messages"][-1]["content"]
         assert "/todo" in content and "cannot" in content
+        # TR-022: the model learns where granted files are and how to ask.
+        assert "granted/INDEX.md" in content and "make grant" in content
 
     @patch("llm_proxy._background_notify")
     @patch("llm_proxy._call_provider", side_effect=_all_succeed)

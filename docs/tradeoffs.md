@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-022 | execute | accepted | OpenClaw loses its view of the host home; owner grants single files, read-only, from the host only |
 | TR-020 | specify | accepted | Homelab watch is pull-only: polls HA, Kuma and the scanner census; never logs in to the router |
 | TR-019 | specify | accepted | Homelab data stays out of brain pages and LLM prompts (own table, internal census network, `[homelab]` history strip) |
 | TR-018 | specify | accepted | HA actions: empty allowlist, hard-denied domains, out-of-band single-use code, lockout |
@@ -46,6 +47,49 @@ and TR-014 were recovered the same way from the design specs and plans in
 checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan.
+
+## TR-022: OpenClaw sees no host home; files are granted one at a time
+
+- **Phase**: execute
+- **Status**: accepted (owner, 2026-11-26: "narrow this, but allow it to
+  ask for and be granted access")
+- **Decision (Y-statement)**: In the context of OpenClaw mounting the whole
+  host home read-only at `/mnt/host-home` since the first commit, facing
+  that no agent's file tool could reach it (`tools.fs.workspaceOnly`) while
+  anything that compromised the container could read SSH keys, `.env`
+  tokens and session logs, we decided to **remove the mount and add owner
+  grants**: `make grant P=<path>` copies one regular file into
+  `data/openclaw-grants`, mounted read-only as `granted/` in both agent
+  workspaces with an `INDEX.md`, and Max gets the `read` tool so it can use
+  them. This gives the agents exactly the files the owner chose, at the cost
+  of snapshot copies (grant again to refresh) and a new read path in Max.
+- **Options weighed**:
+  - A: Keep the mount: zero work, but standing exposure for no benefit.
+    Rejected.
+  - B: Remove it, no grants: safest, but the owner asked for a way to give
+    access.
+  - C: Grant from Telegram (`/grant` with a confirm code): convenient, but
+    the workflows container would need the home directory to copy from,
+    which recreates the exposure one container over. Rejected.
+  - D (chosen): host-side grants of single files.
+- **Guards**:
+  - `workspaceOnly` was tested live on `max-ops` before Max got `read`:
+    an absolute path, a `../` traversal and a symlink pointing out were all
+    refused by the tool, not by the model.
+  - Files only, inside the home, 2 MB cap. Secrets (credential directories,
+    key and `.env` names, paths mentioning token/secret/password, the
+    bot's own `data/` and `config/`) are refused unless `FORCE=1`, checked
+    on the resolved path so a symlink cannot launder one.
+  - `revoke` takes a granted name only, never a path.
+  - Every proxied turn tells the model where grants are and to ask for
+    `make grant` rather than guess.
+- **Negative consequences**: Max reads untrusted web pages and has
+  `web_fetch` and `message`. An injected page could make it read a granted
+  file and send it out. Exposure is bounded by what is granted; revoke
+  sensitive files when done (`make revoke NAME=<name>`). To close the path
+  completely, move `read` back to Max's deny list in `openclaw.json`.
+- **Reversibility**: HIGH. Re-adding the mount line restores the old
+  behaviour; grants are plain files in `data/openclaw-grants`.
 
 ## TR-020: Homelab watch is pull-only and reads the scanner's census
 

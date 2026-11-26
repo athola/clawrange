@@ -1,0 +1,178 @@
+"""scripts/grant.sh: the owner's laptop-side grant of single files to OpenClaw.
+
+OpenClaw has no view of the owner's home (TR-022). A granted file is copied
+into data/openclaw-grants, which is mounted read-only as granted/ in both
+agents' workspaces. These tests run the script against a temp HOME.
+"""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "grant.sh"
+
+
+@pytest.fixture()
+def env(tmp_path):
+    home = tmp_path / "home"
+    grants = tmp_path / "grants"
+    (home / "notes").mkdir(parents=True)
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_ed25519").write_text("PRIVATE KEY")
+    (home / "notes" / "garden.md").write_text("mulch beds\n")
+    return {"home": home, "grants": grants}
+
+
+def run(env, *args, **extra):
+    e = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(env["home"]),
+        "GRANTS_DIR": str(env["grants"]),
+        **extra,
+    }
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args], env=e, capture_output=True, text=True
+    )
+
+
+def granted(env) -> list[str]:
+    d = env["grants"]
+    return sorted(p.name for p in d.iterdir() if p.is_file()) if d.exists() else []
+
+
+def test_grant_copies_one_file_and_indexes_it(env):
+    proc = run(env, "grant", str(env["home"] / "notes" / "garden.md"))
+    assert proc.returncode == 0, proc.stderr
+    assert (env["grants"] / "garden.md").read_text() == "mulch beds\n"
+    index = (env["grants"] / "INDEX.md").read_text()
+    assert "garden.md" in index and "notes/garden.md" in index
+    assert run(env, "list").stdout.count("garden.md") >= 1
+
+
+def test_regrant_of_the_same_source_refreshes_the_copy(env):
+    src = env["home"] / "notes" / "garden.md"
+    run(env, "grant", str(src))
+    src.write_text("edging too\n")
+    assert run(env, "grant", str(src)).returncode == 0
+    assert (env["grants"] / "garden.md").read_text() == "edging too\n"
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        ".ssh/id_ed25519",
+        ".env",
+        "clawrange/.env",
+        ".claude/projects/x.jsonl",
+        "notes/api-token.txt",
+        "notes/server.pem",
+        ".config/gh/hosts.yml",
+    ],
+)
+def test_secrets_are_refused_without_force(env, rel):
+    path = env["home"] / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("secret")
+    proc = run(env, "grant", str(path))
+    assert proc.returncode != 0 and "FORCE=1" in proc.stderr
+    assert granted(env) == []
+
+
+def test_force_overrides_the_secret_check(env):
+    path = env["home"] / "notes" / "api-token.txt"
+    path.write_text("fine, really")
+    assert run(env, "grant", str(path), FORCE="1").returncode == 0
+    assert "api-token.txt" in granted(env)
+
+
+def test_a_harmless_name_linking_to_a_secret_is_refused(env):
+    link = env["home"] / "notes" / "notes.txt"
+    link.symlink_to(env["home"] / ".ssh" / "id_ed25519")
+    proc = run(env, "grant", str(link))
+    assert proc.returncode != 0 and ".ssh" in proc.stderr
+    assert granted(env) == []
+
+
+def test_directories_are_refused(env):
+    proc = run(env, "grant", str(env["home"] / "notes"))
+    assert proc.returncode != 0 and "file" in proc.stderr
+    assert granted(env) == []
+
+
+def test_files_outside_home_are_refused(env, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x")
+    proc = run(env, "grant", str(outside))
+    assert proc.returncode != 0 and "home" in proc.stderr
+
+
+def test_oversize_files_are_refused(env):
+    big = env["home"] / "notes" / "big.log"
+    big.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    proc = run(env, "grant", str(big))
+    assert proc.returncode != 0 and "2 MB" in proc.stderr
+
+
+def test_name_clash_with_another_source_is_refused_unless_renamed(env):
+    other = env["home"] / "other" / "garden.md"
+    other.parent.mkdir()
+    other.write_text("other garden")
+    run(env, "grant", str(env["home"] / "notes" / "garden.md"))
+    clash = run(env, "grant", str(other))
+    assert clash.returncode != 0 and "NAME=" in clash.stderr
+    assert run(env, "grant", str(other), NAME="garden-2.md").returncode == 0
+    assert (env["grants"] / "garden-2.md").read_text() == "other garden"
+
+
+def test_revoke_removes_the_copy_and_its_index_line(env):
+    run(env, "grant", str(env["home"] / "notes" / "garden.md"))
+    assert run(env, "revoke", "garden.md").returncode == 0
+    assert "garden.md" not in granted(env)
+    assert "garden.md" not in (env["grants"] / "INDEX.md").read_text()
+
+
+@pytest.mark.parametrize("name", ["../x", "a/b", ".meta", "INDEX.md", "", "nope.md"])
+def test_revoke_takes_only_a_granted_name(env, tmp_path, name):
+    victim = tmp_path / "x"
+    victim.write_text("keep me")
+    run(env, "grant", str(env["home"] / "notes" / "garden.md"))
+    proc = run(env, "revoke", name)
+    assert proc.returncode != 0
+    assert victim.exists() and "garden.md" in granted(env)
+
+
+# ─── wiring ─────────────────────────────────────────────────────────
+
+
+def _openclaw_volumes() -> list[str]:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+    return compose["services"]["openclaw"]["volumes"]
+
+
+def test_openclaw_has_no_view_of_the_home_directory():
+    for vol in _openclaw_volumes():
+        assert not vol.startswith(("${HOME}", "~", "/home/")), vol
+
+
+def test_grants_are_mounted_read_only_into_both_workspaces():
+    vols = _openclaw_volumes()
+    for ws in ("workspace", "workspace-max-ops"):
+        assert f"./data/openclaw-grants:/home/node/.openclaw/{ws}/granted:ro" in vols
+
+
+def _openclaw_json() -> dict:
+    return json.loads((ROOT / "openclaw" / "config" / "openclaw.json").read_text())
+
+
+def test_max_may_read_but_only_inside_its_workspace():
+    cfg = _openclaw_json()
+    max_tools = cfg["agents"]["entries"]["max"]["tools"]
+    assert "read" in max_tools["allow"] and "read" not in max_tools["deny"]
+    assert cfg["tools"]["fs"]["workspaceOnly"] is True
+    for tool in ("write", "edit", "apply_patch", "exec"):
+        assert tool in max_tools["deny"]
