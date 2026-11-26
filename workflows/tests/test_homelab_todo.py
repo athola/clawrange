@@ -187,3 +187,31 @@ async def test_add_todo_failure_raises_without_token():
 )
 def test_split_items(word, text, expected):
     assert todo.split_items(word, text) == expected
+
+
+@pytest.mark.parametrize(
+    "word, text, expected",
+    [
+        ("todo", "a\nb", ["a", "b"]),
+        (
+            "todo",
+            "◦ edge beds\n• wash toys\n- seal steps\n* x\n2. y\n3) z",
+            ["edge beds", "wash toys", "seal steps", "x", "y", "z"],
+        ),
+        ("todo", "```\n◦ a\n```", ["a"]),  # a pasted code fence is not an item
+        (
+            "todo",
+            "◦ open one\n✓ done one\n✔ done\n☑ done\n[x] done\n[ ] open two",
+            ["open one", "open two"],
+        ),  # ticked items are already done
+        ("shop", "milk, eggs\n◦ bread", ["milk", "eggs", "bread"]),
+        (
+            "todo",
+            "call mum, ask about Sunday\nbook dentist",
+            ["call mum, ask about Sunday", "book dentist"],
+        ),
+        ("todo", "2026 taxes", ["2026 taxes"]),  # a number alone is not a bullet
+    ],
+)
+def test_split_items_takes_one_item_per_line(word, text, expected):
+    assert todo.split_items(word, text) == expected

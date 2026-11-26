@@ -22,6 +22,9 @@ ITEMS_MAX = 15  # per message, so one paste cannot flood a list
 SHOWN_MAX = 30
 
 _TODO_ENTITY = re.compile(r"todo\.[a-z0-9_]+")
+# Leading list markers from a paste: bullets, "1." / "2)", an open "[ ]" box.
+_BULLET = re.compile(r"^(?:[-*•◦▪‣●○·☐]|\d{1,3}[.)]|\[ \])\s*")
+_DONE_MARK = re.compile(r"^(?:[✓✔☑]|\[[xX]\])")
 
 
 def parse_todo_lists(raw: Any) -> tuple[tuple[str, str], ...]:
@@ -63,11 +66,18 @@ def split_items(word: str, text: str) -> list[str]:
     ``word`` is the list ("todo" or "shop"); ``text`` is everything after it.
     Each returned string still goes through ``clean_item``.
     """
-    # Shopping items rarely hold a comma, so /shop splits on "," and ";".
-    # A todo often does ("call mum, ask about Sunday"), so /todo splits on
-    # ";" only. Empty pieces (a trailing separator) are dropped.
-    pieces = re.split(r"[,;]" if word == "shop" else ";", text)
-    return [p.strip() for p in pieces if p.strip()]
+    # One item per line, so a list pasted below /todo works. Within a line,
+    # /shop splits on "," and ";" (shopping items rarely hold a comma); a
+    # todo often does ("call mum, ask about Sunday"), so /todo splits on ";".
+    sep = r"[,;]" if word == "shop" else ";"
+    items: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("```") or _DONE_MARK.match(line):
+            continue  # a pasted code fence, or a checklist item already done
+        line = _BULLET.sub("", line)
+        items += [p.strip() for p in re.split(sep, line) if p.strip()]
+    return items
 
 
 def render_items(label: str, items: list[str]) -> str:

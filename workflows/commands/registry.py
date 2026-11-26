@@ -53,6 +53,12 @@ class Command:
     own_message: str  # reply when a write arrives on the last line
     parse: Callable[[str, str], Parsed | None]  # (word, args) -> request
     run: Callable[[Any, Ctx], Awaitable[str]]
+    # True: when the command is the first line, the lines below it join its
+    # arguments (a pasted list). The command must still lead the message.
+    multiline: bool = False
+    # One sentence for the model's trailing reminder: how a chat message
+    # that wants this command should be answered. The model cannot run it.
+    llm_hint: str = ""
 
 
 @dataclass(frozen=True)
@@ -72,21 +78,25 @@ class Registry:
                     raise ValueError(f"chat command word registered twice: {word}")
                 self._by_word[word] = cmd
 
-    def _parse_line(self, line: str) -> tuple[Command, Parsed] | None:
+    def _parse_line(self, line: str, below: str = "") -> tuple[Command, Parsed] | None:
         m = _COMMAND_RE.fullmatch(line)
         if not m:
             return None
         word = m.group(1).lower()
         cmd = self._by_word.get(word)
-        if cmd is None:
+        if cmd is None or (below and not cmd.multiline):
             return None
-        request = cmd.parse(word, (m.group(2) or "").strip())
+        args = "\n".join(p for p in ((m.group(2) or "").strip(), below) if p)
+        request = cmd.parse(word, args)
         return None if request is None else (cmd, request)
 
     def match(self, text: str) -> Match | None:
         """The command in ``text`` (already stripped of OpenClaw envelopes)."""
         text = text.strip()
         if hit := self._parse_line(text):
+            return Match(*hit)
+        first, _, below = text.partition("\n")
+        if below.strip() and (hit := self._parse_line(first.strip(), below.strip())):
             return Match(*hit)
         last_line = text.rsplit("\n", 1)[-1].strip()
         if last_line == text or not (hit := self._parse_line(last_line)):
@@ -112,6 +122,10 @@ class Registry:
                 kind = type(exc).__name__
                 body = f"/{cmd.name} failed ({kind}); see the workflows logs."
         return f"{cmd.marker}\n{body}"
+
+    def llm_hints(self) -> str:
+        """The commands' hints for the model, one line each ("" if none)."""
+        return "\n".join(dict.fromkeys(c.llm_hint for c in self.commands if c.llm_hint))
 
     def words(self) -> frozenset[str]:
         return frozenset(self._by_word)

@@ -613,6 +613,8 @@ def _todo_match(msg):
         ("/shop", ("todo_list", "shop")),
         ("context\n/todo", ("todo_list", "")),
         ("look\n/todo buy milk", ("usage", todo_cmd.TODO_OWN_MESSAGE)),
+        # Changed 2026-11-26: a /todo first line takes the lines below it.
+        ("/todo buy milk\nand bread", ("todo_add", "todo", "buy milk\nand bread")),
     ],
 )
 def test_extract_todo(msg, expected):
@@ -624,7 +626,6 @@ def test_extract_todo(msg, expected):
     "msg",
     [
         "please /todo buy milk",
-        "/todo buy milk\nand bread",
         "/todolist",
         "/shopping",
         "/todos buy milk",  # the alias only lists
@@ -772,4 +773,29 @@ def test_too_many_items_in_one_message_adds_nothing(todo_rig):
 
 def test_only_separators_adds_nothing(todo_rig):
     assert "nothing was added" in todo_rig.say("/shop , ;")
+    assert todo_rig.added == []
+
+
+# The owner's real paste from Apple Notes (2026-11-26), sent after /todo.
+PASTED_LIST = (
+    "/todo\n```\n◦ Edging around mulch beds/trees\n"
+    "◦ Pressure wash or hose down summer toys in backyard and put away \n"
+    "◦ Seal back porch wood steps \n✓ Garden hose solutions \n"
+    "◦ Side shed for yard tools\n```"
+)
+
+
+def test_pasted_list_after_todo_adds_each_open_item(todo_rig):
+    reply = todo_rig.say(PASTED_LIST)
+    assert reply.startswith("Added to Todo: Edging around mulch beds/trees; ")
+    assert [i for _, i in todo_rig.added] == [
+        "Edging around mulch beds/trees",
+        "Pressure wash or hose down summer toys in backyard and put away",
+        "Seal back porch wood steps",
+        "Side shed for yard tools",
+    ]
+
+
+def test_list_pasted_above_a_todo_line_adds_nothing(todo_rig):
+    assert todo_rig.say("◦ a\n◦ b\n/todo c") == todo_cmd.TODO_OWN_MESSAGE
     assert todo_rig.added == []

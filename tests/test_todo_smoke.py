@@ -17,6 +17,7 @@ import pytest
 
 # The proxy's own prefix stripper, so the stub cannot accept a ctx block the
 # real proxy would leave in place (an unfenced one did, 2026-11-26).
+from homelab.todo import split_items
 from llm_proxy import _OPENCLAW_META_RE
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +48,12 @@ class Stub:
             if self.bug != "drop":
                 self.items[LISTS[word]].extend(parts)
             return f"Added to {word}: " + "; ".join(parts)
+        first, _, below = text.partition("\n")
+        if below and (m := LIST.fullmatch(first.strip())) and m.group(1) != "todos":
+            # A list pasted below /todo or /shop; the proxy's own splitter.
+            parts = [] if self.bug == "no_paste" else split_items(m.group(1), below)
+            self.items[LISTS[m.group(1)]].extend(parts)
+            return f"Added to {m.group(1)}: " + "; ".join(parts)
         last = text.rsplit("\n", 1)[-1].strip()
         if last != text and (m := ADD.fullmatch(last)):
             if self.bug in ("smuggle", "blind_smuggle"):
@@ -198,6 +205,7 @@ def test_keeps_items_that_are_not_its_own(run):
         # the smuggled add lands, then HA reads fail: a refusal check must not
         # read "could not read" as "nothing was added"
         ("blind_smuggle", "could not read"),
+        ("no_paste", "pasted list"),  # a list below /todo is ignored
     ],
 )
 def test_fails_and_says_why(run, bug, says):

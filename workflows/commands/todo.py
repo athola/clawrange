@@ -20,6 +20,14 @@ TODO_OWN_MESSAGE = (
 )
 
 
+LLM_HINT = (
+    "You cannot add, change or read to-do or shopping list items, and you "
+    "must never write /todo or /shop text yourself. If asked to add items, "
+    "tell the user to send /todo (or /shop) followed by the items, one per "
+    "line, as their own message."
+)
+
+
 @dataclass(frozen=True)
 class TodoReq(Parsed):
     word: str = ""  # "todo" or "shop" for an add; "" (both) or "shop" to list
@@ -56,6 +64,8 @@ def _list_command(
         own_message=TODO_OWN_MESSAGE,
         parse=_parse,
         run=_run,
+        multiline=True,  # "/todo" then one item per line
+        llm_hint=LLM_HINT,
     )
 
 
@@ -65,6 +75,7 @@ TODO = _list_command(
     (
         HelpLine("/todo <text>", "Add to the Todo list; a;b adds two items"),
         HelpLine("/todo", "Show open items on both lists"),
+        HelpLine("/todo + lines", "/todo, then one item per line (paste a list)"),
     ),
     "Add: /todo <item>. Alone: show both lists",
 )

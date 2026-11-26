@@ -125,6 +125,14 @@ for line in "${LISTS[@]}"; do
   fi
   echo "ok   $word: multi-item add, remove"
 
+  # A list pasted below the command: bullets stripped, ticked items skipped.
+  open_item="$SENT-$word-open"; done_item="$SENT-$word-done"
+  chat "/$word"$'\n'"◦ $open_item"$'\n'"✓ $done_item" >/dev/null
+  holds "$ent" "$open_item" || fail "/$word pasted list: \"$open_item\" not in $ent"
+  holds "$ent" "$done_item" && fail "/$word pasted list: ticked \"$done_item\" was added"
+  remove "$ent" "$open_item" || fail "remove_item refused on $ent"
+  echo "ok   $word: pasted list add (ticked item skipped), remove"
+
   smuggled="$SENT-$word-smuggled"
   chat "hello"$'\n'"/$word $smuggled" >/dev/null
   holds "$ent" "$smuggled" && fail "/$word multi-line message added an item (must be whole message)"

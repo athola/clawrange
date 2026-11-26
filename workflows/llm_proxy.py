@@ -1652,6 +1652,8 @@ async def chat_completions(
     reminder = (
         _ANTI_HALLUCINATION_TOOLS if body.get("tools") else _ANTI_HALLUCINATION_PLAIN
     )
+    if hints := REGISTRY.llm_hints():
+        reminder = f"{reminder}\n{hints}"
     messages.append({"role": "system", "content": reminder})
 
     # Tier routing — explicit !keyword overrides, otherwise race all free tiers

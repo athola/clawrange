@@ -204,3 +204,51 @@ def test_failures_log_under_the_clawrange_logger(reg, caplog):
     from commands import registry
 
     assert registry.logger.name.startswith("clawrange.")
+
+
+# ─── multiline commands: the command on the first line, a list below ───
+
+
+def _list_parse(word: str, args: str) -> NoteReq | None:
+    return NoteReq(writes=bool(args), text=args)
+
+
+LISTCMD = Command(
+    name="list",
+    aliases=(),
+    group="NOTES",
+    usage=(HelpLine("/list", "A list"),),
+    menu=None,
+    marker="[notes]",
+    own_message=OWN,
+    parse=_list_parse,
+    run=_run,
+    multiline=True,
+)
+
+
+@pytest.mark.parametrize(
+    "msg, text",
+    [
+        ("/list\na\nb", "a\nb"),
+        ("/list first\nsecond", "first\nsecond"),
+        ("  /LIST \n a \n", "a"),
+    ],
+)
+def test_multiline_command_takes_the_lines_below_it(msg, text):
+    m = Registry((LISTCMD,)).match(msg)
+    assert m is not None and m.refusal is None
+    assert m.request == NoteReq(writes=True, text=text)
+
+
+def test_multiline_still_refuses_a_write_on_the_last_line():
+    m = Registry((LISTCMD,)).match("pasted text\n/list a")
+    assert m is not None and m.refusal == OWN
+
+
+def test_multiline_command_must_be_on_the_first_line():
+    assert Registry((LISTCMD,)).match("hello\n/list\na") is None
+
+
+def test_single_line_command_ignores_lines_below(reg):
+    assert reg.match("/note x\nmore") is None
