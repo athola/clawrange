@@ -168,3 +168,22 @@ async def test_add_todo_failure_raises_without_token():
     with pytest.raises(UpstreamError, match="500") as exc:
         await sources.add_todo_item(CFG, "todo.todo", "x", transport=t)
     assert TOKEN not in str(exc.value)
+
+
+# ─── multi-item adds ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "word, text, expected",
+    [
+        ("shop", "milk, eggs, bread", ["milk", "eggs", "bread"]),
+        ("shop", "milk; eggs", ["milk", "eggs"]),
+        ("shop", "milk,", ["milk"]),  # a trailing separator is not an item
+        ("shop", " , ;", []),
+        ("todo", "call mum, ask about Sunday", ["call mum, ask about Sunday"]),
+        ("todo", "file taxes; renew passport", ["file taxes", "renew passport"]),
+        ("todo", "one item", ["one item"]),
+    ],
+)
+def test_split_items(word, text, expected):
+    assert todo.split_items(word, text) == expected

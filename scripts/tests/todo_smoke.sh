@@ -103,6 +103,18 @@ for line in "${LISTS[@]}"; do
   summaries "$ent" | grep -qxF "$item" && fail "remove_item returned ok but $item is still in $ent"
   echo "ok   $word: add, read back, list, remove"
 
+  # ";" separates items on both lists (/shop also splits on ",").
+  a="$SENT-$word-a"; b="$SENT-$word-b"
+  chat "/$word $a; $b" >/dev/null
+  have=$(summaries "$ent")
+  if ! grep -qxF "$a" <<<"$have" || ! grep -qxF "$b" <<<"$have"; then
+    fail "/$word multi-item add: \"$a; $b\" did not become two items in $ent"
+  fi
+  if ! remove "$ent" "$a" || ! remove "$ent" "$b"; then
+    fail "remove_item refused on $ent"
+  fi
+  echo "ok   $word: multi-item add, remove"
+
   smuggled="$SENT-$word-smuggled"
   chat "hello"$'\n'"/$word $smuggled" >/dev/null
   summaries "$ent" | grep -qxF "$smuggled" && fail "/$word multi-line message added an item (must be whole message)"

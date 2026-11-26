@@ -63,7 +63,7 @@ TODO = _list_command(
     "todo",
     ("todos",),
     (
-        HelpLine("/todo <text>", "Add an item to the Home Assistant Todo list"),
+        HelpLine("/todo <text>", "Add to the Todo list; a;b adds two items"),
         HelpLine("/todo", "Show open items on both lists"),
     ),
     "Add: /todo <item>. Alone: show both lists",
@@ -72,7 +72,7 @@ SHOP = _list_command(
     "shop",
     (),
     (
-        HelpLine("/shop <text>", "Add an item to the Shopping list"),
+        HelpLine("/shop <text>", "Add to the Shopping list; a, b adds two items"),
         HelpLine("/shop", "Show the Shopping list"),
     ),
     "Add: /shop <item>. Alone: show shopping list",

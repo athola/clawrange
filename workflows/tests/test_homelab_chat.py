@@ -744,3 +744,32 @@ def test_todo_without_any_profile_says_not_configured(todo_rig):
     todo_rig.app.state.profile = None
     assert todo_rig.say("/todo buy milk") == "Homelab watch is not configured."
     assert todo_rig.added == []
+
+
+def test_shop_adds_each_comma_separated_item(todo_rig):
+    assert todo_rig.say("/shop milk, eggs") == "Added to Shopping: milk; eggs"
+    assert todo_rig.added == [
+        ("todo.shopping_list", "milk"),
+        ("todo.shopping_list", "eggs"),
+    ]
+
+
+def test_todo_keeps_commas_inside_one_item(todo_rig):
+    todo_rig.say("/todo call mum, ask about Sunday; file taxes")
+    assert todo_rig.added == [
+        ("todo.todo", "call mum, ask about Sunday"),
+        ("todo.todo", "file taxes"),
+    ]
+
+
+def test_too_many_items_in_one_message_adds_nothing(todo_rig):
+    from homelab import todo
+
+    reply = todo_rig.say("/shop " + ", ".join(["x"] * (todo.ITEMS_MAX + 1)))
+    assert "nothing was added" in reply
+    assert todo_rig.added == []
+
+
+def test_only_separators_adds_nothing(todo_rig):
+    assert "nothing was added" in todo_rig.say("/shop , ;")
+    assert todo_rig.added == []

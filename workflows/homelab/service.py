@@ -466,6 +466,8 @@ async def add_todo(cfg: HomelabConfig, word: str, text: str) -> str:
     label = todo.LIST_LABELS[word]
     cleaned = [todo.clean_item(raw) for raw in todo.split_items(word, text)]
     items = [item for item in cleaned if item is not None]
+    if len(cleaned) > todo.ITEMS_MAX:
+        return f"At most {todo.ITEMS_MAX} items per message; nothing was added."
     if not items or len(items) != len(cleaned):
         return f"Each item needs 1 to {todo.ITEM_MAX} characters; nothing was added."
     added: list[str] = []

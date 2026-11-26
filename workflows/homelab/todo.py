@@ -18,6 +18,7 @@ from .parse import safe_label
 # parser can match them exactly; the profile only picks the entity.
 LIST_LABELS = {"todo": "Todo", "shop": "Shopping"}
 ITEM_MAX = 200
+ITEMS_MAX = 15  # per message, so one paste cannot flood a list
 SHOWN_MAX = 30
 
 _TODO_ENTITY = re.compile(r"todo\.[a-z0-9_]+")
@@ -62,10 +63,11 @@ def split_items(word: str, text: str) -> list[str]:
     ``word`` is the list ("todo" or "shop"); ``text`` is everything after it.
     Each returned string still goes through ``clean_item``.
     """
-    # TODO(operator): one message is one item for now. Decide whether
-    # "/shop milk, eggs, bread" should become three items (and whether that
-    # applies to /todo too, where commas are common inside one task).
-    return [text]
+    # Shopping items rarely hold a comma, so /shop splits on "," and ";".
+    # A todo often does ("call mum, ask about Sunday"), so /todo splits on
+    # ";" only. Empty pieces (a trailing separator) are dropped.
+    pieces = re.split(r"[,;]" if word == "shop" else ";", text)
+    return [p.strip() for p in pieces if p.strip()]
 
 
 def render_items(label: str, items: list[str]) -> str:

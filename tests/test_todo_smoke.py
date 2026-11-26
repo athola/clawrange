@@ -41,9 +41,12 @@ class Stub:
             word, item = m.group(1), m.group(2).strip()
             if len(item) > 200 and self.bug != "oversize":
                 return "Each item needs 1 to 200 characters; nothing was added."
+            sep = r"[,;]" if word == "shop" else ";"
+            parts = [item] if self.bug == "no_split" else re.split(sep, item)
+            parts = [p.strip() for p in parts if p.strip()]
             if self.bug != "drop":
-                self.items[LISTS[word]].append(item)
-            return f"Added to {word}: {item}"
+                self.items[LISTS[word]].extend(parts)
+            return f"Added to {word}: " + "; ".join(parts)
         last = text.rsplit("\n", 1)[-1].strip()
         if last != text and (m := ADD.fullmatch(last)):
             if self.bug == "smuggle":
@@ -187,6 +190,7 @@ def test_keeps_items_that_are_not_its_own(run):
         ("no_remove", "remove_item"),  # non-admin token cannot clean up
         ("smuggle", "multi-line"),  # a non-whole-message add got through
         ("oversize", "oversize"),  # 201-char item accepted
+        ("no_split", "multi-item"),  # "a; b" added as one item
     ],
 )
 def test_fails_and_says_why(run, bug, says):
