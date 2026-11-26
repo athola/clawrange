@@ -60,7 +60,7 @@ reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)
 # ─── Testing ──────────────────────────────────────────────────────
 
 .PHONY: test test-openclaw test-workflows test-deerflow test-ollama test-research \
-	test-unit coverage validate tome-bridge tome-bridge-watch \
+	test-unit test-todo-live coverage validate tome-bridge tome-bridge-watch \
 	retrieval-eval retrieval-eval-refresh retrieval-harvest retrieval-eval-brain \
 	models-check
 
@@ -81,6 +81,11 @@ test-ollama: ## Test local Ollama inference
 
 test-research: ## Smoke test the /research endpoint with a live topic
 	@./scripts/tests/research.sh "$(TOPIC)"
+
+# Needs the live proxy and HA, so it stays out of `make test`. Touches only
+# sentinel items and removes them on exit. DRY=1 shows the plan, sends nothing.
+test-todo-live: ## Live /todo + /shop round trip against HA (sentinel items only)
+	@./scripts/tests/todo_smoke.sh $(if $(DRY),--dry-run)
 
 # The task queue API requires a bearer token: export PROXY_AUTH_TOKEN from
 # .env (never printed) and refuse to run without it. The old .env.example
