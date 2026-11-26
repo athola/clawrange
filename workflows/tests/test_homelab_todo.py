@@ -53,10 +53,27 @@ def test_parse_todo_lists_rejects_bad_values(raw, match):
         ("", None),
         ("   ", None),
         ("x" * (todo.ITEM_MAX + 1), None),
+        # Zero-width and bidi format chars would make two items look equal
+        # in the list but differ in HA, so remove_item could never match.
+        ("milk​shake", "milkshake"),
+        ("oat‮milk", "oatmilk"),
     ],
 )
 def test_clean_item(raw, expected):
     assert todo.clean_item(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["todo.foo buy milk", "light.kitchen off", "<b>x</b>"])
+def test_clean_item_keeps_entity_and_tag_shaped_text_as_literal(raw):
+    # Item text is stored data, never parsed as a target or markup here.
+    # Entity-shaped tokens only matter once text reaches an LLM (Part B
+    # sanitizer); HTML escaping is OpenClaw's markdownToTelegramHtml step.
+    assert todo.clean_item(raw) == raw
+
+
+def test_render_items_does_not_turn_entity_text_into_a_target():
+    text = todo.render_items("Shop", ["todo.foo buy milk"])
+    assert text == "Shop (1 open)\n• todo.foo buy milk"
 
 
 def test_render_items_escapes_and_counts():
