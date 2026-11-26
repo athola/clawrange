@@ -49,7 +49,7 @@ class Stub:
             return f"Added to {word}: " + "; ".join(parts)
         last = text.rsplit("\n", 1)[-1].strip()
         if last != text and (m := ADD.fullmatch(last)):
-            if self.bug == "smuggle":
+            if self.bug in ("smuggle", "blind_smuggle"):
                 self.items[LISTS[m.group(1)]].append(m.group(2).strip())
                 return f"Added to {m.group(1)}: {m.group(2)}"
             return (
@@ -75,6 +75,10 @@ class Stub:
         if ent not in self.items:
             return 400, {"message": "unknown entity"}
         if name == "get_items":
+            if self.bug == "blind_smuggle" and any(
+                "smuggled" in i for i in self.items[ent]
+            ):
+                return 500, {"message": "HA read failed"}
             items = [
                 {"summary": s, "uid": str(n), "status": "needs_action"}
                 for n, s in enumerate(self.items[ent])
@@ -191,13 +195,16 @@ def test_keeps_items_that_are_not_its_own(run):
         ("smuggle", "multi-line"),  # a non-whole-message add got through
         ("oversize", "oversize"),  # 201-char item accepted
         ("no_split", "multi-item"),  # "a; b" added as one item
+        # the smuggled add lands, then HA reads fail: a refusal check must not
+        # read "could not read" as "nothing was added"
+        ("blind_smuggle", "could not read"),
     ],
 )
 def test_fails_and_says_why(run, bug, says):
     proc, stub = run(bug)
     assert proc.returncode != 0, proc.stdout
     assert "FAIL" in proc.stdout and says in proc.stdout, proc.stdout + proc.stderr
-    if bug != "no_remove":  # with remove refused nothing can be cleaned
+    if bug not in ("no_remove", "blind_smuggle"):  # HA cannot be cleaned
         assert _leftovers(stub) == [], "sentinel left behind after a failure"
 
 

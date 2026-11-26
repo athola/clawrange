@@ -75,6 +75,17 @@ summaries() {  # $1 = entity; one open item summary per line
   ha get_items "$(jq -nc --arg e "$1" '{entity_id:$e}')" '?return_response' |
     jq -r '.. | objects | .summary? // empty'
 }
+holds() {  # $1 = entity, $2 = exact summary. A failed read fails the run:
+  # inside `holds ... && fail` an empty read would otherwise pass as "absent".
+  local have
+  have=$(summaries "$1") || fail "could not read $1 from HA"
+  grep -qxF "$2" <<<"$have"
+}
+holds_prefix() {  # $1 = entity, $2 = summary prefix (fixed string)
+  local have
+  have=$(summaries "$1") || fail "could not read $1 from HA"
+  grep -qF "$2" <<<"$have"
+}
 
 remove() {  # $1 = entity, $2 = item summary
   ha remove_item "$(jq -nc --arg e "$1" --arg i "$2" '{entity_id:$e,item:$i}')" >/dev/null
@@ -97,17 +108,16 @@ for line in "${LISTS[@]}"; do
   item="$SENT-$word"
 
   chat "/$word $item" | grep -qF "$item" || fail "/$word add: reply does not echo the item"
-  summaries "$ent" | grep -qxF "$item" || fail "/$word: proxy said added but item not in HA ($ent)"
+  holds "$ent" "$item" || fail "/$word: proxy said added but item not in HA ($ent)"
   chat "/$word" | grep -qF "$item" || fail "/$word list: reply does not show the item HA holds"
   remove "$ent" "$item" || fail "remove_item refused on $ent (non-admin token lacks permission?)"
-  summaries "$ent" | grep -qxF "$item" && fail "remove_item returned ok but $item is still in $ent"
+  holds "$ent" "$item" && fail "remove_item returned ok but $item is still in $ent"
   echo "ok   $word: add, read back, list, remove"
 
   # ";" separates items on both lists (/shop also splits on ",").
   a="$SENT-$word-a"; b="$SENT-$word-b"
   chat "/$word $a; $b" >/dev/null
-  have=$(summaries "$ent")
-  if ! grep -qxF "$a" <<<"$have" || ! grep -qxF "$b" <<<"$have"; then
+  if ! holds "$ent" "$a" || ! holds "$ent" "$b"; then
     fail "/$word multi-item add: \"$a; $b\" did not become two items in $ent"
   fi
   if ! remove "$ent" "$a" || ! remove "$ent" "$b"; then
@@ -117,12 +127,12 @@ for line in "${LISTS[@]}"; do
 
   smuggled="$SENT-$word-smuggled"
   chat "hello"$'\n'"/$word $smuggled" >/dev/null
-  summaries "$ent" | grep -qxF "$smuggled" && fail "/$word multi-line message added an item (must be whole message)"
+  holds "$ent" "$smuggled" && fail "/$word multi-line message added an item (must be whole message)"
   echo "ok   $word: multi-line add refused"
 
   long="$SENT-$word-$(printf 'x%.0s' $(seq 1 200))"
   chat "/$word $long" >/dev/null
-  summaries "$ent" | grep -qF "$SENT-$word-x" && fail "/$word oversize (${#long}-char) item was added"
+  holds_prefix "$ent" "$SENT-$word-x" && fail "/$word oversize (${#long}-char) item was added"
   echo "ok   $word: oversize item refused"
 done
 
