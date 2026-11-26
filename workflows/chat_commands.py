@@ -30,8 +30,9 @@ import research_router
 import telegram
 import tenant_profile
 from brain_db import TaskStatus, project_list
+from commands import REGISTRY
 from errors import UpstreamError
-from homelab import HOMELAB_REPLY_MARKER
+from homelab import HOMELAB_NOT_CONFIGURED, HOMELAB_REPLY_MARKER
 from homelab import report as homelab_report
 from homelab import service as homelab_service
 from homelab.config import HomelabConfig
@@ -95,9 +96,6 @@ HOMELAB (needs a profile with a homelab block)
                            Ask to run an allowlisted action; the code
                            arrives as a separate Telegram message
   /home confirm <code>     Run it (code lasts 2 minutes, one use)
-  /todo <text>             Add an item to the Home Assistant Todo list
-  /shop <text>             Add an item to the Shopping list
-  /todo                    Show open items on both lists (/shop: shopping only)
 
 PERSONA
   /persona <feedback>      Queue a persona enhancement as a [DRAFT] proposal
@@ -157,7 +155,7 @@ MARKETING
 
   /marketing                     Queue Reddit + GitHub scan tasks for every
                                  tracked project (runs morning_scan)"""
-    return llm_proxy._synthetic_response(text)
+    return llm_proxy._synthetic_response(text + "\n\n" + REGISTRY.help_text())
 
 
 # ─── !task Command ──────────────────────────────────────────────
@@ -864,7 +862,7 @@ async def _dispatch_persona_command(
 
 # ─── !home / !net Commands ──────────────────────────────────────
 
-HOME_NOT_CONFIGURED = "Homelab watch is not configured."
+HOME_NOT_CONFIGURED = HOMELAB_NOT_CONFIGURED
 HOME_DO_USAGE = "Usage: /home do <domain.service> <entity_id>"
 HOME_CONFIRM_USAGE = "Usage: /home confirm <6-digit code>"
 HOME_OWN_MESSAGE = (
@@ -885,30 +883,6 @@ _HOME_CONFIRM_RE = re.compile(r"[!/]home[ \t]+confirm[ \t]+([0-9]{6})", _HOME_FL
 _HOME_READ_RE = re.compile(r"[!/](home|net)(?:[ \t]+(.*))?", _HOME_FLAGS)
 _HOME_ACTION_WORDS = frozenset({"do", "confirm"})
 
-# /todo <text> and /shop <text> write, so like do/confirm they match only the
-# whole message. Bare /todo, /todos and /shop only read, so the last line of a
-# longer message is enough. The item text may be any script; the command word
-# is ASCII.
-TODO_OWN_MESSAGE = (
-    "Send `/todo`/`/shop` with its item as its own message; nothing was added."
-)
-_TODO_ADD_RE = re.compile(r"[!/](todo|shop)[ \t]+([^\r\n]+)", _HOME_FLAGS)
-_TODO_LIST_RE = re.compile(r"[!/](todos?|shop)", _HOME_FLAGS)
-
-
-def _extract_todo_command(text: str) -> tuple[str, ...] | None:
-    """("todo_add", word, item), ("todo_list", word or ""), ("usage", ...) or None."""
-    if m := _TODO_ADD_RE.fullmatch(text):
-        return ("todo_add", m.group(1).lower(), m.group(2).strip())
-    last_line = text.rsplit("\n", 1)[-1].strip()
-    if last_line != text and _TODO_ADD_RE.fullmatch(last_line):
-        return ("usage", TODO_OWN_MESSAGE)
-    for candidate in (text, last_line):
-        if m := _TODO_LIST_RE.fullmatch(candidate):
-            word = m.group(1).lower()
-            return ("todo_list", "shop" if word == "shop" else "")
-    return None
-
 
 def _extract_home_command(msg: str) -> tuple[str, ...] | None:
     """A parsed !home / !net command, or None.
@@ -919,8 +893,6 @@ def _extract_home_command(msg: str) -> tuple[str, ...] | None:
     only the whole stripped message, so on the last line they are ignored.
     """
     text = msg.strip()
-    if (todo_cmd := _extract_todo_command(text)) is not None:
-        return todo_cmd
     if m := _HOME_DO_RE.fullmatch(text):
         return ("do", m.group(1).lower(), m.group(2).lower())
     if m := _HOME_CONFIRM_RE.fullmatch(text):
@@ -959,10 +931,6 @@ async def _handle_home_command(cmd: tuple[str, ...], *, brain_db, profile) -> st
         return cmd[1]
     now = datetime.now(UTC)
     try:
-        if kind == "todo_add":
-            return await homelab_service.add_todo(cfg, cmd[1], cmd[2])
-        if kind == "todo_list":
-            return await homelab_service.list_todos(cfg, cmd[1])
         if kind == "do":
             return await homelab_service.request_action(
                 cfg, cmd[1], cmd[2], now, telegram.notify

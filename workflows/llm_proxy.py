@@ -28,6 +28,8 @@ import embeddings
 import heartbeat
 import telegram
 import tenant_profile
+from commands import REGISTRY
+from commands.registry import Ctx
 from homelab import HOMELAB_REPLY_MARKER
 
 logger = logging.getLogger("clawrange.llm_proxy")
@@ -1468,7 +1470,7 @@ _TIER_COMMANDS = frozenset(
 _CONFIRM_CODE_RE = re.compile(
     r"([!/]home\s+confirm\s+)\S+"
 )  # one-time codes stay out of logs
-_POISON_MARKERS = (
+_POISON_MARKERS: tuple[str, ...] = (
     "temporarily on pause",
     "took too long to respond",
     "<exec",
@@ -1476,6 +1478,8 @@ _POISON_MARKERS = (
     "<tool_call",
     HOMELAB_REPLY_MARKER,  # !home / !net replies carry attacker-chosen names
 )
+# Registered commands declare their own reply markers.
+_POISON_MARKERS = tuple(dict.fromkeys(_POISON_MARKERS + REGISTRY.markers()))
 
 # Appended as a TRAILING system message. LLMs weight instructions near the
 # end of context most heavily: at the start (where soul.md lives) it gets
@@ -1551,6 +1555,19 @@ async def chat_completions(
         return await heartbeat._handle_heartbeat(
             is_stream, brain_db=brain_db, profile=getattr(state, "profile", None)
         )
+
+    # Registered chat commands (commands/): one matcher, one dispatch. Their
+    # words are disjoint from the legacy families below.
+    reply = await REGISTRY.dispatch(
+        last_user_msg,
+        Ctx(
+            brain_db=brain_db,
+            profile=getattr(state, "profile", None),
+            scheduler=getattr(state, "scheduler", None),
+        ),
+    )
+    if reply is not None:
+        return chat_commands._reply(reply, is_stream)
 
     # Intercept !task commands — enqueue, list, cancel, reprioritize
     # Check both full message and last line (fallback when metadata stripping fails)

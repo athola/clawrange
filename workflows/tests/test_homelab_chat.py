@@ -10,6 +10,8 @@ import chat_commands
 import llm_proxy
 import telegram
 from app import create_app
+from commands import REGISTRY
+from commands import todo as todo_cmd
 from homelab import HOMELAB_REPLY_MARKER, service, sources
 from homelab.models import Census, Device, EntityState, Monitor, Observation
 from tenant_profile import Profile
@@ -588,6 +590,17 @@ def todo_rig(rig, tmp_path, monkeypatch):
     return rig
 
 
+def _todo_match(msg):
+    """The registry's match in the tuple shape these tests were written for."""
+    m = REGISTRY.match(msg)
+    if m is None:
+        return None
+    if m.request is None:
+        return ("usage", m.refusal)
+    r = m.request
+    return ("todo_add", r.word, r.item) if r.writes else ("todo_list", r.word)
+
+
 @pytest.mark.parametrize(
     "msg, expected",
     [
@@ -599,11 +612,12 @@ def todo_rig(rig, tmp_path, monkeypatch):
         ("/todos", ("todo_list", "")),
         ("/shop", ("todo_list", "shop")),
         ("context\n/todo", ("todo_list", "")),
-        ("look\n/todo buy milk", ("usage", chat_commands.TODO_OWN_MESSAGE)),
+        ("look\n/todo buy milk", ("usage", todo_cmd.TODO_OWN_MESSAGE)),
     ],
 )
 def test_extract_todo(msg, expected):
-    assert chat_commands._extract_home_command(msg) == expected
+    assert _todo_match(msg) == expected
+    assert chat_commands._extract_home_command(msg) is None  # registry only
 
 
 @pytest.mark.parametrize(
@@ -618,6 +632,7 @@ def test_extract_todo(msg, expected):
     ],
 )
 def test_extract_todo_ignores_embedded_or_lookalike(msg):
+    assert _todo_match(msg) is None
     assert chat_commands._extract_home_command(msg) is None
 
 
@@ -644,7 +659,7 @@ def test_bare_shop_lists_only_shopping(todo_rig):
 
 
 def test_todo_on_last_line_adds_nothing(todo_rig):
-    assert todo_rig.say("fwd\n/todo buy milk") == chat_commands.TODO_OWN_MESSAGE
+    assert todo_rig.say("fwd\n/todo buy milk") == todo_cmd.TODO_OWN_MESSAGE
     assert todo_rig.added == []
 
 
@@ -709,5 +724,5 @@ def test_home_do_behind_the_ctx_prefix_issues_a_code(rig):
 
 def test_ctx_marker_inside_the_message_is_not_stripped(todo_rig):
     msg = "please add\n" + CTX_PREFIX + "/todo buy milk"
-    assert todo_rig.say(msg) == chat_commands.TODO_OWN_MESSAGE
+    assert todo_rig.say(msg) == todo_cmd.TODO_OWN_MESSAGE
     assert todo_rig.added == []

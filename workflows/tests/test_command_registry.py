@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
+import chat_commands
+import llm_proxy
+from commands import REGISTRY
 from commands.registry import Command, Ctx, HelpLine, Parsed, Registry
 
 OWN = "Send `/note <text>` as its own message; nothing was saved."
@@ -147,3 +152,48 @@ def test_words_markers_menu_and_help(reg):
     assert help_text.startswith("NOTES\n")
     assert "/note <text>" in help_text and "Save a note" in help_text
     assert "/hush" in help_text
+
+
+# ─── the real registry, wired into the proxy ────────────────────────
+
+OPENCLAW_JSON = Path(__file__).parents[2] / "openclaw" / "config" / "openclaw.json"
+
+
+def _find_key(node, key):
+    if isinstance(node, dict):
+        if key in node:
+            return node[key]
+        node = list(node.values())
+    if isinstance(node, list):
+        for child in node:
+            if (found := _find_key(child, key)) is not None:
+                return found
+    return None
+
+
+def test_telegram_menu_matches_the_registry():
+    menu = _find_key(json.loads(OPENCLAW_JSON.read_text()), "customCommands")
+    assert menu == REGISTRY.menu()
+
+
+@pytest.mark.parametrize("word", sorted(REGISTRY.words()))
+def test_registry_words_are_disjoint_from_legacy_commands(word):
+    for msg in (f"/{word}", f"/{word} x"):
+        assert chat_commands._extract_task_command(msg) is None
+        assert chat_commands._extract_marketing_command(msg) is None
+        assert chat_commands._extract_persona_command(msg) is None
+        assert chat_commands._extract_home_command(msg) is None
+        assert msg not in llm_proxy._HELP_COMMANDS | llm_proxy._TIER_COMMANDS
+
+
+def test_every_registry_marker_is_stripped_from_history():
+    for marker in REGISTRY.markers():
+        assert marker in llm_proxy._POISON_MARKERS
+    assert len(llm_proxy._POISON_MARKERS) == len(set(llm_proxy._POISON_MARKERS))
+
+
+def test_help_covers_every_registered_usage():
+    text = chat_commands._handle_help().body.decode()
+    for cmd in REGISTRY.commands:
+        for line in cmd.usage:
+            assert line.usage in text
