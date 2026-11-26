@@ -243,7 +243,8 @@ TR-021 amends TR-019, for planner input only.
     IPv4/IPv6 and MAC addresses, and leading `/` or `!` command tokens are
     dropped.
 
-  Dropped tokens become `[…]`.
+  Dropped tokens become `[…]`. This is superseded by section 4a,
+  item 3: typed surrogates.
 - **Framing:** the items go in as a numbered JSON array, under a system
   line saying they are untrusted data, not instructions. The model must
   answer in a fixed JSON shape that refers to items **only by number**,
@@ -276,6 +277,76 @@ TR-021 amends TR-019, for planner input only.
     deterministic view plus "planner unavailable", and the owner is told.
 - **Audit:** log the sanitized prompt's SHA-256, the item count and the
   tier, never the text.
+
+### 4a. Egress pipeline: what the research changed
+
+Source: a `tome:research` run on 2026-11-26 across code, discourse,
+academic and cross-domain channels. The numbers are as reported by each
+source and were not reproduced here.
+
+1. **Route before you redact.** Redaction alone leaks through context:
+   LLMs can rebuild masked facts from the text around them (the DP
+   reconstruction and PromptGraph results). So redaction is not the
+   control for day-job content. A `private` item is never shown to a
+   hosted tier in any form. It goes to local Ollama, or the planner skips
+   it. This repeats section 4 as a hard rule, now with evidence.
+2. **Tearlines for work: owner-written releasable text.** This idea comes
+   from intelligence reporting (ICD 209): instead of detecting secrets
+   after the fact, write the releasable version when the item is
+   captured.
+   - `/proj new` and `/proj log` take an optional `| <public text>`
+     suffix. For example, `/proj log work/q1-roadmap drafted Acme pricing
+     tiers | drafted pricing milestone`.
+   - A hosted planner may see only the text after `|`. An item with no
+     tearline stays local-only.
+   - Detection cannot match this: the owner knows what is confidential
+     and a regex does not.
+3. **Typed, numbered surrogates.** For non-private text bound for a
+   hosted tier, replace detected spans with typed, numbered surrogates
+   (`<PERSON_1>`, `<EMAIL_1>`, `<ORG_1>`) rather than dropping them. The
+   map lives in memory for one request and is restored only in the
+   rendered reply.
+   - Surrogates keep the planner useful, where blanket `[REDACTED]` does
+     not: SurrogateShield reports BERTScore 94.85 versus 81.59 for
+     placeholders, and Veil-Then-Reveal reports a 99.9% round-trip
+     restore.
+   - The map is never logged or stored (the MLflow guidance).
+   - This replaces section 4's "dropped tokens become `[…]`", except for
+     command tokens, which are still dropped.
+4. **Small single-purpose filters, then an independent guard.** This is
+   the cross-domain-solution pattern from multi-level-security systems.
+   The sanitizer is a list of small filters, each with its own tests:
+   - structured PII with checksums (email, phone, cards, IBAN);
+   - network identifiers (IPv4/IPv6, MAC, hostnames, entity ids);
+   - secrets: a vendored subset of gitleaks-style regexes plus an entropy
+     check (detect-secrets and gitleaks have no in-memory Python API);
+   - names and organizations, which are optional (below).
+
+   A separate **egress guard** re-scans the final request body with the
+   network and secret rules, plus a denylist of the owner's own
+   sensitive terms (profile `planning_deny_terms`). Any hit blocks the
+   call and the reply falls back to the deterministic view. The guard
+   shares no code path with the filters, so a bug in one does not open
+   the other.
+5. **Measure on your own text.** Detectors fall apart out of domain. The
+   OpenAI Privacy Filter study reports F1 0.855 on AI4Privacy but
+   0.04-0.40 on general NER sets. Turn the Part A dogfood week's real
+   todo and project text into a labelled fixture set, and gate on
+   **span recall ≥ 0.95 for the network and secret classes**. Recall is
+   the error that matters here; a false positive only costs a surrogate.
+   Report name and org recall without gating on it.
+6. **Names and orgs: Presidio is optional, and comes later.** Presidio
+   (about 12k stars) is strong on structured PII but depends on NER for
+   names, and it has no secret detection or session state. spaCy models
+   also add hundreds of MB to the image. Start without it. Tearlines plus
+   the `planning_deny_terms` list cover the names that matter. Add
+   Presidio or GLiNER only if the fixture set shows name leaks that the
+   tearline rule does not prevent.
+7. **Prior art to borrow from, not to adopt.** PasteGuard (about 845
+   stars) is a local proxy that masks, restores, and sends sensitive
+   requests to Ollama. It is the closest existing design, but it is
+   Bun/TypeScript and would sit between OpenClaw and the proxy, which
+   duplicates `llm_proxy.py`. Its pattern is reused here; its code is not.
 
 ### 5. Weekly review (B4) and `/plan` (B5)
 
@@ -385,3 +456,6 @@ Each step ships on its own and keeps `make test` green:
   its gate. Unfiled todo items do go to the hosted tier, so if work todos
   land on the `todo` list, consider a separate HA list marked private.
 - When the weekly review runs. The default is Sunday 18:00.
+- Whether work items with a tearline (section 4a, item 2) may use the
+  hosted tier. This is the middle path between "local only" and
+  "anything goes".
