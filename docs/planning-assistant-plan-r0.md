@@ -45,9 +45,11 @@ From `workflows/tests/test_homelab_chat.py` (todo section) and
   a fixed order. No scanning, no entry points.
 - Import direction: `commands` imports `homelab`, never `chat_commands`
   or `llm_proxy`. `chat_commands` and `llm_proxy` import `commands`.
-- `llm_proxy.chat_completions` calls `REGISTRY.dispatch` immediately after
-  the heartbeat intercept and before `/task`. The words are disjoint from
-  every legacy family; a test asserts that.
+- `llm_proxy.chat_completions` calls `REGISTRY.dispatch` just before the
+  `/home` intercept, where `/todo` was evaluated before. Placing it right
+  after the heartbeat was tried and broke precedence: `/task x\n/todo`
+  became a todo listing instead of a task. A test pins that. The words
+  are also disjoint from every legacy family on a single line.
 - `_POISON_MARKERS` gains `REGISTRY.markers()`, de-duplicated.
 - `help`: the registry renders its groups after the hand-written
   sections; the todo lines leave the HOMELAB block.
@@ -59,18 +61,33 @@ From `workflows/tests/test_homelab_chat.py` (todo section) and
 Each task ends with a commit, and the tree stays green.
 
 1. **Characterization tests** for the table above, run against the
-   current code, in `workflows/tests/test_command_registry.py`. They pass
-   before any change.
+   current code. Most rows were already in `test_homelab_chat.py`; the
+   missing ones were added there. They pass before any change.
 2. **Registry core** with a fake command: whole-message and last-line
    matching, the write-on-last-line refusal, alias passing, ASCII word
    matching, exception wrapping, markers, help and menu rendering. Tests
    first.
 3. **Migrate todo**: `commands/todo.py`, remove `_extract_todo_command`
-   from `chat_commands`, point the characterization tests at
-   `REGISTRY.match`, keep `chat_commands.TODO_OWN_MESSAGE` as a re-export.
+   from `chat_commands`, point the existing todo tests at `REGISTRY.match`
+   through a small adapter that keeps their expected tuples, and import
+   `TODO_OWN_MESSAGE` from `commands.todo` (no re-export).
 4. **Wire the proxy**: dispatch call, markers, help, plus precedence and
    disjoint-word tests.
 5. **Menu-sync test** against `openclaw.json`.
+
+## Recorded deviations from the design
+
+- `Ctx` has no `clock` yet. No R0 handler needs it; B1 adds it.
+- A handler exception now replies `/<name> failed (<Type>); see the
+  workflows logs.` instead of `Homelab command failed (...)`. It logs to
+  `clawrange.commands`, which `app.py` routes to `docker logs`.
+- `help` renders the registry's groups after the hand-written sections.
+
+## Status (2026-11-26)
+
+Tasks 1-5 done: 044a05a, 3498873, 78070d9 and the precedence fix. The
+worktree gate is green (2521 unit tests, lint, typecheck, and 8 smoke-stub
+tests). The live gate has not run.
 
 ## Gates
 

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("clawrange.commands")  # app.py's handler
 
 # "/" or "!", an ASCII word, then optional single-line arguments.
 _COMMAND_RE = re.compile(r"[!/]([a-z][a-z0-9_]*)(?:[ \t]+([^\r\n]+))?", re.I | re.A)

@@ -726,3 +726,21 @@ def test_ctx_marker_inside_the_message_is_not_stripped(todo_rig):
     msg = "please add\n" + CTX_PREFIX + "/todo buy milk"
     assert todo_rig.say(msg) == todo_cmd.TODO_OWN_MESSAGE
     assert todo_rig.added == []
+
+
+# The registry dispatches where /todo used to be evaluated (just before
+# /home), so a legacy command whose argument ends in a /todo line still wins.
+@pytest.mark.parametrize(
+    "msg",
+    ["/task fix router\n/todo", "/task x\n/todo buy milk", "/sched list\n/todo"],
+)
+def test_legacy_command_with_a_trailing_todo_line_keeps_precedence(todo_rig, msg):
+    full = todo_rig.raw(msg)
+    assert not full.startswith(HOMELAB_REPLY_MARKER), full
+    assert todo_rig.added == []
+
+
+def test_todo_without_any_profile_says_not_configured(todo_rig):
+    todo_rig.app.state.profile = None
+    assert todo_rig.say("/todo buy milk") == "Homelab watch is not configured."
+    assert todo_rig.added == []

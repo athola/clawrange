@@ -197,3 +197,10 @@ def test_help_covers_every_registered_usage():
     for cmd in REGISTRY.commands:
         for line in cmd.usage:
             assert line.usage in text
+
+
+def test_failures_log_under_the_clawrange_logger(reg, caplog):
+    # app.py attaches the docker-logs handler to "clawrange" only.
+    from commands import registry
+
+    assert registry.logger.name.startswith("clawrange.")

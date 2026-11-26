@@ -1556,19 +1556,6 @@ async def chat_completions(
             is_stream, brain_db=brain_db, profile=getattr(state, "profile", None)
         )
 
-    # Registered chat commands (commands/): one matcher, one dispatch. Their
-    # words are disjoint from the legacy families below.
-    reply = await REGISTRY.dispatch(
-        last_user_msg,
-        Ctx(
-            brain_db=brain_db,
-            profile=getattr(state, "profile", None),
-            scheduler=getattr(state, "scheduler", None),
-        ),
-    )
-    if reply is not None:
-        return chat_commands._reply(reply, is_stream)
-
     # Intercept !task commands — enqueue, list, cancel, reprioritize
     # Check both full message and last line (fallback when metadata stripping fails)
     raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
@@ -1600,6 +1587,20 @@ async def chat_completions(
             brain_db=brain_db,
             profile_provider=state.profile_provider,
         )
+
+    # Registered chat commands (commands/): one matcher, one dispatch. This
+    # sits where /todo was evaluated before the registry, so a legacy command
+    # whose text ends in a /todo line (`/task x\n/todo`) keeps precedence.
+    reply = await REGISTRY.dispatch(
+        last_user_msg,
+        Ctx(
+            brain_db=brain_db,
+            profile=getattr(state, "profile", None),
+            scheduler=getattr(state, "scheduler", None),
+        ),
+    )
+    if reply is not None:
+        return chat_commands._reply(reply, is_stream)
 
     # Intercept !home / !net: answered from live homelab state by
     # deterministic code. Hostnames and entity names are attacker-chosen,
