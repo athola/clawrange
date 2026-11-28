@@ -1019,8 +1019,11 @@ async def _background_attempt(
     max_tokens: int,
     timeout: float,
     citations: bool = False,
+    reasoning: dict | None = None,
 ) -> str | None:
     """One background provider call: send, parse, log and update the breaker.
+
+    `reasoning` is OpenRouter's reasoning control, sent as given when set.
 
     Returns the reply text, or None after logging why (tier, HTTP status and
     the first 200 chars of the body). Every failure counts against the
@@ -1028,6 +1031,8 @@ async def _background_attempt(
     """
     api_key = os.getenv(CONFIG["providers"][provider]["env_key"], "")
     body = _prompt_body(prompt, max_tokens)
+    if reasoning is not None:
+        body["reasoning"] = reasoning
     try:
         resp = await asyncio.wait_for(
             _call_provider(provider, models, body, api_key, deadline=timeout),
@@ -1060,8 +1065,11 @@ async def _background_attempt(
             resp.text[:200],
         )
         return None
+    finish = ""
     try:
-        msg = resp.json()["choices"][0]["message"]
+        choice = resp.json()["choices"][0]
+        msg = choice["message"]
+        finish = choice.get("finish_reason") or ""
         text = (msg.get("content") or "").strip()
         if citations:
             refs = _extract_openrouter_citations(msg.get("annotations") or [])
@@ -1082,7 +1090,11 @@ async def _background_attempt(
             "background LLM: %s: empty reply: %s", tier_name, resp.text[:200]
         )
         _record_failure(tier_name)
-        _note_failure(tier_name, "empty reply")
+        # A reasoning model can spend all of max_tokens before it answers.
+        cause = "empty reply"
+        if finish == "length":
+            cause += " (max_tokens spent before any answer)"
+        _note_failure(tier_name, cause)
         return None
     _record_success(tier_name)
     _tier_failure_reason.pop(tier_name, None)
@@ -1158,6 +1170,7 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
         max_tokens,
         budget,
         citations=True,
+        reasoning=search_cfg.get("reasoning"),
     )
 
 

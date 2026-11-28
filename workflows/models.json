@@ -42,6 +42,7 @@
   },
   "search": {
     "provider": "openrouter",
-    "models": ["anthropic/claude-haiku-5.5:online"]
+    "models": ["anthropic/claude-haiku-5.5:online"],
+    "reasoning": {"enabled": false}
   }
 }

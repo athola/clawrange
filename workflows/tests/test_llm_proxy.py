@@ -5081,6 +5081,54 @@ class TestSearchPathDeadline:
         assert call.called
 
 
+class TestSearchReasoningBudget:
+    """The :online search model reasons by default; its reasoning ate the
+    whole max_tokens and the reply came back empty (finish_reason=length)."""
+
+    @patch.dict("os.environ", FAKE_ENV)
+    @patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=50.0))
+    def test_search_body_carries_configured_reasoning(self):
+        _reset_state()
+        bodies: list[dict] = []
+
+        async def capture(provider, models, body, api_key, deadline=None):
+            bodies.append(body)
+            return _mock_response(200)
+
+        with patch("llm_proxy._call_provider", side_effect=capture):
+            asyncio.run(llm_proxy._llm_call("q", web_search=True))
+        assert bodies[0]["reasoning"] == llm_proxy.CONFIG["search"]["reasoning"]
+        assert llm_proxy.CONFIG["search"]["reasoning"] == {"enabled": False}
+
+    @patch.dict("os.environ", FAKE_ENV)
+    def test_non_search_body_has_no_reasoning_key(self):
+        _reset_state()
+        bodies: list[dict] = []
+
+        async def capture(provider, models, body, api_key, deadline=None):
+            bodies.append(body)
+            return _mock_response(200)
+
+        with patch("llm_proxy._call_provider", side_effect=capture):
+            asyncio.run(llm_proxy._llm_call("q"))
+        assert bodies and all("reasoning" not in b for b in bodies)
+
+    @patch.dict("os.environ", FAKE_ENV)
+    @patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=50.0))
+    def test_truncated_empty_reply_names_the_token_budget(self):
+        _reset_state()
+        truncated = {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}]
+        }
+
+        async def reply(provider, models, body, api_key, deadline=None):
+            return _mock_response(200, truncated)
+
+        with patch("llm_proxy._call_provider", side_effect=reply):
+            assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) is None
+        assert "max_tokens" in llm_proxy.describe_last_failure()
+
+
 class TestAutoRetryPopsOnlyElapsedTiers:
     @patch.dict("os.environ", FAKE_ENV)
     @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
