@@ -97,7 +97,7 @@ def _log(brain_db, **over):
         "note": "private note",
     }
     fields.update(over)
-    ledger_store.insert(brain_db.conn, **fields)
+    ledger_store.insert(brain_db, **fields)
 
 
 @pytest.mark.asyncio

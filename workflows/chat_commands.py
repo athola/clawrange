@@ -99,7 +99,7 @@ HOMELAB (needs a profile with a homelab block)
   /home confirm <code>     Run it (code lasts 2 minutes, one use)
 
 LEDGER (needs a profile with a ledger block; each its own message)
-  /ledger add <amount> income|expense <alias> [category] [--date D] [note]
+  /ledger add <amount> income|expense <alias> [--cat C] [--date D] [note]
   /ledger hours <h> <alias>   Log hours against a client alias
   /ledger undo <id>        Record a reversal (entries are never edited)
   /ledger list [n] | month [YYYY-MM] | verify
@@ -987,15 +987,24 @@ def _extract_ledger_command(msg: str) -> tuple[str, str] | None:
     return None
 
 
+def _ledger_today(profile, *, now: datetime | None = None):
+    """Today in the operator's timezone: an evening entry in a US zone must
+    not be dated tomorrow (UTC), since entries cannot be edited."""
+    from zoneinfo import ZoneInfo
+
+    tz = tenant_profile.operator_timezone(profile, fallback="UTC")
+    return (now or datetime.now(UTC)).astimezone(ZoneInfo(tz)).date()
+
+
 def _handle_ledger_command(cmd: tuple[str, str], *, brain_db, profile) -> str:
     kind, arg = cmd
     if kind == "usage":
         return arg
     return ledger_service.handle(
         arg,
-        conn=brain_db.conn,
+        db=brain_db,
         cfg=ledger_service.LedgerConfig.from_profile(profile),
-        today=datetime.now(UTC).date(),
+        today=_ledger_today(profile),
     )
 
 

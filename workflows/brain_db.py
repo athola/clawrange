@@ -1495,8 +1495,14 @@ class BrainDB:
     @property
     def conn(self) -> sqlite3.Connection:
         """The open connection, for stores that own their own tables
-        (``ledger/store.py``). Brain pages and tasks go through methods."""
+        (``ledger/store.py``). Brain pages and tasks go through methods.
+        Hold ``lock`` around any use: the connection is shared."""
         return self._conn
+
+    @property
+    def lock(self) -> threading.RLock:
+        """The RLock every public method holds; outside stores take it too."""
+        return self._lock
 
     def homelab_load(self, key: str) -> tuple[dict | None, bool]:
         """(value, unreadable): absent is (None, False), a row that is not a

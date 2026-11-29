@@ -56,10 +56,12 @@ def rig(brain_db, monkeypatch):
 
 
 def test_add_income_records_and_echoes(rig):
-    reply = rig.say("/ledger add 450 income acme consulting --date 2026-11-20 kickoff")
+    reply = rig.say(
+        "/ledger add 450 income acme --cat consulting --date 2026-11-20 kickoff"
+    )
     assert "#1" in reply and "+$450.00" in reply and "acme" in reply
     assert "2026-11-20" in reply
-    row = store.get(rig.brain_db.conn, 1)
+    row = store.get(rig.brain_db, 1)
     assert row["amount_minor"] == 45000
     assert row["category"] == "consulting"
     assert row["note"] == "kickoff"
@@ -99,7 +101,7 @@ def test_usage_for_bare_and_malformed(rig):
 def test_buried_command_executes_nothing(rig):
     reply = rig.say("hey can you\n/ledger add 450 income acme")
     assert "own message" in reply
-    assert store.list_recent(rig.brain_db.conn, limit=5) == []
+    assert store.list_recent(rig.brain_db, limit=5) == []
 
 
 def test_metadata_envelope_is_accepted(rig):
@@ -150,9 +152,37 @@ def test_ledger_turns_never_go_upstream(rig, monkeypatch):
 
 
 def test_ledger_text_never_reaches_logs(rig, capsys, caplog):
-    rig.say("/ledger add 450 income secretclient tools a private note")
+    rig.say("/ledger add 450 income secretclient --cat tools a private note")
     out = capsys.readouterr()
     logged = out.out + out.err + caplog.text
     assert "secretclient" not in logged
     assert "450" not in logged
     assert "private note" not in logged
+
+
+def test_default_date_uses_the_operator_timezone(monkeypatch):
+    """21:00 in Chicago is already tomorrow in UTC; the entry must not be
+    dated tomorrow, because entries cannot be edited."""
+    from datetime import UTC, datetime
+
+    monkeypatch.delenv("SCHEDULER_TZ", raising=False)
+    profile = Profile(name="t", raw={"assistant": {"timezone": "America/Chicago"}})
+    now = datetime(2026, 11, 30, 3, 0, tzinfo=UTC)
+    assert chat_commands._ledger_today(profile, now=now).isoformat() == "2026-11-29"
+
+
+def test_undo_is_dated_in_the_operator_timezone(rig, monkeypatch):
+    from datetime import date
+
+    rig.say("/ledger add 5 income acme --date 2026-11-01")
+    monkeypatch.setattr(
+        chat_commands, "_ledger_today", lambda *a, **k: date(2026, 11, 29)
+    )
+    assert "2026-11-29" in rig.say("/ledger undo 1")
+
+
+def test_words_after_the_alias_are_the_note(rig):
+    rig.say("/ledger add 450 income acme first invoice")
+    row = store.get(rig.brain_db, 1)
+    assert row["category"] is None
+    assert row["note"] == "first invoice"

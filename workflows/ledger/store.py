@@ -1,17 +1,19 @@
 """Ledger store: the SQLite shell around ``ledger.models``.
 
-Works on the brain database connection (``BrainDB.conn``). The table and
-its append-only triggers are created by ``brain_db._init_schema``. Every
-insert reads the previous row's hash and writes its own in the same
-transaction, under a lock: one uvicorn worker, but the scheduler and
-request handlers share the connection.
+Public functions take the ``BrainDB`` and hold its RLock (``BrainDB.lock``)
+for the whole call, the same lock every BrainDB method takes. The
+connection is shared by request handlers and the scheduler, so a commit
+or rollback here must never land in the middle of another writer's
+transaction. The table and its append-only triggers are created by
+``brain_db._init_schema``. Every insert reads the previous row's hash and
+writes its own in one transaction.
 """
 
 from __future__ import annotations
 
+import functools
 import sqlite3
-import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date
 from typing import Any
 
@@ -19,7 +21,6 @@ from clock import utcnow_iso
 from ledger import models
 from ledger.models import LedgerError
 
-_LOCK = threading.Lock()
 _COLUMNS = ("id", *models.CANONICAL_FIELDS, "prev_hash", "hash")
 _SELECT = f"SELECT {', '.join(_COLUMNS)} FROM ledger_entries"
 
@@ -67,7 +68,7 @@ def _new_row(**fields: Any) -> dict[str, Any]:
     return row
 
 
-def insert(
+def _insert(
     conn: sqlite3.Connection,
     *,
     effective_date: str,
@@ -98,66 +99,66 @@ def insert(
         source=source,
         source_id=source_id,
     )
-    with _LOCK:
-        try:
-            if _is_duplicate(conn, source, source_id):
-                return {"status": "duplicate", "id": None}
-            new_id = _insert_row(conn, row)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+    try:
+        if _is_duplicate(conn, source, source_id):
+            return {"status": "duplicate", "id": None}
+        new_id = _insert_row(conn, row)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return {"status": "inserted", "id": new_id}
 
 
-def get(conn: sqlite3.Connection, entry_id: int) -> dict[str, Any] | None:
+def _get(conn: sqlite3.Connection, entry_id: int) -> dict[str, Any] | None:
     return _as_dict(conn.execute(f"{_SELECT} WHERE id = ?", (entry_id,)).fetchone())
 
 
-def reverse(conn: sqlite3.Connection, entry_id: int) -> dict[str, Any]:
+def _reverse(
+    conn: sqlite3.Connection, entry_id: int, *, today: date | None = None
+) -> dict[str, Any]:
     """Append a reversal of ``entry_id``: same kind, amount and qty."""
-    with _LOCK:
-        try:
-            original = get(conn, entry_id)
-            if original is None:
-                raise LedgerError(f"no entry {entry_id}")
-            if original["reverses_id"] is not None:
-                raise LedgerError(f"entry {entry_id} is a reversal; log a new entry")
-            if conn.execute(
-                "SELECT 1 FROM ledger_entries WHERE reverses_id = ?", (entry_id,)
-            ).fetchone():
-                raise LedgerError(f"entry {entry_id} is already reversed")
-            row = _new_row(
-                **{
-                    k: original[k]
-                    for k in (
-                        "book",
-                        "kind",
-                        "amount_minor",
-                        "currency",
-                        "qty",
-                        "counterparty",
-                        "category",
-                    )
-                },
-                effective_date=date.today().isoformat(),
-                note=f"reverses #{entry_id}",
-                reverses_id=entry_id,
-            )
-            new_id = _insert_row(conn, row)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+    try:
+        original = _get(conn, entry_id)
+        if original is None:
+            raise LedgerError(f"no entry {entry_id}")
+        if original["reverses_id"] is not None:
+            raise LedgerError(f"entry {entry_id} is a reversal; log a new entry")
+        if conn.execute(
+            "SELECT 1 FROM ledger_entries WHERE reverses_id = ?", (entry_id,)
+        ).fetchone():
+            raise LedgerError(f"entry {entry_id} is already reversed")
+        row = _new_row(
+            **{
+                k: original[k]
+                for k in (
+                    "book",
+                    "kind",
+                    "amount_minor",
+                    "currency",
+                    "qty",
+                    "counterparty",
+                    "category",
+                )
+            },
+            effective_date=(today or date.today()).isoformat(),
+            note=f"reverses #{entry_id}",
+            reverses_id=entry_id,
+        )
+        new_id = _insert_row(conn, row)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return {"status": "inserted", "id": new_id}
 
 
-def list_recent(conn: sqlite3.Connection, *, limit: int) -> list[dict[str, Any]]:
+def _list_recent(conn: sqlite3.Connection, *, limit: int) -> list[dict[str, Any]]:
     rows = conn.execute(f"{_SELECT} ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [d for r in rows if (d := _as_dict(r)) is not None]
 
 
-def verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
+def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
     """Recompute every hash in id order; report the first broken row."""
     prev = ""
     checked = 0
@@ -173,7 +174,7 @@ def verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
     return {"ok": True, "checked": checked}
 
 
-def count_since(conn: sqlite3.Connection, since: str) -> int:
+def _count_since(conn: sqlite3.Connection, since: str) -> int:
     """Entries recorded strictly after ``since`` (an entry_ts)."""
     row = conn.execute(
         "SELECT COUNT(*) FROM ledger_entries WHERE entry_ts > ?", (since,)
@@ -181,7 +182,7 @@ def count_since(conn: sqlite3.Connection, since: str) -> int:
     return int(row[0])
 
 
-def totals(conn: sqlite3.Connection, *, since: str | None) -> dict[str, dict]:
+def _totals(conn: sqlite3.Connection, *, since: str | None) -> dict[str, dict]:
     """Per-book aggregates of entries recorded after ``since`` (all if None)."""
     if since is None:
         rows = conn.execute(_SELECT).fetchall()
@@ -190,7 +191,7 @@ def totals(conn: sqlite3.Connection, *, since: str | None) -> dict[str, dict]:
     return models.aggregate(d for r in rows if (d := _as_dict(r)) is not None)
 
 
-def month_totals(conn: sqlite3.Connection, month: str) -> dict[str, dict]:
+def _month_totals(conn: sqlite3.Connection, month: str) -> dict[str, dict]:
     """Per-book aggregates for ``YYYY-MM`` by effective date."""
     rows = conn.execute(
         f"{_SELECT} WHERE substr(effective_date, 1, 7) = ?", (month,)
@@ -232,7 +233,7 @@ def _import_row(
     )
 
 
-def import_rows(
+def _import_rows(
     conn: sqlite3.Connection,
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -252,16 +253,37 @@ def import_rows(
         except LedgerError as exc:
             rejected.append({"index": index, "reason": str(exc)})
     inserted = duplicates = 0
-    with _LOCK:
-        try:
-            for row in valid:
-                if _is_duplicate(conn, row["source"], row["source_id"]):
-                    duplicates += 1
-                    continue
-                _insert_row(conn, row)
-                inserted += 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+    try:
+        for row in valid:
+            if _is_duplicate(conn, row["source"], row["source_id"]):
+                duplicates += 1
+                continue
+            _insert_row(conn, row)
+            inserted += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return {"inserted": inserted, "duplicates": duplicates, "rejected": rejected}
+
+
+def _brain_locked(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Public form: ``fn(db, ...)`` runs ``fn(db.conn, ...)`` under db.lock."""
+
+    @functools.wraps(fn)
+    def wrapper(db: Any, *args: Any, **kwargs: Any) -> Any:
+        with db.lock:
+            return fn(db.conn, *args, **kwargs)
+
+    return wrapper
+
+
+insert = _brain_locked(_insert)
+get = _brain_locked(_get)
+reverse = _brain_locked(_reverse)
+list_recent = _brain_locked(_list_recent)
+verify_chain = _brain_locked(_verify_chain)
+count_since = _brain_locked(_count_since)
+totals = _brain_locked(_totals)
+month_totals = _brain_locked(_month_totals)
+import_rows = _brain_locked(_import_rows)

@@ -384,7 +384,10 @@ A week with no new entries sends a one-line Telegram nudge instead of a
 task. A week with entries queues the `[DRAFT] income:` task with
 per-book totals (income, expense, net, hours, count) and nothing else.
 Without the block, `/ledger` replies "not configured" and the review
-behaves as before. The loader rejects unknown books, a lowercase
+behaves as before. A review task that is already pending still blocks
+the generator, so close any stale `[DRAFT] income:` task
+(`/task cancel <id>`) when you turn the ledger on. Default dates use
+the operator timezone (`SCHEDULER_TZ`, else `assistant.timezone`). The loader rejects unknown books, a lowercase
 currency, or a cap that is not a positive whole number.
 
 ## 9. Extending

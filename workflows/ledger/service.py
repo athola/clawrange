@@ -20,7 +20,8 @@ from ledger.models import LedgerError
 logger = logging.getLogger("clawrange.ledger")
 
 USAGE = """Ledger commands (each must be its own message):
-/ledger add <amount> income|expense <alias> [category] [--date YYYY-MM-DD] [note]
+/ledger add <amount> income|expense <alias> [note]
+    options: --cat <category>  --date YYYY-MM-DD
 /ledger hours <h> <alias> [--date YYYY-MM-DD] [note]
 /ledger undo <id>      (records a reversal; entries are never edited)
 /ledger list [n]
@@ -58,13 +59,13 @@ class LedgerConfig:
         )
 
 
-def _pop_date(tokens: list[str]) -> str | None:
-    """Remove ``--date X`` from ``tokens`` and return X (or None)."""
-    if "--date" not in tokens:
+def _pop_flag(tokens: list[str], flag: str) -> str | None:
+    """Remove ``<flag> X`` from ``tokens`` and return X (or None)."""
+    if flag not in tokens:
         return None
-    i = tokens.index("--date")
+    i = tokens.index(flag)
     if i + 1 >= len(tokens):
-        raise LedgerError("--date needs a YYYY-MM-DD value")
+        raise LedgerError(f"{flag} needs a value")
     value = tokens[i + 1]
     del tokens[i : i + 2]
     return value
@@ -100,17 +101,17 @@ def totals_lines(totals: dict[str, dict], currency: str) -> list[str]:
     ]
 
 
-def _add(conn, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
-    when = _pop_date(tokens)
+def _add(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
+    when = _pop_flag(tokens, "--date")
+    category = _pop_flag(tokens, "--cat")
     if len(tokens) < 3:
         return USAGE
     amount, kind, alias, *rest = tokens
     if kind not in models.MONEY_KINDS:
         raise LedgerError("the second word must be income or expense")
-    category = rest[0] if rest and not rest[0].startswith("--") else None
-    note = " ".join(rest[1:] if category else rest) or None
+    note = " ".join(rest) or None
     result = store.insert(
-        conn,
+        db,
         effective_date=models.parse_effective_date(when, today=today),
         book=cfg.book,
         kind=kind,
@@ -120,16 +121,16 @@ def _add(conn, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
         category=models.check_category(category),
         note=models.check_note(note),
     )
-    return "Recorded " + _entry_line(store.get(conn, result["id"]) or {}, cfg.currency)
+    return "Recorded " + _entry_line(store.get(db, result["id"]) or {}, cfg.currency)
 
 
-def _hours(conn, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
-    when = _pop_date(tokens)
+def _hours(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
+    when = _pop_flag(tokens, "--date")
     if len(tokens) < 2:
         return USAGE
     qty, alias, *rest = tokens
     result = store.insert(
-        conn,
+        db,
         effective_date=models.parse_effective_date(when, today=today),
         book=cfg.book,
         kind="hours",
@@ -139,12 +140,10 @@ def _hours(conn, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
         counterparty=models.check_alias(alias),
         note=models.check_note(" ".join(rest) or None),
     )
-    return "Recorded " + _entry_line(store.get(conn, result["id"]) or {}, cfg.currency)
+    return "Recorded " + _entry_line(store.get(db, result["id"]) or {}, cfg.currency)
 
 
-def handle(
-    args: str, *, conn: sqlite3.Connection, cfg: LedgerConfig | None, today: date
-) -> str:
+def handle(args: str, *, db: Any, cfg: LedgerConfig | None, today: date) -> str:
     """Reply text for ``/ledger <args>``. Never raises for bad input."""
     if cfg is None:
         return NOT_CONFIGURED
@@ -154,25 +153,25 @@ def handle(
     verb, rest = tokens[0].lower(), tokens[1:]
     try:
         if verb == "add":
-            return _add(conn, cfg, rest, today)
+            return _add(db, cfg, rest, today)
         if verb == "hours":
-            return _hours(conn, cfg, rest, today)
+            return _hours(db, cfg, rest, today)
         if verb == "undo" and len(rest) == 1 and _INT_RE.fullmatch(rest[0]):
-            result = store.reverse(conn, int(rest[0]))
-            row = store.get(conn, result["id"]) or {}
+            result = store.reverse(db, int(rest[0]), today=today)
+            row = store.get(db, result["id"]) or {}
             return "Recorded " + _entry_line(row, cfg.currency)
         if verb == "list" and len(rest) <= 1:
             n = int(rest[0]) if rest and _INT_RE.fullmatch(rest[0]) else 10
-            rows = store.list_recent(conn, limit=max(1, min(n, 50)))
+            rows = store.list_recent(db, limit=max(1, min(n, 50)))
             return "\n".join(_entry_line(r, cfg.currency) for r in rows) or "no entries"
         if verb == "month" and len(rest) <= 1:
             month = rest[0] if rest else today.strftime("%Y-%m")
             if not _MONTH_RE.fullmatch(month):
                 raise LedgerError("month must be YYYY-MM")
-            lines = totals_lines(store.month_totals(conn, month), cfg.currency)
+            lines = totals_lines(store.month_totals(db, month), cfg.currency)
             return "\n".join([f"Ledger {month}:", *lines])
         if verb == "verify" and not rest:
-            v = store.verify_chain(conn)
+            v = store.verify_chain(db)
             if v["ok"]:
                 return f"Chain ok: {v['checked']} entries verified."
             return (

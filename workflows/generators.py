@@ -1628,7 +1628,7 @@ async def income_review_generator(
         # TR-021: a review with nothing recorded is a nudge, decided here in
         # code, never an LLM draft. The task carries aggregates only.
         since = _last_income_review_at(brain_db)
-        if ledger_store.count_since(brain_db.conn, since) == 0:
+        if ledger_store.count_since(brain_db, since) == 0:
             logger.info("income_review: no ledger entries since %s, nudging", since)
             if not await telegram.notify(
                 f"No ledger entries since {since[:10]}. Log with /ledger add "
@@ -1636,7 +1636,7 @@ async def income_review_generator(
             ):
                 logger.warning("income_review: telegram nudge failed")
             return
-        totals = ledger_store.totals(brain_db.conn, since=since)
+        totals = ledger_store.totals(brain_db, since=since)
         lines = ledger_service.totals_lines(totals, cfg.currency)
         description += f" Ledger since {since[:10]}: " + "; ".join(lines) + "."
 

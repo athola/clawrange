@@ -319,7 +319,7 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   and `actions` (never put them in a committed profile). Activation runbook: `docs/homelab-guide.md`.
 
 **Ledger (chat only, mounted when the profile defines `ledger`)**
-- No HTTP routes. `/ledger add <amount> income|expense <alias> [category]
+- No HTTP routes. `/ledger add <amount> income|expense <alias> [--cat <category>]
   [--date YYYY-MM-DD] [note]`, `/ledger hours <h> <alias>`,
   `/ledger undo <id>`, `/ledger list [n]`, `/ledger month [YYYY-MM]`,
   `/ledger verify`, each as its own message. Use client aliases, never
