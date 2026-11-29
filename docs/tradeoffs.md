@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-022 | execute | accepted | Income ledger: local append-only store, `/ledger` entry, weekly review gated in code (no LLM draft without new entries) |
 | TR-021 | execute | accepted | Z.AI replaced by `claude-sub`: tmux-driven `claude` CLI on the subscription, tools stay with OpenClaw |
 | TR-020 | specify | accepted | Homelab watch is pull-only: polls HA, Kuma and the scanner census; never logs in to the router |
 | TR-019 | specify | accepted | Homelab data stays out of brain pages and LLM prompts (own table, internal census network, `[homelab]` history strip) |
@@ -131,6 +132,46 @@ the plan.
   chat race, which spent a subscription turn on most races the free tier
   won. A usage-limit 429 opens its breaker at once, so while the limit
   lasts requests skip it with no wasted attempt.
+
+## TR-022: Income ledger: append-only, local, and review gating in code
+
+- **Phase**: execute (proposed at brainstorm)
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the TR-014 income loop,
+  which queued 16 weekly reviews with no recorded balances (the
+  heartbeat's LLM worker invented "hold" answers until the 2026-11-15
+  `_FOREIGN_TASK` fix), facing reviews that cannot run without data, we
+  decided to add a **local, append-only ledger** (business, paper and
+  later real entries; corrections as reversal entries; integer minor
+  units; client aliases) with a `/ledger` chat command, and to **gate
+  the weekly review in code**: no new entries gets a one-line nudge,
+  never an LLM draft. This achieves reviews that run on recorded
+  numbers, accepting a new store and command to maintain.
+- **Constraints kept**: TR-014's rules stand. Nothing places orders or
+  moves money. Only aggregates reach `llm_proxy`, never merchant
+  strings. The profile stays tenant config, and the ledger code stays
+  generic.
+- **Options weighed**: profile-only (leaves the data gap open), a
+  separate profile (only one profile runs, via `CLAWRANGE_PROFILE`), a
+  quant repo first (deferred), and Plaid in slice 1 (deferred; a third
+  party would hold an access token).
+- **Negative consequences**: the ledger is not lender evidence (bank
+  statements and accounting P&L are). Paper sleeves wait for a price
+  source in slice 2.
+- **Changed since the brief**: a reversal keeps the original's kind and
+  sets `reverses_id`, with no separate `reversal` kind, so totals net
+  across months. The store lives on the brain connection (`BrainDB.conn`),
+  not in a separate file.
+- **Deferred**: paper-trading books (they need a price source), bank
+  adapters (bank CSV export, Plaid, SimpleFIN or Actual), monthly
+  reconciliation, and accounting exports.
+- **Evidence**: `workflows/ledger/`, `ledger_entries` DDL and triggers in
+  `workflows/brain_db.py`, `_extract_ledger_command` in
+  `workflows/chat_commands.py`, the history drop in
+  `workflows/llm_proxy.py`, gating in `income_review_generator`; tests in
+  `workflows/tests/test_ledger_{models,store,command}.py` and
+  `test_income_review.py`.
+
 ## TR-020: Homelab watch is pull-only and reads the scanner's census
 
 - **Phase**: specify

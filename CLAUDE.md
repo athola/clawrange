@@ -71,8 +71,8 @@ Tailscale and Caddy gateway.
     anti-hallucination guard, balance circuit breaker; dispatches chat
     commands and heartbeats to the modules below
   - `chat_commands.py`: `/tier`, `!help`, `!task`, `!home`, `!net`, `!persona` (alias
-    `!learn`), `/sched`, `/scan` and `/projects` chat commands handled
-    inside the proxy
+    `!learn`), `/ledger`, `/sched`, `/scan` and `/projects` chat commands
+    handled inside the proxy
   - `heartbeat.py`: heartbeat interceptor (`_handle_heartbeat`, task
     selection and settling, stale-active reaping, proactive scan, thinking
     prompts, soul.md loading) plus the heartbeat-only helpers and state
@@ -118,6 +118,15 @@ Tailscale and Caddy gateway.
     Telegram-only confirmation code. See `docs/homelab-guide.md`
   - `homelab_api.py`: `/homelab/*` and `/healthz/homelab` (mounted only
     when the profile defines `homelab`)
+  - `ledger/`: income ledger (TR-022). Pure core (`models`: amounts in
+    integer cents, aliases, hash chain, aggregates) and shell (`store` on
+    `BrainDB.conn`, table `ledger_entries` kept append-only by triggers,
+    reversals instead of edits, `import_rows` seam for bank adapters;
+    `service`: the `/ledger` command, active only when the profile has a
+    `ledger` block). Replies carry `[ledger]`; the proxy drops those
+    replies and earlier `/ledger` user turns from forwarded history. The
+    weekly `income_review` is gated on new entries in code and gets
+    per-book totals only
   - `tests/`: pytest suite (app, brain, llm_proxy, marketing, telegram,
     profile, persona, persona_api, persona_learning, connectors, crm,
     crm_api, lifespan)
@@ -337,6 +346,13 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   that source is off. `HOMELAB_HA_LOCAL` points at a gitignored YAML file
   under `config/homelab/` that adds real entity ids to `ignore_entities`
   and `actions` (never put them in a committed profile). Activation runbook: `docs/homelab-guide.md`.
+
+**Ledger (chat only, mounted when the profile defines `ledger`)**
+- No HTTP routes. `/ledger add <amount> income|expense <alias> [--cat <category>]
+  [--date YYYY-MM-DD] [note]`, `/ledger hours <h> <alias>`,
+  `/ledger undo <id>`, `/ledger list [n]`, `/ledger month [YYYY-MM]`,
+  `/ledger verify`, each as its own message. Use client aliases, never
+  real names.
 
 **Canary**
 - `POST /webhook/test`: echo payload back

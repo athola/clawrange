@@ -29,6 +29,7 @@ import heartbeat
 import telegram
 import tenant_profile
 from homelab import HOMELAB_REPLY_MARKER
+from ledger import LEDGER_REPLY_MARKER
 
 logger = logging.getLogger("clawrange.llm_proxy")
 
@@ -1529,6 +1530,7 @@ _POISON_MARKERS = (
     "[[exec",
     "<tool_call",
     HOMELAB_REPLY_MARKER,  # !home / !net replies carry attacker-chosen names
+    LEDGER_REPLY_MARKER,  # /ledger replies carry the operator's money (TR-022)
 )
 
 # Appended as a TRAILING system message. LLMs weight instructions near the
@@ -1579,6 +1581,8 @@ async def chat_completions(
     last_user_msg = _get_last_user_message(messages)
     msg_lower = last_user_msg.lower().strip()
     shown = _CONFIRM_CODE_RE.sub(r"\1******", msg_lower[:200])
+    if chat_commands._extract_ledger_command(last_user_msg) is not None:
+        shown = "/ledger <redacted>"  # money and client aliases stay out of logs
     print(f"[PROXY] extracted msg: {shown!r} stream={is_stream}", flush=True)
     # Intercept !help — return full command reference
     last_line = msg_lower.rstrip().rsplit("\n", 1)[-1].strip()
@@ -1649,6 +1653,27 @@ async def chat_completions(
             brain_db=brain_db,
             profile=getattr(state, "profile", None),
         )
+
+    # Intercept /ledger: money and client aliases, answered by code only.
+    ledger_cmd = chat_commands._extract_ledger_command(last_user_msg)
+    if ledger_cmd is not None:
+        return await chat_commands._dispatch_ledger_command(
+            ledger_cmd,
+            is_stream,
+            brain_db=brain_db,
+            profile=getattr(state, "profile", None),
+        )
+
+    # Earlier /ledger commands are the operator's money: drop those user
+    # turns from forwarded history along with their [ledger] replies.
+    messages = [
+        msg
+        for msg in messages
+        if not (
+            msg.get("role") == "user"
+            and chat_commands._extract_ledger_command(_get_last_user_message([msg]))
+        )
+    ]
 
     # Strip poisoned assistant messages from conversation history.
     # Uses both static markers (synthetic responses, tool hallucinations)
