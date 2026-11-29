@@ -476,6 +476,48 @@ class BrainDB:
             )
         """)
 
+        # Income ledger (TR-021): append-only money and hours entries, read
+        # and written by ledger/store.py. Never brain pages, which get
+        # embedded and searched; never sent to an LLM except as aggregates.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ledger_entries (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_ts        TEXT NOT NULL,
+                effective_date  TEXT NOT NULL,
+                book            TEXT NOT NULL,
+                kind            TEXT NOT NULL
+                    CHECK (kind IN ('income', 'expense', 'hours')),
+                amount_minor    INTEGER NOT NULL CHECK (amount_minor >= 0),
+                currency        TEXT NOT NULL DEFAULT 'USD',
+                qty             TEXT,
+                counterparty    TEXT NOT NULL,
+                category        TEXT,
+                note            TEXT,
+                source          TEXT NOT NULL DEFAULT 'chat',
+                source_id       TEXT,
+                reverses_id     INTEGER REFERENCES ledger_entries(id),
+                prev_hash       TEXT NOT NULL,
+                hash            TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_source_id"
+            " ON ledger_entries(source, source_id) WHERE source_id IS NOT NULL"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_reverses"
+            " ON ledger_entries(reverses_id) WHERE reverses_id IS NOT NULL"
+        )
+        for verb, name in (
+            ("UPDATE", "ledger_no_update"),
+            ("DELETE", "ledger_no_delete"),
+        ):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS {name}
+                BEFORE {verb} ON ledger_entries
+                BEGIN SELECT RAISE(ABORT, 'ledger_entries is append-only'); END
+            """)
+
         # Databases created before claimed_at existed: add it in place. The
         # stale-active reaper needs the claim time, not the creation time.
         task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
@@ -1449,6 +1491,12 @@ class BrainDB:
             (source, listing_id, target, float(price), utcnow_iso(), title),
         )
         self._conn.commit()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """The open connection, for stores that own their own tables
+        (``ledger/store.py``). Brain pages and tasks go through methods."""
+        return self._conn
 
     def homelab_load(self, key: str) -> tuple[dict | None, bool]:
         """(value, unreadable): absent is (None, False), a row that is not a
