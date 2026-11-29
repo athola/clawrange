@@ -1525,6 +1525,8 @@ async def chat_completions(
     last_user_msg = _get_last_user_message(messages)
     msg_lower = last_user_msg.lower().strip()
     shown = _CONFIRM_CODE_RE.sub(r"\1******", msg_lower[:200])
+    if chat_commands._extract_ledger_command(last_user_msg) is not None:
+        shown = "/ledger <redacted>"  # money and client aliases stay out of logs
     print(f"[PROXY] extracted msg: {shown!r} stream={is_stream}", flush=True)
     # Intercept !help — return full command reference
     last_line = msg_lower.rstrip().rsplit("\n", 1)[-1].strip()

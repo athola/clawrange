@@ -147,3 +147,12 @@ def test_ledger_turns_never_go_upstream(rig, monkeypatch):
     assert "secretclient" not in sent
     assert "450" not in sent
     assert "weather" in sent
+
+
+def test_ledger_text_never_reaches_logs(rig, capsys, caplog):
+    rig.say("/ledger add 450 income secretclient tools a private note")
+    out = capsys.readouterr()
+    logged = out.out + out.err + caplog.text
+    assert "secretclient" not in logged
+    assert "450" not in logged
+    assert "private note" not in logged
