@@ -1,0 +1,149 @@
+"""/ledger chat command and its privacy rules (TR-021). Synthetic data."""
+
+import json
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+import chat_commands
+import llm_proxy
+from app import create_app
+from ledger import LEDGER_REPLY_MARKER, store
+from tenant_profile import Profile
+
+TOKEN = "ledger-chat-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+BLOCK = {"books": ["business"], "currency": "USD", "max_amount": 5000}
+
+
+@pytest.fixture()
+def rig(brain_db, monkeypatch):
+    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+
+    async def no_llm(*a, **k):
+        raise AssertionError("/ledger must not call an LLM")
+
+    monkeypatch.setattr(llm_proxy, "_call_provider", no_llm)
+    monkeypatch.setattr(llm_proxy, "_llm_call", no_llm)
+    app = create_app(brain_db=brain_db)
+    app.state.profile = Profile(name="t", raw={"ledger": BLOCK})
+    client = TestClient(app, raise_server_exceptions=False)
+
+    class Rig:
+        pass
+
+    r = Rig()
+    r.app, r.client, r.brain_db = app, client, brain_db
+
+    def raw(text):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": text}]},
+            headers=AUTH,
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["choices"][0]["message"]["content"]
+
+    def say(text):
+        first, _, rest = raw(text).partition("\n")
+        assert first == LEDGER_REPLY_MARKER
+        return rest
+
+    r.raw, r.say = raw, say
+    return r
+
+
+def test_add_income_records_and_echoes(rig):
+    reply = rig.say("/ledger add 450 income acme consulting --date 2026-11-20 kickoff")
+    assert "#1" in reply and "+$450.00" in reply and "acme" in reply
+    assert "2026-11-20" in reply
+    row = store.get(rig.brain_db.conn, 1)
+    assert row["amount_minor"] == 45000
+    assert row["category"] == "consulting"
+    assert row["note"] == "kickoff"
+
+
+def test_add_expense_is_negative_in_reply(rig):
+    assert "-$12.50" in rig.say("/ledger add 12.50 expense hosting")
+
+
+def test_bang_form_parses_too(rig):
+    assert "+$5.00" in rig.say("!ledger add 5 income acme")
+
+
+def test_hours_undo_list_month_verify(rig):
+    rig.say("/ledger hours 6 acme")
+    rig.say("/ledger add 100 income acme")
+    assert "#3" in rig.say("/ledger undo 2")
+    listing = rig.say("/ledger list")
+    assert listing.index("#3") < listing.index("#1")
+    month = rig.say("/ledger month")
+    assert "net $0.00" in month and "hours 6" in month
+    assert "ok" in rig.say("/ledger verify").lower()
+
+
+def test_errors_are_plain_messages(rig):
+    assert "cap" in rig.say("/ledger add 9999 income acme")
+    assert "alias" in rig.say("/ledger add 5 income Acme")
+    assert "future" in rig.say("/ledger add 5 income acme --date 2999-01-01")
+    assert "no entry" in rig.say("/ledger undo 42")
+
+
+def test_usage_for_bare_and_malformed(rig):
+    assert "/ledger add" in rig.say("/ledger")
+    assert "/ledger add" in rig.say("/ledger frobnicate")
+
+
+def test_buried_command_executes_nothing(rig):
+    reply = rig.say("hey can you\n/ledger add 450 income acme")
+    assert "own message" in reply
+    assert store.list_recent(rig.brain_db.conn, limit=5) == []
+
+
+def test_metadata_envelope_is_accepted(rig):
+    msg = (
+        'Conversation info (untrusted metadata):\n```json\n{"chat": 1}\n```\n\n'
+        "/ledger add 5 income acme"
+    )
+    assert "+$5.00" in rig.say(msg)
+
+
+def test_not_configured_without_block(rig):
+    rig.app.state.profile = Profile(name="t", raw={})
+    assert "not configured" in rig.say("/ledger add 5 income acme")
+
+
+def test_non_ledger_messages_are_not_intercepted():
+    assert chat_commands._extract_ledger_command("ledger is a word") is None
+    assert chat_commands._extract_ledger_command("/ledgerx add 5") is None
+
+
+def test_ledger_turns_never_go_upstream(rig, monkeypatch):
+    body = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+    caller = AsyncMock(
+        return_value=httpx.Response(200, content=json.dumps(body).encode())
+    )
+    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
+    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    cmd = "/ledger add 450 income secretclient"
+    reply = rig.raw(cmd)
+    wrapped = 'Sender (untrusted metadata):\n```json\n{"name": "x"}\n```\n\n' + cmd
+    messages = [
+        {"role": "user", "content": wrapped},
+        {"role": "assistant", "content": reply},
+        {"role": "user", "content": [{"type": "text", "text": cmd}]},
+        {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+        {"role": "user", "content": "what's the weather?"},
+    ]
+    resp = rig.client.post(
+        "/v1/chat/completions", json={"messages": messages}, headers=AUTH
+    )
+    assert resp.status_code == 200
+    sent = json.dumps(caller.call_args.args[2]["messages"])
+    assert "secretclient" not in sent
+    assert "450" not in sent
+    assert "weather" in sent

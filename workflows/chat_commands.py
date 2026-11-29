@@ -35,6 +35,8 @@ from homelab import HOMELAB_REPLY_MARKER
 from homelab import report as homelab_report
 from homelab import service as homelab_service
 from homelab.config import HomelabConfig
+from ledger import LEDGER_REPLY_MARKER
+from ledger import service as ledger_service
 from tasks_api import TaskCreate
 
 logger = logging.getLogger("clawrange.chat_commands")
@@ -95,6 +97,12 @@ HOMELAB (needs a profile with a homelab block)
                            Ask to run an allowlisted action; the code
                            arrives as a separate Telegram message
   /home confirm <code>     Run it (code lasts 2 minutes, one use)
+
+LEDGER (needs a profile with a ledger block; each its own message)
+  /ledger add <amount> income|expense <alias> [category] [--date D] [note]
+  /ledger hours <h> <alias>   Log hours against a client alias
+  /ledger undo <id>        Record a reversal (entries are never edited)
+  /ledger list [n] | month [YYYY-MM] | verify
 
 PERSONA
   /persona <feedback>      Queue a persona enhancement as a [DRAFT] proposal
@@ -958,3 +966,43 @@ async def _dispatch_home_command(
     # The marker leads every reply (usage and denials too) so llm_proxy can
     # keep these turns out of the history it forwards upstream.
     return _reply(f"{HOMELAB_REPLY_MARKER}\n{text}", is_stream)
+
+
+# ─── /ledger (TR-021) ────────────────────────────────────────────────
+
+# The whole stripped message, ASCII, one line: a /ledger line quoted or
+# buried in longer text (a paste, a forward) must never record money.
+_LEDGER_RE = re.compile(r"[!/]ledger(?:[ \t]+([^\n]*))?", re.IGNORECASE | re.ASCII)
+
+
+def _extract_ledger_command(msg: str) -> tuple[str, str] | None:
+    """("run", args) for a whole-message /ledger, ("usage", text) when it
+    sits on the last line of a longer message, else None."""
+    text = msg.strip()
+    if m := _LEDGER_RE.fullmatch(text):
+        return ("run", (m.group(1) or "").strip())
+    last_line = text.rsplit("\n", 1)[-1].strip()
+    if last_line != text and _LEDGER_RE.fullmatch(last_line):
+        return ("usage", ledger_service.OWN_MESSAGE)
+    return None
+
+
+def _handle_ledger_command(cmd: tuple[str, str], *, brain_db, profile) -> str:
+    kind, arg = cmd
+    if kind == "usage":
+        return arg
+    return ledger_service.handle(
+        arg,
+        conn=brain_db.conn,
+        cfg=ledger_service.LedgerConfig.from_profile(profile),
+        today=datetime.now(UTC).date(),
+    )
+
+
+async def _dispatch_ledger_command(
+    cmd: tuple[str, str], is_stream: bool = False, *, brain_db, profile
+) -> JSONResponse | StreamingResponse:
+    text = _handle_ledger_command(cmd, brain_db=brain_db, profile=profile)
+    # The marker leads every reply so llm_proxy drops these turns (and the
+    # /ledger user turns) from the history it forwards upstream.
+    return _reply(f"{LEDGER_REPLY_MARKER}\n{text}", is_stream)
