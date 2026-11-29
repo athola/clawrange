@@ -507,3 +507,45 @@ def test_homelab_hard_denied_or_bad_actions_rejected_at_validation(tmp_path, act
     load = _homelab_profile(tmp_path, f"home_assistant:\n  actions:\n    - {action}\n")
     with pytest.raises(ProfileError, match="actions"):
         load()
+
+
+# ─── ledger block (TR-021) ──────────────────────────────────────────
+
+
+def test_ledger_block_valid(tmp_path):
+    _write_profile(
+        tmp_path,
+        "acme",
+        """\
+        profile: acme
+        ledger:
+          books: [business]
+          currency: USD
+          max_amount: 5000
+        """,
+    )
+    p = load_profile("acme", profiles_dir=tmp_path, known_generator_kinds=KNOWN_KINDS)
+    assert p.raw["ledger"]["books"] == ["business"]
+
+
+@pytest.mark.parametrize(
+    ("block", "match"),
+    [
+        ("nope", "ledger must be a mapping"),
+        ("{books: []}", "books"),
+        ("{books: [casino]}", "books"),
+        ("{books: [business], currency: usd}", "currency"),
+        ("{books: [business], max_amount: 0}", "max_amount"),
+        ("{books: [business], max_amount: 1.5}", "max_amount"),
+        ("{books: [business], max_amount: true}", "max_amount"),
+    ],
+)
+def test_ledger_block_invalid(tmp_path, block, match):
+    _write_profile(tmp_path, "acme", f"profile: acme\nledger: {block}\n")
+    with pytest.raises(ProfileError, match=match):
+        load_profile("acme", profiles_dir=tmp_path, known_generator_kinds=KNOWN_KINDS)
+
+
+def test_marketing_profile_opts_into_ledger():
+    p = load_profile("marketing")
+    assert "business" in p.raw["ledger"]["books"]
