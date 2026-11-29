@@ -112,6 +112,27 @@ def test_metadata_envelope_is_accepted(rig):
     assert "+$5.00" in rig.say(msg)
 
 
+def test_openclaw_2026_11_6_context_marker_is_accepted(rig):
+    # 2026.11.6 labels the block with a ctx marker and puts the timestamp
+    # envelope in front of the label, not in front of the command.
+    msg = (
+        "[Sun 2026-11-29 15:04 CST] Conversation info: ⟦openclaw:ctx⟧\n"
+        '```json\n{"sender":{"id":"1","name":"op"},"chat":{"id":"2"}}\n```\n\n'
+        "/ledger add 5 income acme"
+    )
+    assert "+$5.00" in rig.say(msg)
+
+
+def test_ctx_marker_does_not_unbury_a_command(rig):
+    msg = (
+        "Conversation info: ⟦openclaw:ctx⟧\n"
+        '```json\n{"chat": 1}\n```\n\n'
+        "hey can you\n/ledger add 450 income acme"
+    )
+    assert "own message" in rig.say(msg)
+    assert store.list_recent(rig.brain_db, limit=5) == []
+
+
 def test_not_configured_without_block(rig):
     rig.app.state.profile = Profile(name="t", raw={})
     assert "not configured" in rig.say("/ledger add 5 income acme")

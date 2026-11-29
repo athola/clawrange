@@ -811,9 +811,11 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
 # Regex to strip OpenClaw's metadata prefix from user messages.
 # Format: "<label> (untrusted metadata):\n```json\n{...}\n```\n<actual message>"
 # OpenClaw can stack several blocks (Conversation info, Sender, ...), so all
-# leading ones are removed.
+# leading ones are removed. 2026.11.6 labels them "<label>: ⟦openclaw:ctx⟧"
+# instead, with the timestamp envelope in front of the label.
 _OPENCLAW_META_RE = re.compile(
-    r"^(?:[^\n]*\(untrusted metadata\)\s*:\s*```json\s*\{.*?\}\s*```\s*)+",
+    r"^(?:[^\n]*(?:\(untrusted metadata\)\s*:|:\s*⟦openclaw:[a-z_-]+⟧)"
+    r"\s*```json\s*\{.*?\}\s*```\s*)+",
     re.DOTALL | re.IGNORECASE,
 )
 
