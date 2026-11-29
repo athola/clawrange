@@ -15,7 +15,7 @@ import os
 import re
 import statistics
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -35,6 +35,8 @@ from homelab import report as homelab_report
 from homelab import service as homelab_service
 from homelab import sources as homelab_sources
 from homelab.config import HomelabConfig
+from ledger import service as ledger_service
+from ledger import store as ledger_store
 
 if TYPE_CHECKING:
     from reddit_search import RedditPost
@@ -1581,6 +1583,28 @@ def _income_review_checklist(profile_name: str | None = None) -> str:
     )
 
 
+def _ledger_config(profile_name: str | None):
+    """The profile's ledger config, or None (no block, or unloadable)."""
+    try:
+        profile = tenant_profile.load_profile(profile_name)
+    except Exception as exc:
+        logger.warning("income_review: profile unavailable for ledger: %s", exc)
+        return None
+    return ledger_service.LedgerConfig.from_profile(profile)
+
+
+def _last_income_review_at(brain_db) -> str:
+    """created_at of the newest income review task, else 7 days ago."""
+    stamps = [
+        t["created_at"]
+        for t in brain_db.list_tasks()
+        if (t.get("description") or "").startswith(INCOME_REVIEW_DESC)
+    ]
+    if stamps:
+        return max(stamps)
+    return (datetime.now(UTC) - timedelta(days=7)).isoformat()
+
+
 async def income_review_generator(
     brain_db, profile_name: str | None = None, **kwargs
 ) -> None:
@@ -1598,11 +1622,25 @@ async def income_review_generator(
         logger.info("income_review: review already queued, skipping")
         return
 
-    brain_db.create_task(
-        f"{INCOME_REVIEW_DESC} — {_income_review_checklist(profile_name)}",
-        priority=2,
-        source="schedule",
-    )
+    description = f"{INCOME_REVIEW_DESC} — {_income_review_checklist(profile_name)}"
+    cfg = _ledger_config(profile_name)
+    if cfg is not None:
+        # TR-022: a review with nothing recorded is a nudge, decided here in
+        # code, never an LLM draft. The task carries aggregates only.
+        since = _last_income_review_at(brain_db)
+        if ledger_store.count_since(brain_db, since) == 0:
+            logger.info("income_review: no ledger entries since %s, nudging", since)
+            if not await telegram.notify(
+                f"No ledger entries since {since[:10]}. Log with /ledger add "
+                "<amount> income|expense <alias> (or /ledger hours <h> <alias>)."
+            ):
+                logger.warning("income_review: telegram nudge failed")
+            return
+        totals = ledger_store.totals(brain_db, since=since)
+        lines = ledger_service.totals_lines(totals, cfg.currency)
+        description += f" Ledger since {since[:10]}: " + "; ".join(lines) + "."
+
+    brain_db.create_task(description, priority=2, source="schedule")
     logger.info("income_review: enqueued weekly review")
     if not await telegram.notify(
         "📋 Weekly income review queued — claim the [DRAFT] task to run it."
