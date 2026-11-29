@@ -87,7 +87,7 @@ def _entry_line(row: dict[str, Any], currency: str) -> str:
     )
 
 
-def _totals_lines(totals: dict[str, dict], currency: str) -> list[str]:
+def totals_lines(totals: dict[str, dict], currency: str) -> list[str]:
     if not totals:
         return ["no entries"]
     fmt = models.format_minor
@@ -169,7 +169,7 @@ def handle(
             month = rest[0] if rest else today.strftime("%Y-%m")
             if not _MONTH_RE.fullmatch(month):
                 raise LedgerError("month must be YYYY-MM")
-            lines = _totals_lines(store.month_totals(conn, month), cfg.currency)
+            lines = totals_lines(store.month_totals(conn, month), cfg.currency)
             return "\n".join([f"Ledger {month}:", *lines])
         if verb == "verify" and not rest:
             v = store.verify_chain(conn)
