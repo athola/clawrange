@@ -395,6 +395,12 @@ seeds:
     cron: 30 7 * * *
     catch_up: true
     kwargs: {}
+  - id: paper_sleeves
+    name: Paper sleeves (simulated weekly bars, never trades)
+    kind: paper_sleeves
+    cron: 30 6 * * *
+    catch_up: true
+    kwargs: {}
   - id: daily-research-pulse
     name: Daily research freshness pulse via tome bridge
     kind: research_pulse

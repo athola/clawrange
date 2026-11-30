@@ -48,6 +48,43 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan.
 
+## TR-022: Paper sleeves live in their own append-only store, with rules pre-registered by hash
+
+- **Phase**: execute (proposed at specify)
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of building a 12-month
+  paper track record that a lender or investor can trust, facing the
+  risk that paper P&L mixes with business money and that rules get
+  quietly tuned after the fact, we decided to keep paper events in a
+  **separate append-only `paper_events` table** with its own hash chain,
+  and to **pre-register each sleeve's rule by hash**. The hash covers
+  the rule, costs, start cash, price source and fill-model version, and
+  a change starts a new track. Fills happen at the next bar's raw open
+  and are written as separate events from signals. This achieves a
+  record that cannot be restated or backfilled, accepting a second store
+  and a slower start, because new tracks begin at registration with no
+  historical fills.
+- **Options weighed**: new ledger books and kinds (the `kind` CHECK
+  can't change without rebuilding an append-only table, and money would
+  mix), a JSON log file (no constraints or chain on the brain
+  connection), and backfilled history (a backtest that looks like a
+  track record).
+- **Negative consequences**: the ETF track holds only cash until the
+  first month boundary, and adjusted-price restatements mean the stored
+  signal inputs and a fresh recomputation can differ (by design, the
+  stored ones win).
+- **Changed since the spec**: stable assets are declared in the profile
+  (`paper.stable_assets`), so core code names no tenant's stablecoin.
+  A cash shortfall is shared pro-rata across buys (`_fit_buys`); changing
+  that needs a `FILL_MODEL_VERSION` bump. A labelled backtest may be
+  computed on demand from the same `replay.plan`, but is never written to
+  `paper_events` or merged into live results.
+- **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
+  `workflows/brain_db.py`, `paper_sleeves_generator` and `_paper_lines`
+  in `workflows/generators.py`; tests in
+  `workflows/tests/test_paper_{store,models,rules,fills,sources,replay,service,generator}.py`
+  (the one-pass versus bar-by-bar equivalence test covers AC-6.2).
+
 ## TR-021: Income ledger: append-only, local, and review gating in code
 
 - **Phase**: execute (proposed at brainstorm)

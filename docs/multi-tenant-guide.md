@@ -390,6 +390,36 @@ the generator, so close any stale `[DRAFT] income:` task
 the operator timezone (`SCHEDULER_TZ`, else `assistant.timezone`). The loader rejects unknown books, a lowercase
 currency, or a cap that is not a positive whole number.
 
+### `paper` (paper sleeves, TR-022)
+
+```yaml
+paper:
+  start_cash: 50            # whole USD per track
+  fee_bps: 10               # cost on traded notional, 0-500
+  slippage_bps: 5
+  stable_assets: [USDC]     # priced at a fixed 1.00 (kraken sleeves only)
+  sleeves:
+    - name: crypto-trend
+      rule: sma_trend       # or dual_momentum (trigger, lookback_months,
+      source: kraken        #   risky, safe, cash), source tiingo
+      bar: weekly
+      signal_asset: BTC
+      sma_bars: 20
+      risk_on: {BTC: "2/3", ETH: "1/3"}
+      risk_off: {USDC: "1"}
+      benchmark: {BTC: "2/3", ETH: "1/3"}
+```
+
+Each sleeve's rule hash covers the sleeve, every top-level value and the
+code's fill and rule versions. Editing any of them starts a new track on
+the next run; the old track keeps its events and shows as `retired` in
+the review. A new track starts on the newest completed bar with no
+backfilled history, so a dual-momentum sleeve holds cash until its first
+month boundary. Weights are exact fractions that must sum to 1. Kraken
+assets are BTC, ETH and the declared `stable_assets`; Tiingo takes
+tickers and needs `TIINGO_API_KEY`. Add a `paper_sleeves` schedule to
+run it. Nothing here places an order: there is no broker key anywhere.
+
 ## 9. Extending
 
 - **New connector kind**: add a callable in `workflows/connectors/{sources,

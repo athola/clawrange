@@ -387,7 +387,7 @@ def test_marketing_flags_its_daily_reports_for_catch_up():
 
     p = load_profile("marketing", profiles_dir=_real_profiles_dir())
     ids = {s["id"] for s in p.schedules if s.get("catch_up") is True}
-    assert ids == {"morning_digest", "homelab_deals", "homelab_report"}
+    assert ids == {"morning_digest", "homelab_deals", "homelab_report", "paper_sleeves"}
     assert scheduler.CATCH_UP_WINDOW  # window itself stays code-level
 
 

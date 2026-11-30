@@ -454,6 +454,27 @@ The income loop (TR-014) reviews money weekly. Its input is the ledger
 - **Imports**: `ledger.store.import_rows` is idempotent by `source_id`,
   ready for a bank adapter. No adapter ships yet.
 
+## Paper Sleeves
+
+Paper sleeves (TR-022) build a simulated weekly track record next to the
+ledger. They never trade, and paper P&L never enters the ledger.
+
+- **Pre-registered.** A sleeve's rule, costs and start cash are hashed
+  when it first runs. Changing any of them starts a new track; nothing
+  already recorded is rewritten.
+- **No lookahead.** The signal uses a completed bar's close, and the
+  fill uses the next bar's raw open, with fee and slippage on the traded
+  notional. Signal inputs are stored with the signal.
+- **Benchmarks.** Each sleeve has a `-bh` track that buys its benchmark
+  weights once and holds them, with the same costs.
+- **Review.** When the weekly review is queued, it lists each track's
+  start, value, return, max drawdown, benchmark return and excess.
+  Everything is computed in code; fewer than 4 marks shows `too early`.
+  Paper events alone do not stop the "no ledger entries" nudge.
+- **Not evidence of skill yet.** A paper record is weak evidence until
+  it covers many months and beats its benchmark after costs. A backtest
+  is never shown as part of the track.
+
 ## Acceptance evidence
 
 The implementation is covered by the unit tests under
