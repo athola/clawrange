@@ -114,7 +114,8 @@ the plan.
   sets `reverses_id`, with no separate `reversal` kind, so totals net
   across months. The store lives on the brain connection (`BrainDB.conn`),
   not in a separate file.
-- **Deferred**: paper-trading books (they need a price source), bank
+- **Deferred**: paper-trading books (superseded: paper results got their
+  own store, TR-022), bank
   adapters (bank CSV export, Plaid, SimpleFIN or Actual), monthly
   reconciliation, and accounting exports.
 - **Evidence**: `workflows/ledger/`, `ledger_entries` DDL and triggers in

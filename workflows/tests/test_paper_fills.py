@@ -129,24 +129,30 @@ def test_fit_buys_shares_a_shortfall_pro_rata() -> None:
     assert _fit_buys(wanted, D("-1"), D("0")) == {"SPY": 0, "AGG": 0}
 
 
-def test_rotation_into_a_low_priced_asset_is_maximal_and_fast() -> None:
+def test_rotation_into_a_low_priced_asset_is_maximal_and_fast(monkeypatch) -> None:
     """Risk-off rotation captured from a replay: at 8 places and $1.50, the
-    cent rounding left after _fit_buys was ~10^5 ticks walked one by one."""
-    import time
+    cent rounding left after _fit_buys was ~10^5 ticks walked one by one.
+    Counts _spend calls rather than timing, so CI load cannot flake it."""
+    import paper.fills as fills
 
-    from paper.fills import _spend
+    real = fills._spend
+    calls = [0]
 
+    def counting(*args):
+        calls[0] += 1
+        return real(*args)
+
+    monkeypatch.setattr(fills, "_spend", counting)
     st0 = State(
         cash=D("0.00"), holdings={"BTC": D("0.58242965"), "ETH": D("1.90000000")}
     )
     prices = {"BTC": D("105.5"), "ETH": D("6.5"), "USDC": D("1.5")}
-    t0 = time.perf_counter()
     st, trades = rebalance(st0, {"USDC": Fraction(1)}, prices, cost_bps=15, places=8)
-    assert time.perf_counter() - t0 < 0.2
+    assert calls[0] < 100  # a search, not a walk
     qty = st.holdings["USDC"]
     rate = D("0.0015")
-    cash_before_buy = st.cash + _spend(qty, prices["USDC"], rate)
+    cash_before_buy = st.cash + real(qty, prices["USDC"], rate)
     assert st.cash >= 0
     # Maximal: one more tick would overspend the cash the sells produced.
-    assert _spend(qty + D("1e-8"), prices["USDC"], rate) > cash_before_buy
+    assert real(qty + D("1e-8"), prices["USDC"], rate) > cash_before_buy
     assert [t["side"] for t in trades] == ["sell", "sell", "buy"]
