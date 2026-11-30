@@ -549,3 +549,32 @@ def test_ledger_block_invalid(tmp_path, block, match):
 def test_marketing_profile_opts_into_ledger():
     p = load_profile("marketing")
     assert "business" in p.raw["ledger"]["books"]
+
+
+# ─── paper block (TR-022) ───────────────────────────────────────────
+
+
+def test_paper_block_bad_rule_fails_at_load(tmp_path):
+    _write_profile(
+        tmp_path,
+        "acme",
+        """\
+        profile: acme
+        paper:
+          start_cash: 50
+          fee_bps: 10
+          slippage_bps: 5
+          sleeves:
+            - {name: x, rule: magic, source: kraken, bar: weekly, benchmark: {BTC: 1}}
+        """,
+    )
+    with pytest.raises(ProfileError, match="paper: .*rule"):
+        load_profile("acme", profiles_dir=tmp_path, known_generator_kinds=KNOWN_KINDS)
+
+
+def test_marketing_profile_paper_block_is_valid():
+    from paper.models import parse_config
+
+    cfg = parse_config(load_profile("marketing").raw["paper"])
+    assert {s.rule for s in cfg.sleeves} == {"sma_trend", "dual_momentum"}
+    assert cfg.start_cash_cents == 5000

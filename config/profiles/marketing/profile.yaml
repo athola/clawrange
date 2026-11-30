@@ -441,6 +441,36 @@ ledger:
   currency: USD
   max_amount: 100000
 
+# Paper sleeves (TR-022): pre-registered rules, recorded in paper_events by
+# the daily paper_sleeves schedule. Any edit here (costs, cash, weights,
+# lookbacks) starts a new track; the old one is kept and shown as retired.
+# Never trades: there is no broker key anywhere in the stack.
+paper:
+  start_cash: 50
+  fee_bps: 10
+  slippage_bps: 5
+  stable_assets: [USDC]   # priced at a fixed 1.00 (a depeg is out of scope)
+  sleeves:
+    - name: crypto-trend
+      rule: sma_trend
+      source: kraken
+      bar: weekly
+      signal_asset: BTC
+      sma_bars: 20
+      risk_on: {BTC: "2/3", ETH: "1/3"}
+      risk_off: {USDC: "1"}
+      benchmark: {BTC: "2/3", ETH: "1/3"}
+    - name: etf-dual-momentum
+      rule: dual_momentum
+      source: tiingo
+      bar: weekly
+      trigger: first_weekly_bar_of_month
+      lookback_months: 12
+      risky: SPY
+      safe: AGG
+      cash: BIL
+      benchmark: {SPY: "1"}
+
 # Daily outreach rundown policy (morning_digest). Defaults live in code;
 # these override them for this tenant. See docs/multi-tenant-guide.md.
 outreach:

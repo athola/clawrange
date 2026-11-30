@@ -518,6 +518,33 @@ class BrainDB:
                 BEGIN SELECT RAISE(ABORT, 'ledger_entries is append-only'); END
             """)
 
+        # Paper sleeves (TR-022): its own append-only, hash-chained table,
+        # never mixed with ledger money. One event per (track, bar, kind).
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS paper_events (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_ts    TEXT NOT NULL,
+                track       TEXT NOT NULL,
+                rule_hash   TEXT NOT NULL,
+                bar_date    TEXT NOT NULL,
+                event       TEXT NOT NULL CHECK (event IN
+                    ('register', 'signal', 'fill', 'distribution', 'mark')),
+                payload     TEXT NOT NULL,
+                prev_hash   TEXT NOT NULL,
+                hash        TEXT NOT NULL,
+                UNIQUE (track, bar_date, event)
+            )
+        """)
+        for verb, name in (
+            ("UPDATE", "paper_no_update"),
+            ("DELETE", "paper_no_delete"),
+        ):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS {name}
+                BEFORE {verb} ON paper_events
+                BEGIN SELECT RAISE(ABORT, 'paper_events is append-only'); END
+            """)
+
         # Databases created before claimed_at existed: add it in place. The
         # stale-active reaper needs the claim time, not the creation time.
         task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}

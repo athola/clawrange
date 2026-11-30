@@ -40,7 +40,8 @@ KNOWN_ADAPTERS = {"sqlite", "rest"}
 KNOWN_AUTH_KINDS = {"none", "api_key", "bearer", "basic", "login_form"}
 # Mirrors deal_sources.gather: a typo'd source fails at load, not at 08:30.
 KNOWN_DEAL_SOURCE_KINDS = {"ebay", "slickdeals", "servethehome", "reddit"}
-# Ledger books (TR-021). Paper-trading books arrive with their price source.
+# Ledger books (TR-021). Paper trading never uses a ledger book: it has its
+# own paper_events table (TR-022), validated by paper.models.
 KNOWN_LEDGER_BOOKS = {"business"}
 KNOWN_OUTREACH_CHANNELS = {"reddit", "hn", "github", "web"}
 IDENTITY_FIELDS = {"name", "creature", "vibe", "emoji", "avatar"}
@@ -244,6 +245,7 @@ def validate(
     _validate_outreach(profile.raw.get("outreach"))
     _validate_income_review(profile.raw.get("income_review"))
     _validate_ledger(profile.raw.get("ledger"))
+    _validate_paper(profile.raw.get("paper"))
 
     for s in profile.schedules:
         catch_up = s.get("catch_up")
@@ -455,6 +457,17 @@ def _validate_ledger(block: Any) -> None:
     cap = block.get("max_amount", 100000)
     if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
         raise ProfileError("ledger.max_amount must be a positive whole number")
+
+
+def _validate_paper(block: Any) -> None:
+    """`paper:` sleeves (TR-022); rules live in paper.models so the loader
+    and the generator can never disagree about what is valid."""
+    from paper.models import PaperError, parse_config
+
+    try:
+        parse_config(block)
+    except PaperError as exc:
+        raise ProfileError(f"paper: {exc}") from exc
 
 
 def _validate_outreach(block: Any) -> None:
