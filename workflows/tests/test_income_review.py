@@ -61,3 +61,88 @@ async def test_task_survives_telegram_failure(monkeypatch, brain_db):
     monkeypatch.setattr("telegram.notify", failing_notify)
     await generators.income_review_generator(brain_db)
     assert len(_pending_descs(brain_db=brain_db)) == 1
+
+
+# ─── ledger gating (TR-022) ─────────────────────────────────────────
+
+from ledger import store as ledger_store  # noqa: E402
+from tenant_profile import Profile  # noqa: E402
+
+LEDGER = {"books": ["business"], "currency": "USD", "max_amount": 100000}
+
+
+@pytest.fixture()
+def gated(monkeypatch):
+    sent: list[str] = []
+
+    async def fake_notify(text):
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr("telegram.notify", fake_notify)
+    monkeypatch.setattr(
+        "tenant_profile.load_profile",
+        lambda *a, **k: Profile(name="t", raw={"ledger": LEDGER}),
+    )
+    return sent
+
+
+def _log(brain_db, **over):
+    fields = {
+        "effective_date": "2026-11-20",
+        "book": "business",
+        "kind": "income",
+        "amount_minor": 45000,
+        "counterparty": "secretclient",
+        "note": "private note",
+    }
+    fields.update(over)
+    ledger_store.insert(brain_db, **fields)
+
+
+@pytest.mark.asyncio
+async def test_no_entries_nudges_instead_of_queueing(gated, brain_db):
+    await generators.income_review_generator(brain_db)
+    assert _pending_descs(brain_db=brain_db) == []
+    assert len(gated) == 1
+    assert "No ledger entries since" in gated[0]
+    assert "/ledger add" in gated[0]
+
+
+@pytest.mark.asyncio
+async def test_new_entries_queue_review_with_aggregates_only(gated, brain_db):
+    _log(brain_db)
+    _log(brain_db, kind="expense", amount_minor=1250, counterparty="hosting")
+    await generators.income_review_generator(brain_db)
+    [desc] = _pending_descs(brain_db=brain_db)
+    assert desc.startswith(generators.INCOME_REVIEW_DESC)
+    assert "income $450.00" in desc and "net $437.50" in desc
+    assert "2 entries" in desc
+    assert "secretclient" not in desc and "private note" not in desc
+    assert "hosting" not in desc
+
+
+@pytest.mark.asyncio
+async def test_cutoff_is_the_last_review(gated, brain_db):
+    _log(brain_db)
+    await generators.income_review_generator(brain_db)
+    [task] = brain_db.list_tasks(status="pending")
+    brain_db.complete_task(task["id"], "reviewed")
+    gated.clear()
+    # Nothing new since that review: nudge, no second task.
+    await generators.income_review_generator(brain_db)
+    assert _pending_descs(brain_db=brain_db) == []
+    assert "No ledger entries since" in gated[0]
+    _log(brain_db, amount_minor=100)
+    await generators.income_review_generator(brain_db)
+    [desc] = _pending_descs(brain_db=brain_db)
+    assert "income $1.00" in desc and "1 entries" in desc
+
+
+@pytest.mark.asyncio
+async def test_pending_review_still_blocks_when_gated(gated, brain_db):
+    _log(brain_db)
+    await generators.income_review_generator(brain_db)
+    _log(brain_db)
+    await generators.income_review_generator(brain_db)
+    assert len(_pending_descs(brain_db=brain_db)) == 1

@@ -86,7 +86,10 @@ logged so the same idea doesn't resurface without new evidence.
   `research:tome: <topic>` task, and the local tome bridge runs it
   through `/tome:research`.
 - **Weekly review**: arrives as a `[DRAFT]`. Reply to approve/adjust.
-- Planned (not built): `!income status` proxy command family.
+- **Record money and hours**: `/ledger add …`, `/ledger hours …` (see
+  `docs/research-and-marketing.md`, Income Ledger). The weekly review
+  only queues when there are new entries.
+- Planned (not built): an `!income status` proxy command family.
 
 ## Reevaluation triggers (outside the weekly cadence)
 
