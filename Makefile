@@ -342,9 +342,12 @@ help: ## Show this help
 
 CONNECTOR_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.connector.yml
 
-connector-start: ## Start the Claude connector (remote MCP server) with the core stack
+connector-start: ## Start the Claude connector (remote MCP server); run `make start` first
+	@docker inspect -f '{{.State.Running}}' msp-workflows 2>/dev/null | grep -qx true \
+		|| { echo "workflows is not running: start the stack first (make start)"; exit 1; }
 	@mkdir -p data/connector
-	@$(CONNECTOR_COMPOSE) up -d --build connector
+	@# --no-deps: never recreate workflows from this file's view of its config.
+	@$(CONNECTOR_COMPOSE) up -d --build --no-deps connector
 
 connector-stop: ## Stop the Claude connector only
 	@$(CONNECTOR_COMPOSE) stop connector
@@ -352,5 +355,5 @@ connector-stop: ## Stop the Claude connector only
 connector-logs: ## Tail the Claude connector logs
 	@$(CONNECTOR_COMPOSE) logs -f connector
 
-connector-test: ## Offline tests for the Claude connector
-	@uv run --with fastmcp==4.2.9 pytest -q connector/tests
+connector-test: ## Offline tests for the Claude connector (auth over HTTP included)
+	@uv run --with fastmcp==4.2.9 --with httpx==0.28.1 pytest -q connector/tests

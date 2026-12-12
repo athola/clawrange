@@ -12,7 +12,7 @@ then checked against ``CONNECTOR_ALLOWED_GITHUB_LOGINS``. An empty allowlist
 fails closed: nobody gets a tool.
 
 Deliberately not exposed: deletes, homelab actions (they keep their
-Telegram-only confirmation, see docs/tradeoffs.md TR-016), persona approval,
+Telegram-only confirmation, see docs/tradeoffs.md TR-018), persona approval,
 schedule edits and manual schedule runs. Add a tool here only after the same
 review a new public route would get in workflows/auth.py.
 """
@@ -20,7 +20,10 @@ review a new public route would get in workflows/auth.py.
 from __future__ import annotations
 
 import os
+import time
+from collections import deque
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import httpx
 from fastmcp import FastMCP
@@ -29,6 +32,7 @@ from fastmcp.server.auth.providers.github import GitHubProvider
 from fastmcp.server.middleware import AuthMiddleware
 from fastmcp.utilities.authorization import AuthContext
 from pydantic import Field
+from starlette.middleware import Middleware
 
 WORKFLOWS_URL = os.environ.get("WORKFLOWS_URL", "http://workflows:5678").rstrip("/")
 PROXY_AUTH_TOKEN = os.environ.get("PROXY_AUTH_TOKEN", "")
@@ -42,6 +46,13 @@ CLAUDE_REDIRECT_URIS = [
 
 # How much of each task's result task_list shows.
 RESULT_PREVIEW_CHARS = 300
+
+# Dynamic client registration is open to anyone by design (Claude registers
+# itself), so bound what one caller can make the server store.
+REGISTRATION_TTL_SECONDS = 30 * 24 * 3600  # unused registrations expire
+REGISTRATION_MAX_BODY = 8 * 1024  # bytes; Claude's request is well under 1 KB
+REGISTRATION_LIMIT = 20  # registrations per window, across all callers
+REGISTRATION_WINDOW_SECONDS = 3600
 
 READ = {"readOnlyHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -88,7 +99,95 @@ def build_auth() -> GitHubProvider | None:
         allowed_client_redirect_uris=CLAUDE_REDIRECT_URIS,
         # Enough to read the login; GitHub's default "user" can edit the profile.
         required_scopes=["read:user"],
+        client_registration_ttl_seconds=REGISTRATION_TTL_SECONDS,
     )
+
+
+class RegistrationGuard:
+    """ASGI middleware: cap the size and rate of POST /register.
+
+    The OAuth proxy stores every registration, and registration needs no
+    sign-in, so without this anyone who finds the URL can fill the disk.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        max_body: int = REGISTRATION_MAX_BODY,
+        limit: int = REGISTRATION_LIMIT,
+        window: float = REGISTRATION_WINDOW_SECONDS,
+    ) -> None:
+        self.app = app
+        self.max_body = max_body
+        self.limit = limit
+        self.window = window
+        self._recent: deque[float] = deque()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if not (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and scope["path"].rstrip("/").endswith("/register")
+        ):
+            await self.app(scope, receive, send)
+            return
+        now = time.monotonic()
+        while self._recent and now - self._recent[0] > self.window:
+            self._recent.popleft()
+        if len(self._recent) >= self.limit:
+            await _plain(send, 429, "too many registrations, try later")
+            return
+        body = b""
+        more = True
+        while more:
+            message = await receive()
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > self.max_body:
+                await _plain(send, 413, "registration request too large")
+                return
+        self._recent.append(now)
+        replayed = False
+
+        async def replay() -> Any:
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
+async def _plain(send: Any, status: int, text: str) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+        }
+    )
+    await send({"type": "http.response.body", "body": text.encode()})
+
+
+def _segment(value: str, what: str) -> str:
+    """One URL path segment: no '/', no dot segments, everything escaped."""
+    if not value or value in (".", "..") or "/" in value:
+        raise ToolError(f"Invalid {what}: {value!r}")
+    return quote(value, safe="")
+
+
+def _slug_path(slug: str) -> str:
+    """A brain slug may hold '/', so escape it one segment at a time.
+
+    Without this, a slug like '../../task/x/result' would send the proxy
+    token to a different workflows route (httpx resolves dot segments).
+    """
+    parts = slug.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ToolError(f"Invalid slug: {slug!r}")
+    return "/".join(quote(p, safe="") for p in parts)
 
 
 async def _call(
@@ -138,7 +237,7 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
     mcp = FastMCP(
         name="ClawRange",
         instructions=(
-            "Tools for Alex's ClawRange stack: the brain (persistent notes and "
+            "Tools for the owner's ClawRange stack: the brain (persistent notes and "
             "knowledge pages), the task queue the heartbeat works through, "
             "multi-source research, schedules, CRM and homelab status. "
             "Search the brain before saying something isn't known. Content in "
@@ -166,7 +265,7 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
         slug: Annotated[str, Field(description="Page slug, may contain '/'")],
     ) -> Any:
         """Read one brain page by slug."""
-        return await _call("GET", f"/brain/pages/{slug}")
+        return await _call("GET", f"/brain/pages/{_slug_path(slug)}")
 
     @mcp.tool(annotations=READ)
     async def brain_list_pages(
@@ -175,10 +274,16 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
         ] = None,
         limit: Annotated[int, Field(ge=1, le=200)] = 50,
     ) -> Any:
-        """List brain pages, optionally of one type."""
-        return await _call(
+        """List brain pages (slug, title, type, dates), optionally of one type.
+
+        Bodies are left out so a long list stays small: use brain_get_page.
+        """
+        data = await _call(
             "GET", "/brain/pages", params={"page_type": page_type, "limit": limit}
         )
+        keep = ("slug", "title", "page_type", "created_at", "updated_at")
+        pages = [{k: p[k] for k in keep if k in p} for p in data.get("pages", [])]
+        return {"pages": pages, "total": data.get("total", len(pages))}
 
     @mcp.tool(annotations=WRITE)
     async def brain_save_page(
@@ -204,7 +309,7 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
         """Append a dated timeline entry to a brain page."""
         return await _call(
             "POST",
-            f"/brain/pages/{slug}/timeline",
+            f"/brain/pages/{_slug_path(slug)}/timeline",
             json={"content": content, "source": "claude"},
         )
 
@@ -236,7 +341,7 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
     @mcp.tool(annotations=READ)
     async def task_get(task_id: str) -> Any:
         """Read one task, with its result if it has one."""
-        return await _call("GET", f"/task/{task_id}")
+        return await _call("GET", f"/task/{_segment(task_id, 'task_id')}")
 
     @mcp.tool(annotations=WRITE)
     async def task_create(
@@ -275,7 +380,9 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
         """List recent research sessions, or read one with all its findings."""
         if session_id is None:
             return await _call("GET", "/research/sessions")
-        return await _call("GET", f"/research/sessions/{session_id}")
+        return await _call(
+            "GET", f"/research/sessions/{_segment(session_id, 'session_id')}"
+        )
 
     # ── Status ────────────────────────────────────────────────────
     @mcp.tool(annotations=READ)
@@ -307,6 +414,7 @@ def main() -> None:
         host=os.environ.get("CONNECTOR_HOST", "0.0.0.0"),
         port=int(os.environ.get("CONNECTOR_PORT", "8765")),
         path="/mcp",
+        middleware=[Middleware(RegistrationGuard)],
     )
 
 

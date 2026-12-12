@@ -12,6 +12,10 @@ services:
     build: ./connector
     container_name: msp-connector
     read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "127.0.0.1:${CONNECTOR_PORT:-8765}:8765"
     volumes:
@@ -35,5 +39,6 @@ services:
       resources:
         limits:
           memory: 192M
+          pids: 64
     networks:
       - msp-network

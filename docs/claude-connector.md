@@ -31,7 +31,7 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 or limit (up to 100), and shortens long results. `task_get` has the full text.
 
 Not exposed on purpose: deletes, homelab actions (they keep the Telegram-only
-confirmation code, TR-016), persona approval, schedule edits and manual runs.
+confirmation code, TR-018), persona approval, schedule edits and manual runs.
 
 ## Auth
 
@@ -48,6 +48,12 @@ connector runs FastMCP's GitHub OAuth proxy:
 
 The workflows token never leaves the Docker network.
 
+Registration needs no sign-in, so the connector bounds it: requests over
+8 KB get 413, more than 20 registrations an hour get 429, and a
+registration that never gets a token expires after 30 days. Slugs and ids
+are escaped one path segment at a time, and `.` or `..` segments are
+refused, so a tool can only reach the workflows route it names.
+
 ## Setup
 
 1. Pick the public URL. Free: Tailscale Funnel on the node gives
@@ -56,7 +62,7 @@ The workflows token never leaves the Docker network.
 2. Create a GitHub OAuth App (Settings > Developer settings > OAuth Apps):
    homepage `<public URL>`, callback `<public URL>/auth/callback`.
 3. Fill the connector block in `.env`: `CONNECTOR_PUBLIC_URL`,
-   `CONNECTOR_ALLOWED_GITHUB_LOGINS=athola`, `GITHUB_OAUTH_CLIENT_ID`,
+   `CONNECTOR_ALLOWED_GITHUB_LOGINS=<your GitHub login>`, `GITHUB_OAUTH_CLIENT_ID`,
    `GITHUB_OAUTH_CLIENT_SECRET`, and
    `CONNECTOR_JWT_SIGNING_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")`.
 4. `make start`, then `make connector-start`.

@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -123,3 +124,154 @@ def test_task_list_all_statuses_is_still_bounded(monkeypatch):
     )
     assert params == {"status": None}
     assert out["returned"] == 20
+
+
+# ── Path escaping (review B1) ─────────────────────────────────────
+
+
+def _sent_paths(monkeypatch, tool, args):
+    """Call a tool and return the raw paths httpx actually sent."""
+    sent = []
+
+    def handler(request):
+        sent.append(request.url.raw_path.decode())
+        return httpx.Response(200, json={"ok": True})
+
+    real = httpx.AsyncClient
+
+    def client(**kw):
+        return real(transport=httpx.MockTransport(handler), **kw)
+
+    monkeypatch.setattr(server, "PROXY_AUTH_TOKEN", "t")
+    monkeypatch.setattr(server.httpx, "AsyncClient", client)
+
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            return await c.call_tool(tool, args, raise_on_error=False)
+
+    result = asyncio.run(run())
+    return sent, result
+
+
+def test_slug_keeps_slashes_and_escapes_the_rest(monkeypatch):
+    sent, _ = _sent_paths(monkeypatch, "brain_get_page", {"slug": "clients/acme?x#y"})
+    assert sent == ["/brain/pages/clients/acme%3Fx%23y"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("brain_get_page", {"slug": "../../task/abc"}),
+        ("brain_get_page", {"slug": "notes//x"}),
+        ("brain_add_timeline", {"slug": "a/../../../homelab/x", "content": "c"}),
+        ("task_get", {"task_id": "../sched"}),
+        ("task_get", {"task_id": "abc/claim"}),
+        ("research_sessions", {"session_id": ".."}),
+    ],
+)
+def test_dot_segments_never_reach_workflows(monkeypatch, tool, args):
+    sent, result = _sent_paths(monkeypatch, tool, args)
+    assert sent == []
+    assert result.is_error
+
+
+def test_ids_are_escaped(monkeypatch):
+    sent, _ = _sent_paths(monkeypatch, "task_get", {"task_id": "a b?c"})
+    assert sent == ["/task/a%20b%3Fc"]
+
+
+# ── Over HTTP with real auth (review I1, B2) ──────────────────────
+
+
+@pytest.fixture
+def http_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("FASTMCP_HOME", str(tmp_path))
+    monkeypatch.delenv("CONNECTOR_DEV_NO_AUTH", raising=False)
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "id")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("CONNECTOR_PUBLIC_URL", "https://connector.example")
+    monkeypatch.setenv("CONNECTOR_JWT_SIGNING_KEY", "k" * 40)
+    monkeypatch.setenv("CONNECTOR_ALLOWED_GITHUB_LOGINS", "owner")
+    from starlette.middleware import Middleware
+    from starlette.testclient import TestClient
+
+    app = server.create_server(server.build_auth()).http_app(
+        path="/mcp",
+        middleware=[Middleware(server.RegistrationGuard, limit=3)],
+    )
+    with TestClient(app, base_url="https://connector.example") as c:
+        yield c
+
+
+INIT = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"},
+    },
+}
+MCP_HEADERS = {"accept": "application/json, text/event-stream"}
+
+
+def test_mcp_without_token_is_401(http_client):
+    r = http_client.post("/mcp", json=INIT, headers=MCP_HEADERS)
+    assert r.status_code == 401
+    assert "resource_metadata" in r.headers["www-authenticate"]
+
+
+def test_mcp_with_forged_token_is_401(http_client):
+    headers = {**MCP_HEADERS, "authorization": "Bearer not-a-real-token"}
+    r = http_client.post("/mcp", json=INIT, headers=headers)
+    assert r.status_code == 401
+
+
+REG = {
+    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+    "client_name": "Claude",
+    "token_endpoint_auth_method": "none",
+    "grant_types": ["authorization_code", "refresh_token"],
+    "response_types": ["code"],
+}
+
+
+def test_registration_works_then_is_rate_limited(http_client):
+    codes = [http_client.post("/register", json=REG).status_code for _ in range(4)]
+    assert codes[:3] == [201, 201, 201]
+    assert codes[3] == 429
+
+
+def test_large_registration_is_refused(http_client):
+    big = {**REG, "client_name": "x" * (server.REGISTRATION_MAX_BODY + 1)}
+    assert http_client.post("/register", json=big).status_code == 413
+
+
+def test_brain_list_pages_leaves_bodies_out(monkeypatch):
+    page = {
+        "slug": "notes/a",
+        "title": "A",
+        "page_type": "note",
+        "compiled": "x" * 10_000,
+        "updated_at": "2026-12-12",
+    }
+
+    async def fake_call(method, path, **kw):
+        return {"pages": [page], "total": 1}
+
+    monkeypatch.setattr(server, "_call", fake_call)
+
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            return (await c.call_tool("brain_list_pages", {})).data
+
+    data = asyncio.run(run())
+    assert data["pages"] == [
+        {
+            "slug": "notes/a",
+            "title": "A",
+            "page_type": "note",
+            "updated_at": "2026-12-12",
+        }
+    ]

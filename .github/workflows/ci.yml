@@ -98,3 +98,6 @@ jobs:
 
       - name: Run test suite
         run: uv run pytest -q -rf -n auto
+
+      - name: Claude connector tests (auth gate over HTTP)
+        run: make connector-test
