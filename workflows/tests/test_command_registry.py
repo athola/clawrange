@@ -252,3 +252,32 @@ def test_multiline_command_must_be_on_the_first_line():
 
 def test_single_line_command_ignores_lines_below(reg):
     assert reg.match("/note x\nmore") is None
+
+
+@pytest.mark.parametrize("pad", [" " * 60_000, "\t" * 60_000])
+def test_long_whitespace_runs_match_in_linear_time(pad):
+    import time
+
+    reg = Registry((LISTCMD,))
+    started = time.perf_counter()
+    reg.match(f"/list{pad}x\r\ry")
+    chat_commands._extract_ledger_command(f"/ledger{pad}x\r\ry")
+    assert time.perf_counter() - started < 1.0
+
+
+def test_legacy_words_cover_every_command_the_proxy_answers():
+    """A new legacy command must be listed, or a paste could hide it."""
+    from commands import LEGACY_WORDS
+
+    answered = {
+        c.lstrip("!/")
+        for c in (
+            *llm_proxy._HELP_COMMANDS,
+            *llm_proxy._TIER_COMMANDS,
+            *chat_commands._MARKETING_PREFIXES,
+            *chat_commands._PERSONA_COMMANDS,
+        )
+        if c[0] in "!/"
+    }
+    assert answered | {"task", "tasks", "home", "net", "ledger"} <= LEGACY_WORDS
+    assert not LEGACY_WORDS & REGISTRY.words()

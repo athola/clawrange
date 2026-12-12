@@ -470,15 +470,37 @@ async def add_todo(cfg: HomelabConfig, word: str, text: str) -> str:
         return f"At most {todo.ITEMS_MAX} items per message; nothing was added."
     if not items or len(items) != len(cleaned):
         return f"Each item needs 1 to {todo.ITEM_MAX} characters; nothing was added."
-    added: list[str] = []
-    for item in items:
+    for n, item in enumerate(items):
         try:
             await sources.add_todo_item(cfg, lists[word], item)
         except UpstreamError as exc:
-            done = f" after adding {len(added)}" if added else ""
-            return f"Adding to {label} failed{done}: {safe_label(str(exc), 80)}."
-        added.append(item)
-    return f"Added to {label}: " + "; ".join(safe_label(i, 80) for i in added)
+            done = f" Added: {_named(items[:n])}." if n else ""
+            return (
+                f"Adding to {label} failed: {safe_label(str(exc), 80)}.{done}"
+                f" Not added: {_named(items[n:])}."
+            )
+    # HA answers 200 even when it changed nothing (an unknown entity, say),
+    # so read the list back before claiming anything.
+    try:
+        held = set(await sources.fetch_todo_items(cfg, lists[word]))
+    except UpstreamError as exc:
+        return (
+            f"Sent to {label}: {_named(items)}. Could not confirm it was saved "
+            f"({safe_label(str(exc), 60)})."
+        )
+    missing = [i for i in items if i not in held]
+    if not missing:
+        return f"Added to {label}: {_named(items)}"
+    kept = [i for i in items if i in held]
+    head = f"Added to {label}: {_named(kept)}\n" if kept else ""
+    return (
+        f"{head}Not on the list: {_named(missing)}. Home Assistant accepted the "
+        f"request but does not show it; check {label} before you resend."
+    )
+
+
+def _named(items: list[str]) -> str:
+    return "; ".join(safe_label(i, 80) for i in items)
 
 
 async def list_todos(cfg: HomelabConfig, word: str = "") -> str:

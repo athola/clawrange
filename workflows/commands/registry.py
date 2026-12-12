@@ -17,7 +17,26 @@ from typing import Any
 logger = logging.getLogger("clawrange.commands")  # app.py's handler
 
 # "/" or "!", an ASCII word, then optional single-line arguments.
-_COMMAND_RE = re.compile(r"[!/]([a-z][a-z0-9_]*)(?:[ \t]+([^\r\n]+))?", re.I | re.A)
+# The arguments start at a non-space, so a long run of spaces has one split.
+_COMMAND_RE = re.compile(
+    r"[!/]([a-z][a-z0-9_]*)(?:[ \t]+([^\s][^\r\n]*))?", re.I | re.A
+)
+
+# What may sit in front of a command in pasted text: bullets, quote marks,
+# "1.", a "[ ]" box, spaces and invisible characters.
+_LEAD_RE = re.compile(r"(?:\[[ xX]\]|\d{1,3}[.)]|[^\w/!])*")
+_LEADING_WORD_RE = re.compile(r"[!/]([a-z][a-z0-9_]*)(?=\s|$)", re.I | re.A)
+
+COMMAND_IN_LIST = (
+    "/{word} is a command, not a list item; nothing was added. Send it as "
+    "its own message."
+)
+
+
+def leading_command(line: str) -> str | None:
+    """The command word that leads ``line`` once list markers are removed."""
+    m = _LEADING_WORD_RE.match(line, _LEAD_RE.match(line).end())  # type: ignore[union-attr]
+    return m.group(1).lower() if m else None
 
 
 @dataclass(frozen=True)
@@ -54,7 +73,8 @@ class Command:
     parse: Callable[[str, str], Parsed | None]  # (word, args) -> request
     run: Callable[[Any, Ctx], Awaitable[str]]
     # True: when the command is the first line, the lines below it join its
-    # arguments (a pasted list). The command must still lead the message.
+    # arguments (a pasted list). The command must still lead the message, and
+    # a known command among the items refuses the whole message.
     multiline: bool = False
     # One sentence for the model's trailing reminder: how a chat message
     # that wants this command should be answered. The model cannot run it.
@@ -69,7 +89,8 @@ class Match:
 
 
 class Registry:
-    def __init__(self, commands: Iterable[Command]):
+    def __init__(self, commands: Iterable[Command], legacy: Iterable[str] = ()):
+        """``legacy`` names the commands answered outside the registry."""
         self.commands = tuple(commands)
         self._by_word: dict[str, Command] = {}
         for cmd in self.commands:
@@ -77,8 +98,25 @@ class Registry:
                 if word in self._by_word:
                     raise ValueError(f"chat command word registered twice: {word}")
                 self._by_word[word] = cmd
+        self._known = frozenset(legacy) | frozenset(self._by_word)
 
-    def _parse_line(self, line: str, below: str = "") -> tuple[Command, Parsed] | None:
+    def _command_among(self, args: str) -> str | None:
+        """A known command word that leads one of the pasted items, or None."""
+        for item in re.split(r"[;,]|[\r\n]+", args):
+            word = leading_command(item)
+            if word in self._known:
+                return word
+        return None
+
+    def takes_lines_below(self, text: str) -> bool:
+        """True when the first line is a command that owns the lines under it,
+        so no line below may be read as a command of its own."""
+        first, _, below = text.strip().partition("\n")
+        m = _COMMAND_RE.fullmatch(first.strip())
+        cmd = self._by_word.get(m.group(1).lower()) if m else None
+        return bool(cmd and cmd.multiline and below.strip())
+
+    def _parse_line(self, line: str, below: str = "") -> Match | None:
         m = _COMMAND_RE.fullmatch(line)
         if not m:
             return None
@@ -88,23 +126,26 @@ class Registry:
             return None
         args = "\n".join(p for p in ((m.group(2) or "").strip(), below) if p)
         request = cmd.parse(word, args)
-        return None if request is None else (cmd, request)
+        if request is None:
+            return None
+        if cmd.multiline and (found := self._command_among(args)):
+            return Match(cmd, None, refusal=COMMAND_IN_LIST.format(word=found))
+        return Match(cmd, request)
 
     def match(self, text: str) -> Match | None:
         """The command in ``text`` (already stripped of OpenClaw envelopes)."""
         text = text.strip()
         if hit := self._parse_line(text):
-            return Match(*hit)
+            return hit
         first, _, below = text.partition("\n")
         if below.strip() and (hit := self._parse_line(first.strip(), below.strip())):
-            return Match(*hit)
+            return hit
         last_line = text.rsplit("\n", 1)[-1].strip()
         if last_line == text or not (hit := self._parse_line(last_line)):
             return None
-        cmd, request = hit
-        if request.writes:
-            return Match(cmd, None, refusal=cmd.own_message)
-        return Match(cmd, request)
+        if hit.request is None or hit.request.writes:
+            return Match(hit.command, None, refusal=hit.command.own_message)
+        return hit
 
     async def dispatch(self, text: str, ctx: Ctx) -> str | None:
         """The full reply, marker first, or None when no command matched."""

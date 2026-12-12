@@ -215,3 +215,31 @@ def test_split_items(word, text, expected):
 )
 def test_split_items_takes_one_item_per_line(word, text, expected):
     assert todo.split_items(word, text) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # A marker needs a space after it; a number or sign that starts the
+        # text is part of the item.
+        ("1.5 l milk", ["1.5 l milk"]),
+        ("7.30 dentist", ["7.30 dentist"]),
+        ("-18C bags", ["-18C bags"]),
+        ("*urgent* call", ["*urgent* call"]),
+        ("•milk", ["milk"]),  # phones paste bullets with no space
+        ("-\n1.\n•", []),  # a marker alone is not an item
+        # Markdown checklists: bullet first, then the box.
+        ("- [ ] open\n- [x] done\n* [X] done\n1. [ ] two", ["open", "two"]),
+        ("- ✓ done\n- ☐ open", ["open"]),
+    ],
+)
+def test_split_items_keeps_the_item_text(text, expected):
+    assert todo.split_items("todo", text) == expected
+
+
+def test_render_items_caps_the_list_and_says_so():
+    items = [f"item {n}" for n in range(todo.SHOWN_MAX + 2)]
+    lines = todo.render_items("Todo", items).splitlines()
+    assert lines[0] == "Todo (32 open)"
+    assert len(lines) == 1 + 30 + 1
+    assert lines[-1] == "… and 2 more in Home Assistant"

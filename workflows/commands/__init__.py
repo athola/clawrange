@@ -6,8 +6,18 @@ There is no scanning and no entry points, so this list is the whole set.
 """
 
 from . import todo
-from .registry import Registry
+from .registry import Registry, leading_command
 
-REGISTRY = Registry((todo.TODO, todo.SHOP))
+# Commands llm_proxy and chat_commands still answer themselves. A pasted list
+# that holds one is refused, so a command is never stored as a list item.
+LEGACY_WORDS = frozenset(
+    {
+        *("help", "commands", "tier", "status", "task", "tasks"),
+        *("sched", "scan", "projects", "marketing", "persona", "learn"),
+        *("home", "net", "ledger"),
+    }
+)
 
-__all__ = ["REGISTRY", "todo"]
+REGISTRY = Registry((todo.TODO, todo.SHOP), legacy=LEGACY_WORDS)
+
+__all__ = ["LEGACY_WORDS", "REGISTRY", "leading_command", "todo"]

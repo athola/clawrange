@@ -257,15 +257,23 @@ checkout.
    build rejects the unknown key and drops the whole file, including
    `ignore_entities`. Then send:
 
-   - `/todo <text>` or `/shop <text>`: adds one item. No code is needed,
-     because it only appends text that anyone can delete in HA. Like
+   - `/todo <text>` or `/shop <text>`: adds to that list. No code is
+     needed, because it only appends text that anyone can delete in HA. Like
      `/home do`, it must be the whole message.
+   - Several items at once: `;` separates items on both lists, and `,` does
+     so on `/shop` only (`/shop salt, pepper mix` adds two). Each line pasted
+     below the command is an item too. Bullets and empty `[ ]` boxes are
+     removed and ticked items are skipped. The limit is 15 items per message.
+   - A pasted list that holds another command, such as a `/ledger` or
+     `/home confirm` line, is refused as a whole and adds nothing.
+   - The reply comes from reading the list back, so it names any item that
+     HA accepted but does not show.
    - `/todo` (or `/todos`): the open items on both lists. `/shop` shows the
      Shopping list only.
 
    The non-admin HA user can call `todo.add_item` and `todo.get_items`
-   without extra permissions. Item text is escaped in every reply, and
-   those replies never reach the LLM.
+   without extra permissions. Item text is escaped in every reply. Neither
+   your `/todo` and `/shop` messages nor the replies are sent to the LLM.
 
 ## Rollback
 

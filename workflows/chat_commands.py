@@ -30,7 +30,7 @@ import research_router
 import telegram
 import tenant_profile
 from brain_db import TaskStatus, project_list
-from commands import REGISTRY
+from commands import REGISTRY, leading_command
 from errors import UpstreamError
 from homelab import HOMELAB_NOT_CONFIGURED, HOMELAB_REPLY_MARKER
 from homelab import report as homelab_report
@@ -973,17 +973,17 @@ async def _dispatch_home_command(
 
 # The whole stripped message, ASCII, one line: a /ledger line quoted or
 # buried in longer text (a paste, a forward) must never record money.
-_LEDGER_RE = re.compile(r"[!/]ledger(?:[ \t]+([^\n]*))?", re.IGNORECASE | re.ASCII)
+_LEDGER_RE = re.compile(r"[!/]ledger(?:[ \t]+(\S[^\n]*))?", re.IGNORECASE | re.ASCII)
 
 
 def _extract_ledger_command(msg: str) -> tuple[str, str] | None:
-    """("run", args) for a whole-message /ledger, ("usage", text) when it
-    sits on the last line of a longer message, else None."""
+    """("run", args) for a whole-message /ledger, ("usage", text) when one
+    leads any line of a longer message (bullets and quote marks ignored),
+    else None. The proxy also uses this to keep those turns from the LLM."""
     text = msg.strip()
     if m := _LEDGER_RE.fullmatch(text):
         return ("run", (m.group(1) or "").strip())
-    last_line = text.rsplit("\n", 1)[-1].strip()
-    if last_line != text and _LEDGER_RE.fullmatch(last_line):
+    if any(leading_command(line) == "ledger" for line in text.splitlines()):
         return ("usage", ledger_service.OWN_MESSAGE)
     return None
 

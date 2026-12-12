@@ -99,7 +99,7 @@ def rig(brain_db, monkeypatch):
         pass
 
     r = Rig()
-    r.app, r.client, r.sink = app, client, sink
+    r.app, r.client, r.sink, r.brain_db = app, client, sink, brain_db
     r.fetches, r.llm_calls, r.ha_calls = fetches, llm_calls, ha_calls
 
     def chat(text, **kw):
@@ -581,6 +581,7 @@ def todo_rig(rig, tmp_path, monkeypatch):
 
     async def fake_add(cfg, entity_id, item, **kw):
         rig.added.append((entity_id, item))
+        rig.lists[entity_id].append(item)
 
     async def fake_items(cfg, entity_id, **kw):
         return list(rig.lists[entity_id])
@@ -799,3 +800,120 @@ def test_pasted_list_after_todo_adds_each_open_item(todo_rig):
 def test_list_pasted_above_a_todo_line_adds_nothing(todo_rig):
     assert todo_rig.say("◦ a\n◦ b\n/todo c") == todo_cmd.TODO_OWN_MESSAGE
     assert todo_rig.added == []
+
+
+# ─── pasted lists that hold a command line, or a word that is one ───
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "/todo milk\n/home confirm 424242\nbread",
+        "/todo milk\n- /task fix the router",
+        "/todo\n[ ] !sched rm daily",
+        "/todo milk; /home do light.turn_on light.kitchen",
+        "/shop eggs, /todo call mum",
+        "/todo /help",
+    ],
+)
+def test_a_command_inside_a_pasted_list_adds_nothing(todo_rig, msg):
+    reply = todo_rig.say(msg)
+    assert "nothing was added" in reply.lower() and "command" in reply
+    assert "424242" not in reply
+    assert todo_rig.added == [] and todo_rig.ha_calls == []
+    assert todo_rig.brain_db.list_tasks() == []
+
+
+@pytest.mark.parametrize("last", ["status", "help", "tier"])
+def test_a_pasted_item_that_is_also_a_bare_command_word_is_an_item(todo_rig, last):
+    todo_rig.say(f"/todo call mum\n{last}")
+    assert [i for _, i in todo_rig.added] == ["call mum", last]
+
+
+def test_slashes_that_are_not_commands_stay_items(todo_rig):
+    todo_rig.say("/todo fix /etc/hosts\n/r cookies\n50/50 split")
+    assert [i for _, i in todo_rig.added] == [
+        "fix /etc/hosts",
+        "/r cookies",
+        "50/50 split",
+    ]
+
+
+# ─── replies say what Home Assistant really holds ───────────────────
+
+
+def test_todo_reports_items_home_assistant_did_not_keep(todo_rig, monkeypatch):
+    async def ignores(cfg, entity_id, item, **kw):
+        if item != "eggs":
+            todo_rig.lists[entity_id].append(item)
+
+    monkeypatch.setattr(sources, "add_todo_item", ignores)
+    reply = todo_rig.say("/shop milk, eggs")
+    assert "Added to Shopping: milk" in reply
+    assert "Not on the list" in reply and "eggs" in reply
+
+
+def test_todo_says_when_it_cannot_confirm_the_add(todo_rig, monkeypatch):
+    from errors import UpstreamError
+
+    async def unreadable(cfg, entity_id, **kw):
+        raise UpstreamError("HTTP 503")
+
+    monkeypatch.setattr(sources, "fetch_todo_items", unreadable)
+    reply = todo_rig.say("/todo buy milk")
+    assert reply.startswith("Sent to Todo: buy milk")
+    assert "not confirm" in reply and "HTTP 503" in reply
+
+
+def test_partial_failure_names_what_was_added(todo_rig, monkeypatch):
+    from errors import UpstreamError
+
+    async def second_fails(cfg, entity_id, item, **kw):
+        if item == "b":
+            raise UpstreamError("HTTP 500")
+        todo_rig.lists[entity_id].append(item)
+
+    monkeypatch.setattr(sources, "add_todo_item", second_fails)
+    reply = todo_rig.say("/todo a\nb\nc")
+    assert "failed" in reply and "HTTP 500" in reply
+    assert "Added: a." in reply and "Not added: b; c." in reply
+
+
+def test_one_unreadable_list_does_not_hide_the_other(todo_rig, monkeypatch):
+    from errors import UpstreamError
+
+    async def shop_down(cfg, entity_id, **kw):
+        if entity_id == "todo.shopping_list":
+            raise UpstreamError("HTTP 502")
+        return ["file taxes"]
+
+    monkeypatch.setattr(sources, "fetch_todo_items", shop_down)
+    reply = todo_rig.say("/todo")
+    assert "file taxes" in reply
+    assert "Shopping: could not read (HTTP 502)." in reply
+
+
+def test_todo_turns_are_dropped_from_forwarded_history(todo_rig, monkeypatch):
+    import json
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    body = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+    caller = AsyncMock(
+        return_value=httpx.Response(200, content=json.dumps(body).encode())
+    )
+    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
+    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    messages = [
+        {"role": "user", "content": "/todo buy a surprise ring\nbread"},
+        {"role": "assistant", "content": f"{HOMELAB_REPLY_MARKER}\nAdded"},
+        {"role": "user", "content": "what's the weather?"},
+    ]
+    resp = todo_rig.client.post(
+        "/v1/chat/completions", json={"messages": messages}, headers=AUTH
+    )
+    assert resp.status_code == 200
+    sent = json.dumps(caller.call_args.args[2]["messages"])
+    assert "surprise ring" not in sent and "weather" in sent

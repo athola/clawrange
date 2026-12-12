@@ -246,10 +246,11 @@ parse_time = _parse_time
 ATTENTION_CAP = 20
 
 
-def _attention_items(raw: Any) -> tuple[AttentionItem, ...]:
-    """Keep only {text: str, level: urgent|warn|info} items, at most 20."""
+def _attention_items(raw: Any) -> tuple[tuple[AttentionItem, ...], int]:
+    """The {text: str, level: urgent|warn|info} items, most urgent first and at
+    most 20, plus how many entries that leaves out."""
     if not isinstance(raw, list):
-        return ()
+        return (), 0
     out = []
     for item in raw:
         if not isinstance(item, dict):
@@ -257,9 +258,9 @@ def _attention_items(raw: Any) -> tuple[AttentionItem, ...]:
         text, level = item.get("text"), item.get("level")
         if isinstance(text, str) and text and level in ATTENTION_LEVELS:
             out.append(AttentionItem(text, level))
-        if len(out) == ATTENTION_CAP:
-            break
-    return tuple(out)
+    out.sort(key=lambda i: ATTENTION_LEVELS.index(i.level))  # stable
+    kept = tuple(out[:ATTENTION_CAP])
+    return kept, len(raw) - len(kept)
 
 
 def entities_from_states(states: Any) -> tuple[EntityState, ...]:
@@ -277,6 +278,7 @@ def entities_from_states(states: Any) -> tuple[EntityState, ...]:
         attrs = attrs if isinstance(attrs, dict) else {}
         device_class = attrs.get("device_class")
         unit = attrs.get("unit_of_measurement")
+        items, hidden = _attention_items(attrs.get("items"))
         out.append(
             EntityState(
                 entity_id=entity_id,
@@ -285,7 +287,9 @@ def entities_from_states(states: Any) -> tuple[EntityState, ...]:
                 device_class=device_class if isinstance(device_class, str) else None,
                 unit=unit if isinstance(unit, str) else None,
                 last_changed=_parse_time(item.get("last_changed")),
-                items=_attention_items(attrs.get("items")),
+                items=items,
+                items_ok=isinstance(attrs.get("items"), list),
+                items_hidden=hidden,
             )
         )
     return tuple(out)

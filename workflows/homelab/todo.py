@@ -22,8 +22,10 @@ ITEMS_MAX = 15  # per message, so one paste cannot flood a list
 SHOWN_MAX = 30
 
 _TODO_ENTITY = re.compile(r"todo\.[a-z0-9_]+")
-# Leading list markers from a paste: bullets, "1." / "2)", an open "[ ]" box.
-_BULLET = re.compile(r"^(?:[-*•◦▪‣●○·☐]|\d{1,3}[.)]|\[ \])\s*")
+# Leading list markers from a paste. "-", "*", "1." and "2)" also start
+# ordinary text ("-18C bags", "1.5 l milk"), so those need a space after them.
+_BULLET = re.compile(r"^(?:[•◦▪‣●○·]\s*|(?:[-*]|\d{1,3}[.)])(?:\s+|$))")
+_OPEN_BOX = re.compile(r"^(?:☐|\[ \])\s*")
 _DONE_MARK = re.compile(r"^(?:[✓✔☑]|\[[xX]\])")
 
 
@@ -73,9 +75,13 @@ def split_items(word: str, text: str) -> list[str]:
     items: list[str] = []
     for line in text.splitlines():
         line = line.strip()
-        if line.startswith("```") or _DONE_MARK.match(line):
-            continue  # a pasted code fence, or a checklist item already done
+        if line.startswith("```"):
+            continue  # a pasted code fence
+        # "- [x] done": the box comes after the bullet.
         line = _BULLET.sub("", line)
+        if _DONE_MARK.match(line):
+            continue  # a checklist item already done
+        line = _OPEN_BOX.sub("", line)
         items += [p.strip() for p in re.split(sep, line) if p.strip()]
     return items
 

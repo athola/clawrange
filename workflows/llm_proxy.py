@@ -812,10 +812,9 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
 
 # Regex to strip OpenClaw's metadata prefix from user messages.
 # Format: "<label> (untrusted metadata):\n```json\n{...}\n```\n<actual message>"
-# or, since OpenClaw 2026.11, "Conversation info: ⟦openclaw:ctx⟧\n```json...".
-# OpenClaw can stack several blocks (Conversation info, Sender, ...), so all
-# leading ones are removed. 2026.11.6 labels them "<label>: ⟦openclaw:ctx⟧"
-# instead, with the timestamp envelope in front of the label.
+# or, since OpenClaw 2026.11, "<label>: ⟦openclaw:ctx⟧\n```json...", where
+# 2026.11.6 also puts the timestamp envelope in front of the label. Several
+# blocks can stack (Conversation info, Sender, ...): all leading ones go.
 _OPENCLAW_META_RE = re.compile(
     r"^(?:[^\n]*(?:\(untrusted metadata\)\s*:|:\s*⟦openclaw:[a-z_-]+⟧)"
     r"\s*```json\s*\{.*?\}\s*```\s*)+",
@@ -1528,6 +1527,8 @@ _TIER_COMMANDS = frozenset(
 _CONFIRM_CODE_RE = re.compile(
     r"([!/]home\s+confirm\s+)\S+"
 )  # one-time codes stay out of logs
+# Wider than the command itself: any mention hides the line from the log.
+_LEDGER_MENTION_RE = re.compile(r"[!/]ledger\b", re.IGNORECASE)
 _POISON_MARKERS: tuple[str, ...] = (
     "temporarily on pause",
     "took too long to respond",
@@ -1598,9 +1599,45 @@ async def chat_completions(
     last_user_msg = _get_last_user_message(messages)
     msg_lower = last_user_msg.lower().strip()
     shown = _CONFIRM_CODE_RE.sub(r"\1******", msg_lower[:200])
-    if chat_commands._extract_ledger_command(last_user_msg) is not None:
+    if _LEDGER_MENTION_RE.search(last_user_msg):
         shown = "/ledger <redacted>"  # money and client aliases stay out of logs
     print(f"[PROXY] extracted msg: {shown!r} stream={is_stream}", flush=True)
+
+    # Chat commands and the heartbeat work on the serving app's brain,
+    # profile and scheduler, never on a module global.
+    state = request.app.state
+    brain_db = state.brain_db
+
+    # Intercept /ledger first: money and client aliases, answered by code only.
+    # A /ledger line inside any other message refuses the whole message, so it
+    # never becomes a task, a Home Assistant item or a prompt (TR-022).
+    ledger_cmd = chat_commands._extract_ledger_command(last_user_msg)
+    if ledger_cmd is not None:
+        return await chat_commands._dispatch_ledger_command(
+            ledger_cmd,
+            is_stream,
+            brain_db=brain_db,
+            profile=getattr(state, "profile", None),
+        )
+
+    async def registry_reply():
+        reply = await REGISTRY.dispatch(
+            last_user_msg,
+            Ctx(
+                brain_db=brain_db,
+                profile=getattr(state, "profile", None),
+                scheduler=getattr(state, "scheduler", None),
+            ),
+        )
+        return None if reply is None else chat_commands._reply(reply, is_stream)
+
+    # A list pasted below /todo or /shop owns all its lines: none of them may
+    # fall through to the last-line checks below ("status" is an item here).
+    if REGISTRY.takes_lines_below(last_user_msg):
+        pasted = await registry_reply()
+        if pasted is not None:
+            return pasted
+
     # Intercept !help — return full command reference
     last_line = msg_lower.rstrip().rsplit("\n", 1)[-1].strip()
     if msg_lower in _HELP_COMMANDS or last_line in _HELP_COMMANDS:
@@ -1614,11 +1651,6 @@ async def chat_completions(
         if is_stream:
             return _wrap_json_as_sse(resp)
         return resp
-
-    # Chat commands and the heartbeat work on the serving app's brain,
-    # profile and scheduler, never on a module global.
-    state = request.app.state
-    brain_db = state.brain_db
 
     # Intercept heartbeat messages — run checks in Python instead of LLM
     if heartbeat._is_heartbeat(last_user_msg):
@@ -1659,31 +1691,12 @@ async def chat_completions(
             profile_provider=state.profile_provider,
         )
 
-    # Intercept /ledger: money and client aliases, answered by code only.
-    # Before the registry: /todo takes pasted lines as items, and a /ledger line
-    # among them must not be written to Home Assistant.
-    ledger_cmd = chat_commands._extract_ledger_command(last_user_msg)
-    if ledger_cmd is not None:
-        return await chat_commands._dispatch_ledger_command(
-            ledger_cmd,
-            is_stream,
-            brain_db=brain_db,
-            profile=getattr(state, "profile", None),
-        )
-
     # Registered chat commands (commands/): one matcher, one dispatch. This
     # sits where /todo was evaluated before the registry, so a legacy command
     # whose text ends in a /todo line (`/task x\n/todo`) keeps precedence.
-    reply = await REGISTRY.dispatch(
-        last_user_msg,
-        Ctx(
-            brain_db=brain_db,
-            profile=getattr(state, "profile", None),
-            scheduler=getattr(state, "scheduler", None),
-        ),
-    )
-    if reply is not None:
-        return chat_commands._reply(reply, is_stream)
+    registered = await registry_reply()
+    if registered is not None:
+        return registered
 
     # Intercept !home / !net: answered from live homelab state by
     # deterministic code. Hostnames and entity names are attacker-chosen,
@@ -1697,16 +1710,19 @@ async def chat_completions(
             profile=getattr(state, "profile", None),
         )
 
-    # Earlier /ledger commands are the operator's money: drop those user
-    # turns from forwarded history along with their [ledger] replies.
-    messages = [
-        msg
-        for msg in messages
-        if not (
-            msg.get("role") == "user"
-            and chat_commands._extract_ledger_command(_get_last_user_message([msg]))
+    # Earlier /ledger commands are the operator's money, and /todo and /shop
+    # turns were answered by code: drop those user turns from forwarded
+    # history along with their marked replies.
+    def answered_by_code(msg: dict) -> bool:
+        if msg.get("role") != "user":
+            return False
+        text = _get_last_user_message([msg])
+        return (
+            chat_commands._extract_ledger_command(text) is not None
+            or REGISTRY.match(text) is not None
         )
-    ]
+
+    messages = [msg for msg in messages if not answered_by_code(msg)]
 
     # Strip poisoned assistant messages from conversation history.
     # Uses both static markers (synthetic responses, tool hallucinations)

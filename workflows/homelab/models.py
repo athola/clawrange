@@ -73,6 +73,8 @@ class EntityState:
     last_changed: datetime | None = None
     # Well-formed ``items`` attribute ({text, level} dicts), else empty.
     items: tuple[AttentionItem, ...] = ()
+    items_ok: bool = True  # False: there is no readable ``items`` list
+    items_hidden: int = 0  # entries over the cap or malformed
 
     @property
     def domain(self) -> str:

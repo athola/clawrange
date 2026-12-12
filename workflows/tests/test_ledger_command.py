@@ -224,3 +224,78 @@ def test_words_after_the_alias_are_the_note(rig):
     row = store.get(rig.brain_db, 1)
     assert row["category"] is None
     assert row["note"] == "first invoice"
+
+
+# ─── a /ledger line anywhere in a message (B3, #57) ─────────────────
+
+LINE = "/ledger add 450 income secretclient"
+BURIED = [
+    f"{LINE}\nbread",
+    f"hello\n{LINE}\nbread",
+    f"/todo milk\n{LINE}\nbread",
+    f"/todo milk\n- {LINE}\nbread",
+    f"/todo\n[ ] {LINE}\nbread",
+    f"/todo\n\u200b1. {LINE}\r\nbread",
+    f"> {LINE}\nwhat is this?",
+    f"/task look at this\n{LINE}",
+    f"{LINE}\nhelp",
+]
+
+
+@pytest.fixture()
+def no_homelab_writes(monkeypatch):
+    from homelab import service
+
+    added = []
+
+    async def fake_add(*args, **kwargs):
+        added.append(args)
+        return "added"
+
+    monkeypatch.setattr(service, "add_todo", fake_add)
+    return added
+
+
+@pytest.mark.parametrize("msg", BURIED)
+def test_a_ledger_line_anywhere_is_refused_and_kept_private(
+    rig, msg, no_homelab_writes, capsys, caplog
+):
+    assert "own message" in rig.say(msg)
+    assert store.list_recent(rig.brain_db, limit=5) == []
+    assert no_homelab_writes == []
+    assert rig.brain_db.list_tasks() == []
+    out = capsys.readouterr()
+    logged = out.out + out.err + caplog.text
+    assert "secretclient" not in logged and "450" not in logged
+
+
+@pytest.mark.parametrize("msg", [*BURIED, f"/todo milk; {LINE}"])
+def test_a_ledger_line_in_history_never_goes_upstream(rig, msg, monkeypatch):
+    body = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+    caller = AsyncMock(
+        return_value=httpx.Response(200, content=json.dumps(body).encode())
+    )
+    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
+    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    messages = [
+        {"role": "user", "content": msg},
+        {"role": "user", "content": "what's the weather?"},
+    ]
+    resp = rig.client.post(
+        "/v1/chat/completions", json={"messages": messages}, headers=AUTH
+    )
+    assert resp.status_code == 200
+    sent = json.dumps(caller.call_args.args[2]["messages"])
+    assert "secretclient" not in sent and "weather" in sent
+
+
+def test_an_inline_ledger_command_is_never_a_todo_item(rig, no_homelab_writes, capsys):
+    assert "nothing was added" in rig.raw(f"/todo milk; {LINE}").lower()
+    assert no_homelab_writes == []
+    assert "secretclient" not in capsys.readouterr().out
+
+
+def test_asking_about_the_ledger_still_reaches_the_model():
+    assert chat_commands._extract_ledger_command("how does /ledger work?") is None
+    assert chat_commands._extract_ledger_command("see /ledger\nthanks") is None

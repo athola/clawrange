@@ -397,3 +397,20 @@ def test_attention_text_is_sanitised():
 def test_daily_report_carries_attention():
     obs = full_obs(ha=HA + (_att("1", ("Garage is open", "warn")),))
     assert "- Garage is open" in render_report(obs, WatchState(), ATT_CFG)
+
+
+def test_attention_unreadable_is_not_nothing():
+    broken = replace(_att("3"), items_ok=False)
+    text = render_home(full_obs(ha=HA + (broken,)), ATT_CFG)
+    assert "Needs attention: nothing" not in text
+    assert "Needs attention: the sensor's item list could not be read" in text
+
+
+def test_attention_says_how_many_items_are_not_shown():
+    att = replace(_att("3", ("Garage is open", "warn")), items_hidden=2)
+    text = render_home(full_obs(ha=HA + (att,)), ATT_CFG)
+    assert "Needs attention: 3" in text and "- and 2 more not shown" in text
+    none_shown = replace(_att("2"), items_hidden=2)
+    text = render_home(full_obs(ha=HA + (none_shown,)), ATT_CFG)
+    assert "Needs attention: nothing" not in text
+    assert "- and 2 more not shown" in text

@@ -52,14 +52,19 @@ def _attention_lines(ha: tuple[EntityState, ...], entity_id: str) -> list[str]:
         return ["Needs attention: entity not found"]
     if sensor.state in UNAVAILABLE_STATES:
         return [f"Needs attention: {safe_label(sensor.state, 20)}"]
-    if not sensor.items:
+    if not sensor.items_ok:
+        return ["Needs attention: the sensor's item list could not be read"]
+    total = len(sensor.items) + sensor.items_hidden
+    if not total:
         return ["Needs attention: nothing"]
     urgent = sum(1 for i in sensor.items if i.level == "urgent")
-    head = f"Needs attention: {len(sensor.items)}"
+    head = f"Needs attention: {total}"
     lines = [head + (f" ({urgent} urgent)" if urgent else "")]
     for item in sensor.items:
         tag = " (urgent)" if item.level == "urgent" else ""
         lines.append(f"- {safe_label(item.text, 80)}{tag}")
+    if sensor.items_hidden:
+        lines.append(f"- and {sensor.items_hidden} more not shown")
     return lines
 
 
