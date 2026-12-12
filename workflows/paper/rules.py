@@ -84,7 +84,9 @@ def _sma_trend(sleeve: SleeveSpec, frame: Frame, i: int) -> tuple[Target, dict] 
     if i + 1 < n:
         return None
     window = frame.bars[sleeve.spec["signal_asset"]][i - n + 1 : i + 1]
-    closes = [b.close for b in window]
+    # Adjusted: a split must not read as a crash. Kraken bars carry the same
+    # value in both fields.
+    closes = [b.adj_close for b in window]
     sma = sum(closes, Decimal(0)) / n
     close = closes[-1]
     key = "risk_on" if close > sma else "risk_off"

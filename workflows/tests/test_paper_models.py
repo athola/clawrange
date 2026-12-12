@@ -135,3 +135,56 @@ def test_stable_assets_are_covered_by_the_rule_hash():
 def test_stable_assets_must_be_tickers():
     with pytest.raises(models.PaperError, match="stable_assets"):
         models.parse_config(_block(stable_assets=["usd coin"]))
+
+
+# ─── validation never leaks a raw exception ─────────────────────────
+
+
+@pytest.mark.parametrize("junk", [["x"], {"a": 1}, None, -5, 1.5, True, "", "1/0"])
+@pytest.mark.parametrize("sleeve", [0, 1])
+def test_any_bad_sleeve_value_is_a_paper_error(sleeve, junk):
+    for key in (CRYPTO, ETF)[sleeve]:
+        block = _block()
+        block["sleeves"][sleeve][key] = junk
+        with pytest.raises(PaperError):
+            models.parse_config(block)
+        for weight_key in ("risk_on", "risk_off", "benchmark"):
+            if key != weight_key:
+                continue
+            block = _block()
+            asset = next(iter(block["sleeves"][sleeve][key]))
+            block["sleeves"][sleeve][key] = {asset: junk}
+            with pytest.raises(PaperError):
+                models.parse_config(block)
+
+
+def test_non_string_keys_are_a_paper_error():
+    block = _block()
+    block["sleeves"][0][5] = "x"
+    with pytest.raises(PaperError, match="unknown keys"):
+        models.parse_config(block)
+    with pytest.raises(PaperError, match="unknown keys"):
+        models.parse_config({**_block(), 5: 1, "x": 2})
+
+
+def test_name_may_not_look_like_a_benchmark_track():
+    """Reviews hide "-bh@" tracks, so such a sleeve would never be reported."""
+    block = _block()
+    block["sleeves"][0]["name"] = "crypto-bh"
+    with pytest.raises(PaperError, match="-bh"):
+        models.parse_config(block)
+
+
+def test_a_stable_asset_needs_the_kraken_source():
+    """Only the Kraken fetcher prices it at 1.00, as the register event says."""
+    block = _block(stable_assets=["USDC", "BIL"])
+    with pytest.raises(PaperError, match="BIL"):
+        models.parse_config(block)
+
+
+@pytest.mark.parametrize("version", ["FILL_MODEL_VERSION", "RULE_ENGINE_VERSION"])
+def test_code_versions_are_part_of_the_rule_hash(monkeypatch, version):
+    before = [s.rule_hash for s in models.parse_config(_block()).sleeves]
+    monkeypatch.setattr(models, version, 99)
+    after = [s.rule_hash for s in models.parse_config(_block()).sleeves]
+    assert not set(before) & set(after)

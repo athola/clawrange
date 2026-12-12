@@ -175,3 +175,38 @@ def test_signal_never_reads_future_bars():
             assert rules.signal_for(sleeve, _frame(base), i) == rules.signal_for(
                 sleeve, _frame(future), i
             )
+
+
+def _adjusted(frame, asset, adj):
+    """``frame`` with the asset's adjusted closes replaced, raw ones kept."""
+    bars = [
+        Bar(b.date, b.first_day, b.open, b.close, D(str(a)))
+        for b, a in zip(frame.bars[asset], adj, strict=True)
+    ]
+    return rules.Frame(frame.dates, {**frame.bars, asset: bars})
+
+
+def test_dual_momentum_ranks_on_adjusted_prices():
+    """Distributions count: a flat raw price with a rising adjusted one wins."""
+    n = 60
+    flat = {a: [100] * n for a in ("SPY", "AGG", "BIL")}
+    frame = _frame(flat, start=date(2025, 1, 3))
+    i = next(
+        k for k in range(n - 1, 53, -1) if frame.dates[k][:7] != frame.dates[k - 1][:7]
+    )
+    rising = [50 + k for k in range(n)]
+    target, _ = rules.signal_for(ETF, _adjusted(frame, "SPY", rising), i)
+    assert target == {"SPY": Fraction(1)}
+    falling = [200 - k for k in range(n)]
+    target, _ = rules.signal_for(ETF, _adjusted(frame, "SPY", falling), i)
+    assert target != {"SPY": Fraction(1)}
+
+
+def test_sma_trend_is_not_fooled_by_a_split():
+    n = 20
+    raw = [100] * (n - 1) + [55]  # 2:1 split on the last bar, really +10%
+    frame = _frame({"BTC": raw, "ETH": [1] * n, "USDC": [1] * n})
+    target, inputs = rules.signal_for(
+        CRYPTO, _adjusted(frame, "BTC", [50] * (n - 1) + [55]), n - 1
+    )
+    assert inputs["regime"] == "risk_on" and target == CRYPTO.weights("risk_on")

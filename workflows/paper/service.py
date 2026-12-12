@@ -17,7 +17,7 @@ from typing import Any
 
 from errors import UpstreamError
 from paper import store
-from paper.models import Bar, PaperConfig, SleeveSpec
+from paper.models import BENCHMARK_SUFFIX, Bar, PaperConfig, SleeveSpec
 from paper.replay import align, plan
 from paper.rules import months_back
 from paper.sources import NotConfigured, fetch_kraken, fetch_tiingo
@@ -32,6 +32,11 @@ TiingoFetch = Callable[..., Awaitable[dict[str, list[Bar]]]]
 _WINDOW_MONTHS = 2
 _WINDOW_WEEKS = 4
 MIN_MARKS = 4
+# Oldest newest-bar a source may return, in days. A Kraken bar carries its
+# first day and completes a week later, so it is up to 13 days old just
+# before the next one; a Tiingo bar carries its last day (up to 8). The rest
+# is slack for late publishing and holidays.
+MAX_BAR_AGE_DAYS = {"kraken": 17, "tiingo": 12}
 
 
 def history_start(sleeve: SleeveSpec, anchor: date) -> date:
@@ -70,13 +75,15 @@ async def _run_one(
             today=today_et,
         )
     frame = align(bars)
+    newest = frame.dates[-1]
+    if (today_et - date.fromisoformat(newest)).days > MAX_BAR_AGE_DAYS[sleeve.source]:
+        raise UpstreamError(f"prices are stale: newest complete bar is {newest}")
     start = prior[0]["bar_date"] if prior else frame.dates[-1]
     events = plan(sleeve, cfg, frame, prior, start=start)
     events += plan(sleeve, cfg, frame, prior_bh, start=start, benchmark=True)
-    result = store.insert_events(db, events)
-    if result["duplicates"]:
-        # A freshly planned event already stored means the rebuild is wrong.
-        raise RuntimeError(f"{result['duplicates']} planned events already stored")
+    # Strict: a freshly planned event that is already stored means the rebuild
+    # is wrong, so none of this batch may be written.
+    result = store.insert_events(db, events, strict=True)
     return {"status": "ok", "inserted": result["inserted"]}
 
 
@@ -137,6 +144,14 @@ def status_line(out: dict[str, dict[str, Any]]) -> str:
     return f"ok ({', '.join(parts)})"
 
 
+def chain_problem(db: Any) -> str:
+    """Why the stored events cannot be trusted, or "" when the chain holds."""
+    chain = store.verify_chain(db)
+    if chain["ok"]:
+        return ""
+    return f"paper_events hash chain breaks at id {chain['broken_id']}"
+
+
 def _pct(x: Decimal) -> str:
     return f"{x * 100:+.1f}%"
 
@@ -159,7 +174,7 @@ def _track_line(db: Any, track: dict[str, Any], active: bool) -> str:
         f"{head}: value ${Decimal(marks[-1]).scaleb(-2):.2f}, return {_pct(ret)}, "
         f"max drawdown {drawdown * 100:.1f}%"
     )
-    bench_track = track["track"].replace("@", "-bh@", 1)
+    bench_track = track["track"].replace("@", f"{BENCHMARK_SUFFIX}@", 1)
     bevs = store.events(db, bench_track)
     bmarks = [e["payload"]["value_cents"] for e in bevs if e["event"] == "mark"]
     if bmarks:
@@ -176,5 +191,5 @@ def summary_lines(db: Any, cfg: PaperConfig | None) -> list[str]:
     return [
         _track_line(db, t, t["rule_hash"] in active)
         for t in store.tracks(db)
-        if "-bh@" not in t["track"]
+        if f"{BENCHMARK_SUFFIX}@" not in t["track"]
     ]

@@ -66,3 +66,20 @@ def test_tracks_lists_registered(brain_db):
     assert store.tracks(brain_db) == [
         {"track": "t@abc", "rule_hash": "h" * 64, "start": "2026-01-01"}
     ]
+
+
+def test_strict_insert_writes_nothing_when_one_event_is_stored(brain_db):
+    def ev(day):
+        return {
+            "track": "t@1",
+            "rule_hash": "h",
+            "bar_date": day,
+            "event": "mark",
+            "payload": {"value_cents": 1},
+        }
+
+    store.insert_events(brain_db, [ev("2026-01-01")])
+    with pytest.raises(store.DuplicateEvent):
+        store.insert_events(brain_db, [ev("2026-01-08"), ev("2026-01-01")], strict=True)
+    assert [e["bar_date"] for e in store.events(brain_db, "t@1")] == ["2026-01-01"]
+    assert store.verify_chain(brain_db)["ok"]

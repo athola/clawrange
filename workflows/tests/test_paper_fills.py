@@ -156,3 +156,18 @@ def test_rotation_into_a_low_priced_asset_is_maximal_and_fast(monkeypatch) -> No
     # Maximal: one more tick would overspend the cash the sells produced.
     assert real(qty + D("1e-8"), prices["USDC"], rate) > cash_before_buy
     assert [t["side"] for t in trades] == ["sell", "sell", "buy"]
+
+
+def test_a_sale_pays_its_cost_out_of_the_proceeds() -> None:
+    st, trades = rebalance(
+        State(cash=D("0"), holdings={"SPY": D("10")}),
+        {"AGG": Fraction(1, 1000000)},
+        {"SPY": D("100"), "AGG": D("50")},
+        cost_bps=10,
+        places=6,
+    )
+    sell = trades[0]
+    assert (sell["side"], sell["cost"]) == ("sell", "1.00")
+    bought = st.holdings.get("AGG", D("0")) * D("50")
+    assert st.cash + bought <= D("999.00")  # 1000 sold, less 10 bps
+    assert st.cash >= D("998.00")

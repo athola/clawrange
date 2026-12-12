@@ -17,6 +17,11 @@ from typing import Any
 from clock import utcnow_iso
 from paper.models import canonical_json, sha256_hex
 
+
+class DuplicateEvent(RuntimeError):
+    """A strict insert met an event that is already stored."""
+
+
 _FIELDS = ("entry_ts", "track", "rule_hash", "bar_date", "event", "payload")
 
 
@@ -34,9 +39,13 @@ def _last_hash(conn: sqlite3.Connection) -> str:
 
 
 def _insert_events(
-    conn: sqlite3.Connection, events: Iterable[Mapping[str, Any]]
+    conn: sqlite3.Connection,
+    events: Iterable[Mapping[str, Any]],
+    *,
+    strict: bool = False,
 ) -> dict[str, int]:
-    """Append events; a (track, bar_date, event) already stored is skipped."""
+    """Append events; a (track, bar_date, event) already stored is skipped,
+    or with ``strict`` raises DuplicateEvent and nothing is written."""
     rows = [
         {
             "entry_ts": utcnow_iso(),
@@ -56,6 +65,11 @@ def _insert_events(
                 "SELECT 1 FROM paper_events WHERE track=? AND bar_date=? AND event=?",
                 (row["track"], row["bar_date"], row["event"]),
             ).fetchone():
+                if strict:
+                    raise DuplicateEvent(
+                        f"{row['track']} {row['bar_date']} {row['event']} "
+                        "is already stored"
+                    )
                 duplicates += 1
                 continue
             prev = _last_hash(conn)

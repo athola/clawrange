@@ -28,6 +28,8 @@ KNOWN_PRICE_SOURCES = frozenset({"kraken", "tiingo"})
 # assumption recorded in each register event, AC-3.2).
 KRAKEN_PAIRS = {"BTC": "XBTUSD", "ETH": "ETHUSD"}
 MAX_COST_BPS = 500
+# Marks a benchmark's track name; reviews fold those into the sleeve's line.
+BENCHMARK_SUFFIX = "-bh"
 
 _NAME_RE = re.compile(r"[a-z0-9-]{1,32}", re.ASCII)
 _TICKER_RE = re.compile(r"[A-Z]{1,5}", re.ASCII)
@@ -83,7 +85,10 @@ def _parse_weights(
         )
         if not _FRACTION_RE.fullmatch(text):
             raise PaperError(f"{key}.{asset} must be a fraction like '2/3' or 1")
-        weight = Fraction(text)
+        try:
+            weight = Fraction(text)
+        except ZeroDivisionError:
+            raise PaperError(f"{key}.{asset} divides by zero") from None
         if weight <= 0:
             raise PaperError(f"{key}.{asset} must be above zero")
         out[asset] = weight
@@ -95,12 +100,16 @@ def _parse_weights(
 def _check_asset(asset: Any, *, source: str, key: str, stable: frozenset[str]) -> str:
     if source == "kraken":
         known = {*KRAKEN_PAIRS, *stable}
-        if asset not in known:
+        if not isinstance(asset, str) or asset not in known:
             raise PaperError(
                 f"{key}: {asset!r} is not a kraken asset ({sorted(known)})"
             )
     elif not isinstance(asset, str) or not _TICKER_RE.fullmatch(asset):
         raise PaperError(f"{key}: {asset!r} is not a ticker like SPY")
+    elif asset in stable:
+        # Only the Kraken fetcher prices a stable asset at 1.00; elsewhere the
+        # register event would record an assumption nothing applies.
+        raise PaperError(f"{key}: stable asset {asset} needs the kraken source")
     return str(asset)
 
 
@@ -128,7 +137,7 @@ class SleeveSpec:
 
     @property
     def benchmark_track(self) -> str:
-        return f"{self.name}-bh@{self.rule_hash[:12]}"
+        return f"{self.name}{BENCHMARK_SUFFIX}@{self.rule_hash[:12]}"
 
 
 @dataclass(frozen=True)
@@ -152,16 +161,18 @@ def _parse_sleeve(
     name = raw.get("name")
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         raise PaperError("sleeve name must match [a-z0-9-]{1,32}")
+    if name.endswith(BENCHMARK_SUFFIX):
+        raise PaperError(f"{name}: {BENCHMARK_SUFFIX} is kept for benchmark tracks")
     rule = raw.get("rule")
-    if rule not in KNOWN_PAPER_RULES:
+    if not isinstance(rule, str) or rule not in KNOWN_PAPER_RULES:
         raise PaperError(f"{name}: rule must be one of {sorted(KNOWN_PAPER_RULES)}")
     source = raw.get("source")
-    if source not in KNOWN_PRICE_SOURCES:
+    if not isinstance(source, str) or source not in KNOWN_PRICE_SOURCES:
         raise PaperError(f"{name}: source must be one of {sorted(KNOWN_PRICE_SOURCES)}")
     allowed = _COMMON_KEYS | _RULE_KEYS[rule]
     unknown = set(raw) - allowed
     if unknown:
-        raise PaperError(f"{name}: unknown keys {sorted(unknown)}")
+        raise PaperError(f"{name}: unknown keys {sorted(map(str, unknown))}")
     missing = allowed - set(raw)
     if missing:
         raise PaperError(f"{name}: missing keys {sorted(missing)}")
@@ -234,7 +245,7 @@ def parse_config(block: Any) -> PaperConfig | None:
     allowed = {"start_cash", "fee_bps", "slippage_bps", "stable_assets", "sleeves"}
     unknown = set(block) - allowed
     if unknown:
-        raise PaperError(f"paper: unknown keys {sorted(unknown)}")
+        raise PaperError(f"paper: unknown keys {sorted(map(str, unknown))}")
     start_cash = _int_in(block.get("start_cash"), 1, 10_000_000, "paper.start_cash")
     fee = _int_in(block.get("fee_bps"), 0, MAX_COST_BPS, "paper.fee_bps")
     slip = _int_in(block.get("slippage_bps"), 0, MAX_COST_BPS, "paper.slippage_bps")

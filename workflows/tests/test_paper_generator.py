@@ -98,3 +98,66 @@ async def test_paper_activity_alone_still_nudges(paper_env, brain_db, monkeypatc
     await generators.income_review_generator(brain_db)
     assert _pending_descs(brain_db=brain_db) == []
     assert "No ledger entries since" in paper_env["sent"][-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["invalid block", "unloadable profile"])
+async def test_broken_config_is_an_error_not_a_skip(
+    paper_env, brain_db, monkeypatch, how
+):
+    def load(*a, **k):
+        if how == "unloadable profile":
+            raise ValueError("bad yaml")
+        return Profile(name="t", raw={"paper": {**BLOCK, "fee_bps": -1}})
+
+    monkeypatch.setattr("tenant_profile.load_profile", load)
+    await generators.paper_sleeves_generator(brain_db)
+    await generators.paper_sleeves_generator(brain_db)
+    assert _status(brain_db).startswith("error: paper config")
+    assert paper_env["runs"] == []
+    assert len(paper_env["sent"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_paper_block_says_so_on_the_schedule(paper_env, brain_db, monkeypatch):
+    monkeypatch.setattr(
+        "tenant_profile.load_profile", lambda *a, **k: Profile(name="t", raw={})
+    )
+    await generators.paper_sleeves_generator(brain_db)
+    assert _status(brain_db) == "skipped: no paper block"
+    assert paper_env["sent"] == []
+
+
+@pytest.mark.asyncio
+async def test_broken_hash_chain_stops_the_run_and_alerts(
+    paper_env, brain_db, monkeypatch
+):
+    from paper import store
+
+    monkeypatch.setattr(
+        store, "verify_chain", lambda db: {"ok": False, "broken_id": 7, "rows": 6}
+    )
+    await generators.paper_sleeves_generator(brain_db)
+    assert _status(brain_db).startswith("error: paper_events hash chain breaks at id 7")
+    assert paper_env["runs"] == []
+    assert len(paper_env["sent"]) == 1
+
+
+def test_review_lines_name_a_broken_config(monkeypatch, brain_db):
+    monkeypatch.setattr(
+        "tenant_profile.load_profile",
+        lambda *a, **k: Profile(name="t", raw={"paper": {"sleeves": []}}),
+    )
+    (line,) = generators._paper_lines(brain_db, None)
+    assert "unavailable" in line
+
+
+def test_review_lines_name_a_broken_chain(paper_env, brain_db, monkeypatch):
+    from paper import store
+
+    monkeypatch.setattr(service, "summary_lines", lambda db, cfg: ["fine"])
+    monkeypatch.setattr(
+        store, "verify_chain", lambda db: {"ok": False, "broken_id": 7, "rows": 6}
+    )
+    lines = generators._paper_lines(brain_db, None)
+    assert "fine" in lines and any("hash chain breaks at id 7" in x for x in lines)

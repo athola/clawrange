@@ -187,3 +187,49 @@ def test_paper_events_do_not_count_as_ledger_activity(brain_db):
 
     _marks(brain_db, _cfg().sleeves[0], [(5000, 5000)] * 4)
     assert ledger_store.count_since(brain_db, "2000-01-01") == 0
+
+
+@pytest.mark.asyncio
+async def test_replanned_events_fail_the_sleeve_and_write_nothing(
+    brain_db, monkeypatch
+):
+    await _run(brain_db)
+    sl = _cfg().sleeves[0]
+    before = store.events(brain_db, sl.track)
+    real = service.plan
+
+    def replays(sleeve, cfg, frame, prior, **kw):
+        new = real(sleeve, cfg, frame, prior, **kw)
+        stored = [{**e, "track": sleeve.track, "rule_hash": "h"} for e in prior[:1]]
+        return [*new, *stored]
+
+    monkeypatch.setattr(service, "plan", replays)
+    out = await _run(
+        brain_db, kraken=_fake_kraken(date(2026, 12, 3)), today=date(2026, 12, 11)
+    )
+    assert out[sl.name]["status"] == "failed"
+    assert store.events(brain_db, sl.track) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source, newest, days_ok",
+    # A Kraken bar is labelled with its first day and completes a week later;
+    # a Tiingo bar is labelled with its last day.
+    [("kraken", date(2026, 11, 19), 17), ("tiingo", date(2026, 11, 20), 12)],
+)
+async def test_stale_prices_fail_the_sleeve(brain_db, source, newest, days_ok):
+    fakes = {"kraken": _fake_kraken(newest), "tiingo": _FakeTiingo(last=newest)}
+    sl = next(s for s in _cfg().sleeves if s.source == source)
+
+    async def run(age):
+        out = await _run(
+            brain_db, **{source: fakes[source]}, today=newest + timedelta(days=age)
+        )
+        return out[sl.name]
+
+    late = await run(days_ok + 1)
+    assert late["status"] == "failed"
+    assert newest.isoformat() in late["reason"]
+    assert store.events(brain_db, sl.track) == []
+    assert (await run(days_ok))["status"] == "ok"
