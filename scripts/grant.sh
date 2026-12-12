@@ -96,7 +96,7 @@ cmd_grant() {
 cmd_revoke() {
   local name="${1:-}"
   if [ -z "$name" ] && [ "${ALL:-}" = 1 ]; then
-    rm -f -- "$GRANTS_DIR"/* "$META"/* 2>/dev/null || true
+    rm -f -- "${GRANTS_DIR:?}"/* "${META:?}"/* 2>/dev/null || true
     reindex
     echo "revoked every grant"
     return

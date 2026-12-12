@@ -107,9 +107,9 @@ for line in "${LISTS[@]}"; do
   read -r word ent <<<"$line"
   item="$SENT-$word"
 
-  chat "/$word $item" | grep -qF "$item" || fail "/$word add: reply does not echo the item"
+  grep -qF "$item" < <(chat "/$word $item") || fail "/$word add: reply does not echo the item"
   holds "$ent" "$item" || fail "/$word: proxy said added but item not in HA ($ent)"
-  chat "/$word" | grep -qF "$item" || fail "/$word list: reply does not show the item HA holds"
+  grep -qF "$item" < <(chat "/$word") || fail "/$word list: reply does not show the item HA holds"
   remove "$ent" "$item" || fail "remove_item refused on $ent (non-admin token lacks permission?)"
   holds "$ent" "$item" && fail "remove_item returned ok but $item is still in $ent"
   echo "ok   $word: add, read back, list, remove"
