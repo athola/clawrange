@@ -40,6 +40,8 @@ KNOWN_ADAPTERS = {"sqlite", "rest"}
 KNOWN_AUTH_KINDS = {"none", "api_key", "bearer", "basic", "login_form"}
 # Mirrors deal_sources.gather: a typo'd source fails at load, not at 08:30.
 KNOWN_DEAL_SOURCE_KINDS = {"ebay", "slickdeals", "servethehome", "reddit"}
+# Ledger books (TR-022). Paper-trading books arrive with their price source.
+KNOWN_LEDGER_BOOKS = {"business"}
 KNOWN_OUTREACH_CHANNELS = {"reddit", "hn", "github", "web"}
 IDENTITY_FIELDS = {"name", "creature", "vibe", "emoji", "avatar"}
 OPS_FIELDS = {"agent", "name"}
@@ -241,6 +243,7 @@ def validate(
     _validate_homelab(profile.raw.get("homelab"))
     _validate_outreach(profile.raw.get("outreach"))
     _validate_income_review(profile.raw.get("income_review"))
+    _validate_ledger(profile.raw.get("ledger"))
 
     for s in profile.schedules:
         catch_up = s.get("catch_up")
@@ -432,6 +435,26 @@ def _validate_income_review(block: Any) -> None:
         return
     if not isinstance(block, dict) or not isinstance(block.get("checklist", ""), str):
         raise ProfileError("income_review must be a mapping with text `checklist`")
+
+
+def _validate_ledger(block: Any) -> None:
+    """`ledger: {books, currency, max_amount}`; checked at load so a typo
+    fails here, not on the first /ledger command."""
+    if block is None:
+        return
+    if not isinstance(block, dict):
+        raise ProfileError("ledger must be a mapping (books, currency, max_amount)")
+    books = block.get("books")
+    if not _is_str_list(books) or not books or not set(books) <= KNOWN_LEDGER_BOOKS:
+        raise ProfileError(
+            f"ledger.books must be a non-empty list from {sorted(KNOWN_LEDGER_BOOKS)}"
+        )
+    currency = block.get("currency", "USD")
+    if not (isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency)):
+        raise ProfileError("ledger.currency must be a 3-letter code like USD")
+    cap = block.get("max_amount", 100000)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        raise ProfileError("ledger.max_amount must be a positive whole number")
 
 
 def _validate_outreach(block: Any) -> None:

@@ -423,6 +423,37 @@ morning_scan ──► task queue ──► assistant reviews, enqueues
                                                   Manual post
 ```
 
+## Income Ledger
+
+The income loop (TR-014) reviews money weekly. Its input is the ledger
+(TR-022), which you fill from Telegram:
+
+```
+/ledger add 450 income acme --cat consulting --date 2026-11-20 kickoff
+/ledger add 12.50 expense hosting --cat infra
+/ledger hours 6 acme
+/ledger month            # totals for this month
+/ledger undo 2           # records a reversal; nothing is edited
+/ledger verify           # recompute the hash chain
+```
+
+- **The command must be the whole message.** A `/ledger` line inside a
+  longer message records nothing.
+- **Use aliases.** `acme` or `gig-01`, lowercase with dashes. Real names
+  are refused by the format (no spaces or capitals), but the format
+  cannot catch a real name typed in lowercase.
+- **Kept out of LLM history.** Replies are code, marked `[ledger]`.
+  The proxy drops both the replies and your `/ledger` messages
+  (string or content-part turns) from the history it forwards, and
+  redacts them in its log line. The weekly review task sees totals only.
+  Not covered: a summary OpenClaw writes on its own (compaction) that
+  folds earlier turns into one message.
+- **It is not your books.** Lenders read business bank statements, tax
+  returns and accounting-software P&L. Use the ledger for the weekly
+  loop, and keep a separate business bank account.
+- **Imports**: `ledger.store.import_rows` is idempotent by `source_id`,
+  ready for a bank adapter. No adapter ships yet.
+
 ## Acceptance evidence
 
 The implementation is covered by the unit tests under

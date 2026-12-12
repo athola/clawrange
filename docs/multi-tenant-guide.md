@@ -369,6 +369,27 @@ than a quiet day:
   falls back to public feeds otherwise. The other subreddits still read
   when one fails.
 
+### `ledger` (income ledger, TR-022)
+
+```yaml
+ledger:
+  books: [business]   # allowed books; only `business` exists today
+  currency: USD       # 3-letter code
+  max_amount: 100000  # per-entry cap, whole currency units
+```
+
+With this block, `/ledger` records entries in the brain DB's
+`ledger_entries` table, and the weekly `income_review` changes behavior.
+A week with no new entries sends a one-line Telegram nudge instead of a
+task. A week with entries queues the `[DRAFT] income:` task with
+per-book totals (income, expense, net, hours, count) and nothing else.
+Without the block, `/ledger` replies "not configured" and the review
+behaves as before. A review task that is already pending still blocks
+the generator, so close any stale `[DRAFT] income:` task
+(`/task cancel <id>`) when you turn the ledger on. Default dates use
+the operator timezone (`SCHEDULER_TZ`, else `assistant.timezone`). The loader rejects unknown books, a lowercase
+currency, or a cap that is not a positive whole number.
+
 ## 9. Extending
 
 - **New connector kind**: add a callable in `workflows/connectors/{sources,
