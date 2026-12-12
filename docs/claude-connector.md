@@ -35,9 +35,13 @@ confirmation code, TR-018), persona approval, schedule edits and manual runs.
 
 ## Auth
 
-Custom connectors on personal plans sign in with OAuth. Static bearer
-headers are a limited beta, and MCP tunnels are Enterprise-only, so the
-connector runs FastMCP's GitHub OAuth proxy:
+The connector runs FastMCP's GitHub OAuth proxy, so access follows your
+GitHub account instead of one long-lived token. Claude also supports
+[static request headers](https://claude.com/docs/connectors/building/authentication)
+on custom connectors, and Anthropic has
+[MCP tunnels](https://platform.claude.com/docs/en/agents-and-tools/mcp-tunnels/overview)
+in research preview; TR-026 in `docs/tradeoffs.md` says why neither is
+used. Signing in works like this:
 
 1. Claude registers itself (Client ID Metadata Document, or Dynamic Client
    Registration as a fallback) and gets sent to GitHub.
@@ -80,8 +84,12 @@ refused, so a tool can only reach the workflows route it names.
 
 ## Notes
 
-- Anthropic's requests come from `160.79.104.0/21`. Behind Caddy you can
-  limit `/mcp` to that range; the OAuth pages must stay open to your browser.
-- Funnel has bandwidth limits that Tailscale doesn't publish. Tool calls are
-  small, so this should not matter.
+- Anthropic's requests come from `160.79.104.0/21` and `153.61.208.0/20`
+  ([current list](https://platform.claude.com/docs/en/api/ip-addresses),
+  checked 2026-12-12). Behind Caddy you can limit `/mcp` to those ranges as
+  an extra layer, never as the only check: all of Anthropic's customers
+  share them. Claude Code connects from your own machine, and the OAuth
+  pages must stay open to your browser.
+- Funnel has [bandwidth limits you cannot change](https://tailscale.com/kb/1223/funnel).
+  Tool calls are small, so this should not matter.
 - `make connector-test` runs the offline tests.

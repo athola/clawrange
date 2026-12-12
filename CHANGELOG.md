@@ -16,6 +16,15 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   Set `CLAUDE_BRIDGE_TOKEN` in `.env` (and drop `ZAI_API_KEY`), run the
   bridge, then restart the stack. The `!zai`/`!glm` hints no longer
   route; use `!sub`.
+- **OpenClaw no longer sees your home directory.** The read-only
+  `/mnt/host-home` mount is gone. Grant single files with
+  `make grant P=<path>` instead.
+- **The `max` agent gains the `read` tool**, limited to its workspace, so
+  it can open granted files. Move `read` back to its deny list in
+  `openclaw/config/openclaw.json` if you do not want that.
+- **Upgrade before adding `todo_lists`** to `config/homelab/ha-local.yaml`.
+  An older build does not know the key and drops the whole file, your
+  `ignore_entities` and `actions` included.
 
 ### Added
 
@@ -24,6 +33,27 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   whose `items` attribute lists `{text, level}` items. `/home` and the
   daily report then show them, with urgent items marked. They are
   report-only, and a missing or unavailable sensor reads as an outage.
+- **Claude connector.** A remote MCP server lets claude.ai, Claude Duet,
+  the mobile apps and Claude Code search the brain, queue tasks and run
+  research, behind GitHub sign-in and a login allowlist. It is off until
+  `make connector-start`; see `docs/claude-connector.md`.
+- **`/todo` and `/shop`** add to and list Home Assistant to-do lists from
+  Telegram, one item or a pasted list. Set `todo_lists` in
+  `config/homelab/ha-local.yaml`.
+- **Paper sleeves.** A profile's `paper` block records simulated trades for
+  pre-registered rules in an append-only, hash-chained table. Nothing is
+  ever traded. ETF sleeves need `TIINGO_API_KEY`.
+- **`make grant`, `make grants` and `make revoke`** control which single
+  files OpenClaw may read. Likely secrets are refused without `FORCE=1`.
+- **`flasharb/`**, a flash-loan arbitrage contract in progress. Its profit
+  policy is not written yet, so it always reverts: do not deploy it.
+
+### Fixed
+
+- A message with a `/ledger` line in it no longer reaches the LLM or the
+  logs when other text follows (#57).
+- The research, income review and content-idea schedules record their
+  outcome, and a schedule with no registered generator is flagged.
 
 ## [0.2.0] - 2026-11-21
 

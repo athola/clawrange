@@ -12,6 +12,7 @@ Tailscale and Caddy gateway.
 
 - `docker-compose.yml`: OpenClaw and workflows orchestration
 - `docker-compose.prod.yml`: production overrides (Tailscale binding)
+- `docker-compose.connector.yml`: the optional Claude connector container
 - `openclaw/`: assistant config: `soul.md` (persona) and `soul-ops.md`
   (ops agent), both rendered and gitignored (`make persona PROFILE=<name>`;
   ops comes from `soul-ops.template.md` plus the profile's `assistant.ops`
@@ -73,6 +74,10 @@ Tailscale and Caddy gateway.
   - `chat_commands.py`: `/tier`, `!help`, `!task`, `!home`, `!net`, `!persona` (alias
     `!learn`), `/ledger`, `/sched`, `/scan` and `/projects` chat commands
     handled inside the proxy
+  - `commands/`: the chat command registry (TR-027), where new commands go.
+    `registry.py` has the one matching rule, dispatch, help, history
+    markers and menu; `todo.py` is `/todo`, `/todos` and `/shop`.
+    `/ledger` is checked before it
   - `heartbeat.py`: heartbeat interceptor (`_handle_heartbeat`, task
     selection and settling, stale-active reaping, proactive scan, thinking
     prompts, soul.md loading) plus the heartbeat-only helpers and state
@@ -143,7 +148,17 @@ Tailscale and Caddy gateway.
     profile, persona, persona_api, persona_learning, connectors, crm,
     crm_api, lifespan)
 - `deerflow/`: DeerFlow research agent config (optional, OpenRouter)
-- `scripts/`: POSIX shell scripts for lifecycle and testing
+- `connector/`: the Claude connector (TR-026), a FastMCP server and the only
+  public route into the stack: GitHub OAuth, then
+  `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
+  with the proxy token and exposes no deletes, homelab actions, persona
+  approvals or schedule edits. See `docs/claude-connector.md`
+- `flasharb/`: Foundry project for a flash-loan arbitrage contract. Work in
+  progress, do not deploy: `_checkProfit` is unwritten. `flasharb/lib` is
+  git submodules
+- `scripts/`: Bash scripts for lifecycle and testing. `grant.sh` copies one
+  file into `data/openclaw-grants`, the only host files OpenClaw can read
+  (TR-024)
 - `tests/`: Python validation suite (`validate_stack.py`)
 - `docs/`: testbed and deployment guides, the multi-tenant, homelab
   (`homelab-guide.md`) and research/marketing operator guides,
@@ -199,6 +214,10 @@ make retrieval-eval-brain # same matrix on the real brain (label queries first)
 make health           # quick curl health checks
 make claude-bridge    # host bridge for the claude-sub tier (or the systemd unit, docs/DEPLOYMENT_GUIDE.md)
 make logs             # tail docker logs
+make connector-start  # Claude connector (connector-stop, connector-logs, connector-test)
+make grant P=<path>   # let OpenClaw read one file (make grants, make revoke NAME=<name>)
+make test-todo-live   # live /todo and /shop round trip against Home Assistant
+make arb-test         # flasharb tests that must pass (arb-test-wip: all, expected red)
 
 # Python quality — uv-managed (ruff + mypy + pytest via pyproject.toml/uv.lock)
 make lint             # ShellCheck + ruff + mypy (mirrors the pre-commit gate)
@@ -396,6 +415,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 
 - New workflow endpoints go in `workflows/app.py` (or a new module
   registered with `app.include_router`).
+- New chat commands go in `workflows/commands/` as a module imported by
+  `commands/__init__.py`, plus a `customCommands` entry in `openclaw.json`
+  (a test compares the two). Do not add them to `chat_commands.py`.
 - New scheduled generators go in `workflows/generators.py` and must be
   added to the `GENERATORS` registry.
 - New connector kinds go in `workflows/connectors/` and must be registered

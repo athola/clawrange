@@ -6,6 +6,8 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
+| TR-026 | execute | accepted | Claude connector: one public MCP container, GitHub OAuth plus a login allowlist, no destructive tools |
 | TR-024 | execute | accepted | OpenClaw loses its view of the host home; owner grants single files, read-only, from the host only |
 | TR-023 | execute | accepted | Paper sleeves: separate append-only store, rules pre-registered by hash, never trades |
 | TR-022 | execute | accepted | Income ledger: local append-only store, `/ledger` entry, weekly review gated in code (no LLM draft without new entries) |
@@ -49,7 +51,75 @@ and TR-014 were recovered the same way from the design specs and plans in
 `docs/superpowers/` (removed; untracked since `5e33c1c`). Each was
 checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
-the plan.
+the plan. TR-025 is reserved for the planning assistant's LLM path, which
+is not built.
+
+## TR-027: Chat commands live in one registry
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of each chat command carrying
+  its own regex, proxy branch, help text and Telegram menu entry, facing
+  commands that drifted apart and leaked into the LLM, we decided on a
+  **registry** (`workflows/commands/`): one module per command, with
+  dispatch, help, history markers and the menu check derived from it. This
+  makes a new command one file, accepting that the older commands in
+  `chat_commands.py` stay outside it until someone has a reason to move
+  them.
+- **Options weighed**: move every command at once (a large change to
+  working code), or scan for handler modules (hides the dispatch order,
+  which matters). `commands/__init__.py` lists them by hand instead.
+- **Rules it enforces**:
+  - A command is a whole message, or a command word with its items on the
+    lines below (`takes_lines_below`). A write on the last line of other
+    text is refused, because that text may be quoted.
+  - A pasted list holding another command's line is refused as a whole.
+  - A handler error is caught once; the reply names the exception type
+    only.
+  - `/ledger` is checked before the registry, so a money line is never
+    stored as a to-do item.
+- **Negative consequences**: two systems until the old commands move.
+  `LEGACY_WORDS` names the old ones so the registry can recognise them,
+  and has to be kept up to date. The Telegram menu stays hand-written in
+  `openclaw.json`; a test compares it with the registry.
+- **Evidence**: `workflows/commands/`, `workflows/tests/test_command_registry.py`,
+  `workflows/tests/test_homelab_chat.py`.
+
+## TR-026: Claude connector behind GitHub OAuth and a login allowlist
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of using ClawRange from Claude
+  on any device, facing that this is the first public route into the
+  brain, the task queue and the CRM, we decided on a **separate MCP
+  container** (`connector/`) that signs people in with GitHub OAuth, checks
+  every request against `CONNECTOR_ALLOWED_GITHUB_LOGINS` and calls the
+  workflows API itself, accepting one internet-facing process to keep
+  patched.
+- **Options weighed**:
+  - A static bearer header: simpler, and supported on every Claude plan,
+    but one long-lived secret would be the whole gate, with no identity
+    behind it. Rejected.
+  - Anthropic's MCP tunnels: no public URL, but a research preview, and
+    not usable as a claude.ai connector. Rejected for now.
+  - Publish the workflows API itself: exposes every route, deletes
+    included. Rejected.
+- **Guards**:
+  - The container starts only with a non-empty allowlist. The workflows
+    token stays inside the Docker network.
+  - Left out on purpose: deletes, homelab actions (TR-018), persona
+    approval, schedule edits and manual runs.
+  - Client registration needs no sign-in, so its size, rate and lifetime
+    are capped. Path arguments are escaped per segment and `..` is refused.
+  - The port binds to loopback. Funnel or Caddy publishes it, so stopping
+    either closes the route.
+- **Negative consequences**: an allowed GitHub account is enough to read
+  the brain and queue tasks, so that account needs two-factor sign-in.
+  Text Claude reads elsewhere could steer it into a write tool; the write
+  tools add pages, timeline entries and tasks, and page versions are kept.
+- **Reversibility**: HIGH. `make connector-stop` removes the route.
+- **Evidence**: `connector/`, `docker-compose.connector.yml`,
+  `connector/tests/`, `docs/claude-connector.md`.
 
 ## TR-024: OpenClaw sees no host home; files are granted one at a time
 
@@ -80,9 +150,13 @@ the plan.
     an absolute path, a `../` traversal and a symlink pointing out were all
     refused by the tool, not by the model.
   - Files only, inside the home, 2 MB cap. Secrets (credential directories,
-    key and `.env` names, paths mentioning token/secret/password, the
-    bot's own `data/` and `config/`) are refused unless `FORCE=1`, checked
-    on the resolved path so a symlink cannot launder one.
+    key, `.env` and shell-history names, paths mentioning
+    token/secret/password, the bot's own `data/` and `config/` in any
+    checkout) are refused unless `FORCE=1`, checked on the resolved path
+    and without regard to case, so a symlink cannot launder one. The list
+    is a safety net, not a classifier: look at a file before granting it.
+  - `NAME`, `FORCE` and `ALL` count only on the make command line, never
+    from the shell's environment.
   - `revoke` takes a granted name only, never a path.
   - Every proxied turn tells the model where grants are and to ask for
     `make grant` rather than guess.
@@ -93,6 +167,7 @@ the plan.
   completely, move `read` back to Max's deny list in `openclaw.json`.
 - **Reversibility**: HIGH. Re-adding the mount line restores the old
   behaviour; grants are plain files in `data/openclaw-grants`.
+
 ## TR-023: Paper sleeves live in their own append-only store, with rules pre-registered by hash
 
 - **Phase**: execute (proposed at specify)
@@ -106,9 +181,11 @@ the plan.
   the rule, costs, start cash, price source and fill-model version, and
   a change starts a new track. Fills happen at the next bar's raw open
   and are written as separate events from signals. This achieves a
-  record that cannot be restated or backfilled, accepting a second store
-  and a slower start, because new tracks begin at registration with no
-  historical fills.
+  record that cannot be restated, and that never starts before its rule
+  was registered, accepting a second store and a slower start, because new
+  tracks begin at registration with no historical fills. After an outage
+  the daily run catches up and writes the missed bars late; `entry_ts`
+  holds the real write time next to the bar date, so a late fill shows.
 - **Options weighed**: new ledger books and kinds (the `kind` CHECK
   can't change without rebuilding an append-only table, and money would
   mix), a JSON log file (no constraints or chain on the brain
@@ -124,11 +201,54 @@ the plan.
   that needs a `FILL_MODEL_VERSION` bump. A labelled backtest may be
   computed on demand from the same `replay.plan`, but is never written to
   `paper_events` or merged into live results.
+  Signals use Tiingo's adjusted close, and the `-bh` suffix is reserved for
+  benchmark tracks. A bad config, stale prices or a chain that no longer
+  verifies stops the run and alerts once a day instead of writing.
 - **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
   `workflows/brain_db.py`, `paper_sleeves_generator` and `_paper_lines`
   in `workflows/generators.py`; tests in
   `workflows/tests/test_paper_{store,models,rules,fills,sources,replay,service,generator}.py`
   (the one-pass versus bar-by-bar equivalence test covers AC-6.2).
+
+## TR-022: Income ledger: append-only, local, and review gating in code
+
+- **Phase**: execute (proposed at brainstorm)
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the TR-014 income loop,
+  which queued 16 weekly reviews with no recorded balances (the
+  heartbeat's LLM worker invented "hold" answers until the 2026-11-15
+  `_FOREIGN_TASK` fix), facing reviews that cannot run without data, we
+  decided to add a **local, append-only ledger** (business, paper and
+  later real entries; corrections as reversal entries; integer minor
+  units; client aliases) with a `/ledger` chat command, and to **gate
+  the weekly review in code**: no new entries gets a one-line nudge,
+  never an LLM draft. This achieves reviews that run on recorded
+  numbers, accepting a new store and command to maintain.
+- **Constraints kept**: TR-014's rules stand. Nothing places orders or
+  moves money. Only aggregates reach `llm_proxy`, never merchant
+  strings. The profile stays tenant config, and the ledger code stays
+  generic.
+- **Options weighed**: profile-only (leaves the data gap open), a
+  separate profile (only one profile runs, via `CLAWRANGE_PROFILE`), a
+  quant repo first (deferred), and Plaid in slice 1 (deferred; a third
+  party would hold an access token).
+- **Negative consequences**: the ledger is not lender evidence (bank
+  statements and accounting P&L are). Paper sleeves wait for a price
+  source in slice 2.
+- **Changed since the brief**: a reversal keeps the original's kind and
+  sets `reverses_id`, with no separate `reversal` kind, so totals net
+  across months. The store lives on the brain connection (`BrainDB.conn`),
+  not in a separate file. A `/ledger` line anywhere in a message is handled
+  or refused in code: it never reaches the LLM, its history or the logs.
+- **Deferred**: paper-trading books (superseded: paper results got their
+  own store, TR-023), bank adapters (bank CSV export, Plaid, SimpleFIN or
+  Actual), monthly reconciliation, and accounting exports.
+- **Evidence**: `workflows/ledger/`, `ledger_entries` DDL and triggers in
+  `workflows/brain_db.py`, `_extract_ledger_command` in
+  `workflows/chat_commands.py`, the history drop in
+  `workflows/llm_proxy.py`, gating in `income_review_generator`; tests in
+  `workflows/tests/test_ledger_{models,store,command}.py` and
+  `test_income_review.py`.
 
 ## TR-021: Claude subscription through a tmux bridge replaces Z.AI
 
@@ -213,46 +333,6 @@ the plan.
   chat race, which spent a subscription turn on most races the free tier
   won. A usage-limit 429 opens its breaker at once, so while the limit
   lasts requests skip it with no wasted attempt.
-
-## TR-022: Income ledger: append-only, local, and review gating in code
-
-- **Phase**: execute (proposed at brainstorm)
-- **Status**: accepted
-- **Decision (Y-statement)**: In the context of the TR-014 income loop,
-  which queued 16 weekly reviews with no recorded balances (the
-  heartbeat's LLM worker invented "hold" answers until the 2026-11-15
-  `_FOREIGN_TASK` fix), facing reviews that cannot run without data, we
-  decided to add a **local, append-only ledger** (business, paper and
-  later real entries; corrections as reversal entries; integer minor
-  units; client aliases) with a `/ledger` chat command, and to **gate
-  the weekly review in code**: no new entries gets a one-line nudge,
-  never an LLM draft. This achieves reviews that run on recorded
-  numbers, accepting a new store and command to maintain.
-- **Constraints kept**: TR-014's rules stand. Nothing places orders or
-  moves money. Only aggregates reach `llm_proxy`, never merchant
-  strings. The profile stays tenant config, and the ledger code stays
-  generic.
-- **Options weighed**: profile-only (leaves the data gap open), a
-  separate profile (only one profile runs, via `CLAWRANGE_PROFILE`), a
-  quant repo first (deferred), and Plaid in slice 1 (deferred; a third
-  party would hold an access token).
-- **Negative consequences**: the ledger is not lender evidence (bank
-  statements and accounting P&L are). Paper sleeves wait for a price
-  source in slice 2.
-- **Changed since the brief**: a reversal keeps the original's kind and
-  sets `reverses_id`, with no separate `reversal` kind, so totals net
-  across months. The store lives on the brain connection (`BrainDB.conn`),
-  not in a separate file.
-- **Deferred**: paper-trading books (superseded: paper results got their
-  own store, TR-023), bank
-  adapters (bank CSV export, Plaid, SimpleFIN or Actual), monthly
-  reconciliation, and accounting exports.
-- **Evidence**: `workflows/ledger/`, `ledger_entries` DDL and triggers in
-  `workflows/brain_db.py`, `_extract_ledger_command` in
-  `workflows/chat_commands.py`, the history drop in
-  `workflows/llm_proxy.py`, gating in `income_review_generator`; tests in
-  `workflows/tests/test_ledger_{models,store,command}.py` and
-  `test_income_review.py`.
 
 ## TR-020: Homelab watch is pull-only and reads the scanner's census
 
