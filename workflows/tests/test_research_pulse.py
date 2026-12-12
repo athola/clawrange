@@ -91,3 +91,51 @@ async def test_skips_when_no_topic_available(brain_db):
     # No explicit topics and no tracked projects -> nothing to research.
     await generators.research_pulse_generator(brain_db)
     assert _pending_descs(brain_db=brain_db) == []
+
+
+# ─── Schedule status (APScheduler fires bypass run_schedule_now) ─────
+
+
+def _status(brain_db, sid="pulse"):
+    return brain_db.get_schedule(sid)["last_status"]
+
+
+@pytest.mark.asyncio
+async def test_records_queued_status(brain_db):
+    brain_db.upsert_schedule("pulse", "P", "research_pulse", "0 6 * * *")
+    await generators.research_pulse_generator(
+        brain_db, topics=["skrills gaps"], schedule_id="pulse"
+    )
+    assert _status(brain_db) == "queued 'research:tome: skrills gaps'"
+
+
+@pytest.mark.asyncio
+async def test_records_skip_when_fresh(brain_db):
+    brain_db.upsert_schedule("pulse", "P", "research_pulse", "0 6 * * *")
+    brain_db.create_research_session("anything recent", ["discourse"])
+    await generators.research_pulse_generator(
+        brain_db, topics=["skrills gaps"], schedule_id="pulse"
+    )
+    assert _status(brain_db) == "skipped: research is fresh"
+
+
+@pytest.mark.asyncio
+async def test_previous_failed_task_reads_as_error(brain_db):
+    brain_db.upsert_schedule("pulse", "P", "research_pulse", "0 6 * * *")
+    t = brain_db.create_task("research:tome: older topic", source="schedule")
+    tid = t["id"] if isinstance(t, dict) else t
+    brain_db._conn.execute("UPDATE tasks SET status='failed' WHERE id=?", (tid,))
+    brain_db._conn.commit()
+    await generators.research_pulse_generator(
+        brain_db, topics=["skrills gaps"], schedule_id="pulse"
+    )
+    status = _status(brain_db)
+    assert status.startswith("error: the last research task failed")
+    assert "skrills gaps" in status
+
+
+@pytest.mark.asyncio
+async def test_no_schedule_id_records_nothing(brain_db):
+    brain_db.upsert_schedule("pulse", "P", "research_pulse", "0 6 * * *")
+    await generators.research_pulse_generator(brain_db, topics=["skrills gaps"])
+    assert _status(brain_db) is None

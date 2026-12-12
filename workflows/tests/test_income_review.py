@@ -146,3 +146,21 @@ async def test_pending_review_still_blocks_when_gated(gated, brain_db):
     _log(brain_db)
     await generators.income_review_generator(brain_db)
     assert len(_pending_descs(brain_db=brain_db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_records_status_and_names_the_stuck_review(monkeypatch, brain_db):
+    async def fake_notify(text):
+        return True
+
+    monkeypatch.setattr("telegram.notify", fake_notify)
+    brain_db.upsert_schedule("rev", "R", "income_review", "0 16 * * sun")
+    await generators.income_review_generator(brain_db, schedule_id="rev")
+    first = brain_db.get_schedule("rev")["last_status"]
+    assert first in ("queued review",) or first.startswith("nudged:")
+    if first == "queued review":
+        # The next week finds the first review still pending and says so.
+        await generators.income_review_generator(brain_db, schedule_id="rev")
+        second = brain_db.get_schedule("rev")["last_status"]
+        assert second.startswith("skipped: the review queued ")
+        assert second.endswith("is still pending")

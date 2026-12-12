@@ -284,8 +284,10 @@ def init_scheduler(brain_db) -> AsyncIOScheduler | None:
     except Exception as exc:
         _startup_error("schedules", exc)
     for sched in schedules:
-        if not sched.get("paused"):
-            _register_job(scheduler, sched, brain_db)
+        # A schedule that cannot register (unknown kind, bad cron) would
+        # otherwise just never fire while /healthz says "running".
+        if not sched.get("paused") and not _register_job(scheduler, sched, brain_db):
+            _startup_error(f"schedule {sched['id']}", "not registered, will not fire")
     try:
         _queue_catch_ups(scheduler, schedules, brain_db, tz_name)
     except Exception as exc:  # never let catch-up take the scheduler down
@@ -302,13 +304,13 @@ def init_scheduler(brain_db) -> AsyncIOScheduler | None:
     return scheduler
 
 
-def _register_job(scheduler: AsyncIOScheduler, sched: dict, brain_db) -> None:
-    """Register a single schedule as an APScheduler job."""
+def _register_job(scheduler: AsyncIOScheduler, sched: dict, brain_db) -> bool:
+    """Register a single schedule as an APScheduler job; False if it could not."""
 
     kind = sched["kind"]
     if kind not in GENERATORS:
         logger.warning("Unknown generator kind: %s", kind)
-        return
+        return False
 
     job_id = f"marketing_{sched['id']}"
 
@@ -328,6 +330,8 @@ def _register_job(scheduler: AsyncIOScheduler, sched: dict, brain_db) -> None:
         )
     except Exception as exc:
         logger.warning("Failed to register job %s: %s", sched["id"], exc)
+        return False
+    return True
 
 
 def _parse_cron(cron_str: str) -> dict:

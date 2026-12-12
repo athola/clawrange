@@ -254,6 +254,7 @@ async def content_idea_generator(
     brain_db,
     project_slugs: list[str] | None = None,
     sessions_window: int = 5,
+    schedule_id: str | None = None,
     **kwargs,
 ) -> None:
     """Turn recent research findings into content ideas per project.
@@ -269,11 +270,19 @@ async def content_idea_generator(
     - or an X thread (broadcast).
 
     The generator never auto-posts. It only proposes; the operator approves.
+    Records its outcome on ``schedule_id``'s row when one is given.
     """
+
+    def record(status: str) -> None:
+        if schedule_id:
+            _record_status(brain_db, schedule_id, status)
+        logger.info("content_idea: %s", status)
+
     projects = brain_db.list_projects()
     if project_slugs:
         projects = [p for p in projects if p["slug"] in project_slugs]
     if not projects:
+        record("skipped: no tracked projects")
         return
 
     sessions = brain_db.list_research_sessions(limit=sessions_window)
@@ -286,7 +295,7 @@ async def content_idea_generator(
             candidate_findings.append({**f, "topic": s["topic"]})
 
     if not candidate_findings:
-        logger.info("content_idea: no recent research findings, skipping idea pass")
+        record("skipped: no recent research findings")
         return
 
     # Highest-relevance first, but still cap one idea per project per run.
@@ -296,6 +305,7 @@ async def content_idea_generator(
     # tomorrow just because it is no longer pending.
     existing = {t["description"] for t in brain_db.list_tasks()}
 
+    queued = 0
     for project in projects:
         slug = project["slug"]
         posture = project.get("posture", "")
@@ -318,11 +328,19 @@ async def content_idea_generator(
             logger.info("content_idea: %s already has this idea, skipping", slug)
             continue
         brain_db.create_task(desc, priority=3, source="schedule")
+        queued += 1
         logger.info(
             "content_idea: enqueued idea for %s based on session %s",
             slug,
             top.get("session_id", "unknown"),
         )
+    newest = (sessions[0].get("created_at") or "") if sessions else ""
+    if queued:
+        record(f"queued {queued} ideas")
+    else:
+        # The same top finding wins until new research lands, so this is
+        # what a stalled research feed looks like from here.
+        record(f"skipped: no new findings since {newest[:10] or '?'}")
 
 
 async def comment_draft_generator(
@@ -1499,9 +1517,13 @@ async def research_pulse_generator(
     brain_db,
     topics: list[str] | None = None,
     stale_hours: int = 24,
+    schedule_id: str | None = None,
     **kwargs,
 ) -> None:
     """Queue a heavy-research task when research has gone stale.
+
+    Records its outcome on ``schedule_id``'s row: APScheduler fires bypass
+    run_schedule_now, so without this /sched shows the last manual run.
 
     Research only runs via ``POST /research`` or the tome bridge; the
     restricted LLM personas have no tool that can issue a POST, so a
@@ -1519,10 +1541,17 @@ async def research_pulse_generator(
     the whole list rotates and no topic is double-queued.
     Never auto-posts -- it only enqueues a research task for review.
     """
+    status = _research_pulse(brain_db, topics, stale_hours)
+    if schedule_id:
+        _record_status(brain_db, schedule_id, status)
+    logger.info("research_pulse: %s", status)
+
+
+def _research_pulse(brain_db, topics: list[str] | None, stale_hours: int) -> str:
+    """research_pulse_generator's body; returns the schedule status."""
     recent = brain_db.list_research_sessions(limit=1)
     if recent and _hours_since(recent[0].get("created_at")) < stale_hours:
-        logger.info("research_pulse: research is fresh, skipping")
-        return
+        return "skipped: research is fresh"
 
     candidates: list[str] = [t.strip() for t in (topics or []) if t and t.strip()]
     if not candidates:
@@ -1531,30 +1560,38 @@ async def research_pulse_generator(
                 if topic and topic.strip():
                     candidates.append(topic.strip())
     if not candidates:
-        logger.info("research_pulse: no topic configured, skipping")
-        return
+        return "skipped: no topic configured"
 
     # Every status counts for "when was it last queued"; only pending and
     # active tasks block a topic. Deduping against pending alone requeued
     # topic 1 as soon as the bridge claimed it.
     open_descs: set[str] = set()
     last_queued: dict[str, str] = {}
+    # The newest research task of any topic: a failed one means the bridge
+    # is broken (e.g. an expired claude login), which the status must say.
+    newest: tuple[str, str] = ("", "")
     for task in brain_db.list_tasks():
         desc = task["description"]
+        created = task["created_at"] or ""
         if task["status"] in ("pending", "active"):
             open_descs.add(desc)
-        last_queued[desc] = max(last_queued.get(desc, ""), task["created_at"] or "")
+        last_queued[desc] = max(last_queued.get(desc, ""), created)
+        if desc.startswith("research:tome:") and created > newest[0]:
+            newest = (created, task["status"])
+    previous_failed = newest[1] == "failed"
 
     descs = [f"research:tome: {t}" for t in dict.fromkeys(candidates)]
     eligible = [d for d in descs if d not in open_descs]
     if not eligible:
-        logger.info("research_pulse: all candidate topics already queued, skipping")
-        return
+        return "skipped: all candidate topics already queued"
     # Never-queued topics ("") first, then least recently queued; ties keep
     # the configured order (min is stable).
     desc = min(eligible, key=lambda d: last_queued.get(d, ""))
     brain_db.create_task(desc, priority=3, source="schedule")
-    logger.info("research_pulse: enqueued '%s'", desc)
+    status = f"queued '{_task_text(desc, 80)}'"
+    if previous_failed:
+        status = f"error: the last research task failed; {status}"
+    return status
 
 
 INCOME_REVIEW_DESC = "[DRAFT] income: weekly strategy review"
@@ -1608,7 +1645,10 @@ def _last_income_review_at(brain_db) -> str:
 
 
 async def income_review_generator(
-    brain_db, profile_name: str | None = None, **kwargs
+    brain_db,
+    profile_name: str | None = None,
+    schedule_id: str | None = None,
+    **kwargs,
 ) -> None:
     """Enqueue the weekly strategy review as a [DRAFT] task.
 
@@ -1619,9 +1659,21 @@ async def income_review_generator(
     config/profiles/marketing/income-strategy.md.
     """
 
-    pending = {t["description"] for t in brain_db.list_tasks(status="pending")}
-    if any(d.startswith(INCOME_REVIEW_DESC) for d in pending):
-        logger.info("income_review: review already queued, skipping")
+    def record(status: str) -> None:
+        if schedule_id:
+            _record_status(brain_db, schedule_id, status)
+        logger.info("income_review: %s", status)
+
+    waiting = [
+        t
+        for t in brain_db.list_tasks(status="pending")
+        if t["description"].startswith(INCOME_REVIEW_DESC)
+    ]
+    if waiting:
+        # Skipping is right (one review at a time), but a review left
+        # pending blocks every later week, so the status names its date.
+        oldest = min((t.get("created_at") or "") for t in waiting)
+        record(f"skipped: the review queued {oldest[:10] or '?'} is still pending")
         return
 
     description = f"{INCOME_REVIEW_DESC} — {_income_review_checklist(profile_name)}"
@@ -1637,6 +1689,9 @@ async def income_review_generator(
                 "<amount> income|expense <alias> (or /ledger hours <h> <alias>)."
             ):
                 logger.warning("income_review: telegram nudge failed")
+                record(f"FAILED telegram nudge (no ledger entries since {since[:10]})")
+                return
+            record(f"nudged: no ledger entries since {since[:10]}")
             return
         totals = ledger_store.totals(brain_db, since=since)
         lines = ledger_service.totals_lines(totals, cfg.currency)
@@ -1648,11 +1703,13 @@ async def income_review_generator(
         )
 
     brain_db.create_task(description, priority=2, source="schedule")
-    logger.info("income_review: enqueued weekly review")
     if not await telegram.notify(
         "📋 Weekly income review queued — claim the [DRAFT] task to run it."
     ):
         logger.warning("income_review: telegram notify failed (task kept)")
+        record("queued review; FAILED telegram notice (task kept)")
+        return
+    record("queued review")
 
 
 # ─── Paper sleeves (TR-023) ─────────────────────────────────────────
