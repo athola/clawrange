@@ -101,6 +101,7 @@ before the first start, or the container stops at start.
 | [docs/research-and-marketing.md](docs/research-and-marketing.md) | Running research, the tome bridge, and the marketing generators |
 | [docs/TESTBED_GUIDE.md](docs/TESTBED_GUIDE.md) | A local testbed |
 | [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) | Tailscale and Caddy deployment, upgrades, troubleshooting |
+| [docs/claude-connector.md](docs/claude-connector.md) | Using ClawRange from Claude (claude.ai, Claude Duet, Claude Code) as a custom connector |
 | [docs/tradeoffs.md](docs/tradeoffs.md) | Design decisions and what each gave up |
 | [CLAUDE.md](CLAUDE.md#api-endpoints) | Every HTTP route, and conventions for changing the code |
 | [CHANGELOG.md](CHANGELOG.md) | Changes per release, with upgrade notes first |

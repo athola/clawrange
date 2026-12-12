@@ -1,0 +1,78 @@
+# Claude connector
+
+The connector is a small remote MCP server (`connector/server.py`) that lets
+Claude use ClawRange: claude.ai, Claude Duet, the desktop and mobile apps and
+Claude Code all see the same tools once it is added as a custom connector.
+
+```
+Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connector:8765/mcp
+                                                          │ PROXY_AUTH_TOKEN
+                                                          ▼
+                                                   workflows:5678
+```
+
+## Tools
+
+| Tool | Calls | Kind |
+|------|-------|------|
+| `brain_search` | `GET /brain/search` | read |
+| `brain_get_page`, `brain_list_pages` | `GET /brain/pages[/{slug}]` | read |
+| `brain_save_page` | `POST /brain/pages` (versions kept) | write |
+| `brain_add_timeline` | `POST /brain/pages/{slug}/timeline` | write |
+| `task_list`, `task_get` | `GET /task[/{id}]` | read |
+| `task_create` | `POST /task` (source `user`) | write |
+| `research_run` | `POST /research` | write, reaches the web |
+| `research_sessions` | `GET /research/sessions[/{id}]` | read |
+| `stack_status` | `/healthz`, `/tier`, `/sched` | read |
+| `homelab_status` | `GET /homelab/status` | read |
+| `crm_query` | `POST /crm/query` | read |
+
+Not exposed on purpose: deletes, homelab actions (they keep the Telegram-only
+confirmation code, TR-016), persona approval, schedule edits and manual runs.
+
+## Auth
+
+Custom connectors on personal plans sign in with OAuth. Static bearer
+headers are a limited beta, and MCP tunnels are Enterprise-only, so the
+connector runs FastMCP's GitHub OAuth proxy:
+
+1. Claude registers itself (Client ID Metadata Document, or Dynamic Client
+   Registration as a fallback) and gets sent to GitHub.
+2. You sign in with GitHub and approve the `read:user` scope.
+3. Every MCP request is then checked against
+   `CONNECTOR_ALLOWED_GITHUB_LOGINS`. Anyone else who signs in gets no tools.
+   An empty list refuses to start.
+
+The workflows token never leaves the Docker network.
+
+## Setup
+
+1. Pick the public URL. Free: Tailscale Funnel on the node gives
+   `https://<machine>.<tailnet>.ts.net`. If you already run the droplet
+   gateway, a Caddy site such as `mcp.YOUR_DOMAIN` works too.
+2. Create a GitHub OAuth App (Settings > Developer settings > OAuth Apps):
+   homepage `<public URL>`, callback `<public URL>/auth/callback`.
+3. Fill the connector block in `.env`: `CONNECTOR_PUBLIC_URL`,
+   `CONNECTOR_ALLOWED_GITHUB_LOGINS=athola`, `GITHUB_OAUTH_CLIENT_ID`,
+   `GITHUB_OAUTH_CLIENT_SECRET`, and
+   `CONNECTOR_JWT_SIGNING_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")`.
+4. `make start`, then `make connector-start`.
+5. Publish it:
+   - Funnel: `tailscale funnel --bg 8765` (the first run may ask you to
+     allow Funnel in the tailnet policy).
+   - Caddy: `mcp.YOUR_DOMAIN { reverse_proxy <node tailscale ip>:8765 }`,
+     and add the Tailscale IP binding to the connector's ports.
+6. Check from outside: `curl -s <public URL>/.well-known/oauth-protected-resource/mcp`
+   should show `"resource": "<public URL>/mcp"`.
+7. In Claude: Customize > Connectors > Add custom connector, URL
+   `<public URL>/mcp`, then Connect and sign in with GitHub. Claude Duet and
+   the mobile apps pick it up from the same account.
+8. Claude Code: `claude mcp add --transport http clawrange <public URL>/mcp`.
+
+## Notes
+
+- Anthropic's requests come from `160.79.104.0/21`. Behind Caddy you can
+  limit `/mcp` to that range; the OAuth pages must stay open to your browser.
+- Funnel has bandwidth limits that Tailscale doesn't publish. Tool calls are
+  small, so this should not matter.
+- `make connector-test` runs the offline tests.

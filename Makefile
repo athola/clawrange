@@ -301,3 +301,21 @@ help: ## Show this help
 	@echo "  make setup        # create .env"
 	@echo "  make start        # bring up stack"
 	@echo "  make test         # validate everything"
+
+# ─── Claude connector ─────────────────────────────────────────────
+.PHONY: connector-start connector-stop connector-logs connector-test
+
+CONNECTOR_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.connector.yml
+
+connector-start: ## Start the Claude connector (remote MCP server) with the core stack
+	@mkdir -p data/connector
+	@$(CONNECTOR_COMPOSE) up -d --build connector
+
+connector-stop: ## Stop the Claude connector only
+	@$(CONNECTOR_COMPOSE) stop connector
+
+connector-logs: ## Tail the Claude connector logs
+	@$(CONNECTOR_COMPOSE) logs -f connector
+
+connector-test: ## Offline tests for the Claude connector
+	@uv run --with fastmcp==4.2.9 pytest -q connector/tests
