@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -25,7 +26,9 @@ _COMMAND_RE = re.compile(
 # What may sit in front of a command in pasted text: bullets, quote marks,
 # "1.", a "[ ]" box, spaces and invisible characters.
 _LEAD_RE = re.compile(r"(?:\[[ xX]\]|\d{1,3}[.)]|[^\w/!])*")
-_LEADING_WORD_RE = re.compile(r"[!/]([a-z][a-z0-9_]*)(?=\s|$)", re.I | re.A)
+# Anything that cannot continue a word or a path ends it: a no-break space or
+# a colon must not hide a command, while "/etc/hosts" is not one.
+_LEADING_WORD_RE = re.compile(r"[!/]([a-z][a-z0-9_]*)(?![a-z0-9_/.-])", re.I | re.A)
 
 COMMAND_IN_LIST = (
     "/{word} is a command, not a list item; nothing was added. Send it as "
@@ -35,7 +38,8 @@ COMMAND_IN_LIST = (
 
 def leading_command(line: str) -> str | None:
     """The command word that leads ``line`` once list markers are removed."""
-    m = _LEADING_WORD_RE.match(line, _LEAD_RE.match(line).end())  # type: ignore[union-attr]
+    line = "".join(ch for ch in line if unicodedata.category(ch) != "Cf")
+    m = _LEADING_WORD_RE.match(_LEAD_RE.sub("", line, count=1))
     return m.group(1).lower() if m else None
 
 

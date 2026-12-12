@@ -299,3 +299,15 @@ def test_an_inline_ledger_command_is_never_a_todo_item(rig, no_homelab_writes, c
 def test_asking_about_the_ledger_still_reaches_the_model():
     assert chat_commands._extract_ledger_command("how does /ledger work?") is None
     assert chat_commands._extract_ledger_command("see /ledger\nthanks") is None
+
+
+@pytest.mark.parametrize("gap", ["\u00a0", "\u202f", "\u200b ", "\u3000", ": "])
+@pytest.mark.parametrize("head", ["", "/todo milk\n- "])
+def test_odd_spaces_do_not_hide_a_ledger_line(rig, gap, head, no_homelab_writes):
+    text = f"{head}/ledger{gap}add 450 income secretclient\nbread"
+    assert "own message" in rig.say(text)
+    assert no_homelab_writes == []
+
+
+def test_an_invisible_character_inside_the_word_does_not_hide_it():
+    assert chat_commands._extract_ledger_command("/led\u200bger add 450 income x")
