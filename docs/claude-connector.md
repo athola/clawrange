@@ -27,6 +27,9 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `homelab_status` | `GET /homelab/status` | read |
 | `crm_query` | `POST /crm/query` | read |
 
+`task_list` returns the 20 newest pending tasks unless asked for another status
+or limit (up to 100), and shortens long results. `task_get` has the full text.
+
 Not exposed on purpose: deletes, homelab actions (they keep the Telegram-only
 confirmation code, TR-016), persona approval, schedule edits and manual runs.
 

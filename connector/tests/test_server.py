@@ -74,3 +74,52 @@ def test_call_refuses_without_token(monkeypatch):
     monkeypatch.setattr(server, "PROXY_AUTH_TOKEN", "")
     with pytest.raises(Exception, match="PROXY_AUTH_TOKEN"):
         asyncio.run(server._call("GET", "/tier"))
+
+
+def _task_list(monkeypatch, args, tasks):
+    """Call task_list against a fake queue; return (API params, tool result)."""
+    seen = []
+
+    async def fake_call(method, path, **kw):
+        seen.append(kw.get("params"))
+        return {"tasks": tasks, "total": len(tasks)}
+
+    monkeypatch.setattr(server, "_call", fake_call)
+
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            return (await c.call_tool("task_list", args)).structured_content
+
+    out = asyncio.run(run())
+    return seen[0], out
+
+
+def _task(n, result=None):
+    return {"id": str(n), "created_at": f"2026-12-{n:02d}", "result": result}
+
+
+def test_task_list_defaults_to_pending(monkeypatch):
+    params, _ = _task_list(monkeypatch, {}, [])
+    assert params == {"status": "pending"}
+
+
+def test_task_list_returns_newest_first_up_to_limit(monkeypatch):
+    tasks = [_task(n) for n in (1, 3, 2)]
+    _, out = _task_list(monkeypatch, {"status": "completed", "limit": 2}, tasks)
+    assert [t["id"] for t in out["tasks"]] == ["3", "2"]
+    assert (out["total"], out["returned"]) == (3, 2)
+
+
+def test_task_list_shortens_long_results(monkeypatch):
+    _, out = _task_list(monkeypatch, {}, [_task(1, "x" * 5000), _task(2, "short")])
+    by_id = {t["id"]: t["result"] for t in out["tasks"]}
+    assert by_id["2"] == "short"
+    assert len(by_id["1"]) < 400 and "task_get" in by_id["1"]
+
+
+def test_task_list_all_statuses_is_still_bounded(monkeypatch):
+    params, out = _task_list(
+        monkeypatch, {"status": "all"}, [_task(n) for n in range(1, 29)]
+    )
+    assert params == {"status": None}
+    assert out["returned"] == 20

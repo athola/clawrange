@@ -40,6 +40,9 @@ CLAUDE_REDIRECT_URIS = [
     "http://127.0.0.1:*",
 ]
 
+# How much of each task's result task_list shows.
+RESULT_PREVIEW_CHARS = 300
+
 READ = {"readOnlyHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 
@@ -122,6 +125,15 @@ async def _call(
     return r.json() if r.content else {}
 
 
+def _shorten_result(task: dict[str, Any]) -> dict[str, Any]:
+    """A closed task carries its whole report, so a list of them runs to megabytes."""
+    result = task.get("result")
+    if not isinstance(result, str) or len(result) <= RESULT_PREVIEW_CHARS:
+        return task
+    preview = result[:RESULT_PREVIEW_CHARS]
+    return {**task, "result": f"{preview}… [shortened, use task_get]"}
+
+
 def create_server(auth: GitHubProvider | None = None) -> FastMCP:
     mcp = FastMCP(
         name="ClawRange",
@@ -199,12 +211,27 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
     # ── Task queue ────────────────────────────────────────────────
     @mcp.tool(annotations=READ)
     async def task_list(
-        status: Annotated[
-            str | None, Field(description="pending, active, completed, ...")
-        ] = None,
+        status: Literal[
+            "pending", "active", "blocked", "completed", "failed", "cancelled", "all"
+        ] = "pending",
+        limit: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> Any:
-        """List tasks in the ClawRange queue."""
-        return await _call("GET", "/task", params={"status": status})
+        """List tasks in the ClawRange queue, newest first.
+
+        Pending only by default. `total` counts every match, `returned` the
+        ones shown. Long results are shortened: use task_get for the full text.
+        """
+        data = await _call(
+            "GET", "/task", params={"status": None if status == "all" else status}
+        )
+        tasks = sorted(
+            data["tasks"], key=lambda t: t.get("created_at") or "", reverse=True
+        )[:limit]
+        return {
+            "tasks": [_shorten_result(t) for t in tasks],
+            "total": data["total"],
+            "returned": len(tasks),
+        }
 
     @mcp.tool(annotations=READ)
     async def task_get(task_id: str) -> Any:
