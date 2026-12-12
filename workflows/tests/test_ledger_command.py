@@ -104,6 +104,23 @@ def test_buried_command_executes_nothing(rig):
     assert store.list_recent(rig.brain_db, limit=5) == []
 
 
+def test_ledger_line_pasted_under_todo_is_never_a_todo_item(rig, monkeypatch):
+    """/todo takes pasted lines as items; money must not reach Home Assistant."""
+    from homelab import service
+
+    added = []
+
+    async def fake_add(*args, **kwargs):
+        added.append((args, kwargs))
+        return "added"
+
+    for name in [n for n in dir(service) if n.startswith("add_todo")]:
+        monkeypatch.setattr(service, name, fake_add)
+    out = rig.say("/todo\n/ledger add 450 income secretclient")
+    assert "nothing was recorded" in out
+    assert added == []
+
+
 def test_metadata_envelope_is_accepted(rig):
     msg = (
         'Conversation info (untrusted metadata):\n```json\n{"chat": 1}\n```\n\n'

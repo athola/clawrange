@@ -1659,6 +1659,18 @@ async def chat_completions(
             profile_provider=state.profile_provider,
         )
 
+    # Intercept /ledger: money and client aliases, answered by code only.
+    # Before the registry: /todo takes pasted lines as items, and a /ledger line
+    # among them must not be written to Home Assistant.
+    ledger_cmd = chat_commands._extract_ledger_command(last_user_msg)
+    if ledger_cmd is not None:
+        return await chat_commands._dispatch_ledger_command(
+            ledger_cmd,
+            is_stream,
+            brain_db=brain_db,
+            profile=getattr(state, "profile", None),
+        )
+
     # Registered chat commands (commands/): one matcher, one dispatch. This
     # sits where /todo was evaluated before the registry, so a legacy command
     # whose text ends in a /todo line (`/task x\n/todo`) keeps precedence.
@@ -1680,16 +1692,6 @@ async def chat_completions(
     if home_cmd is not None:
         return await chat_commands._dispatch_home_command(
             home_cmd,
-            is_stream,
-            brain_db=brain_db,
-            profile=getattr(state, "profile", None),
-        )
-
-    # Intercept /ledger: money and client aliases, answered by code only.
-    ledger_cmd = chat_commands._extract_ledger_command(last_user_msg)
-    if ledger_cmd is not None:
-        return await chat_commands._dispatch_ledger_command(
-            ledger_cmd,
             is_stream,
             brain_db=brain_db,
             profile=getattr(state, "profile", None),
