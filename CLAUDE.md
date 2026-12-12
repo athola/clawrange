@@ -127,6 +127,18 @@ Tailscale and Caddy gateway.
     replies and earlier `/ledger` user turns from forwarded history. The
     weekly `income_review` is gated on new entries in code and gets
     per-book totals only
+  - `paper/`: paper-trading sleeves (TR-023), never trades. Pure core
+    (`models`: the `paper` block, rule hash, canonical JSON; `rules`:
+    `sma_trend`, `dual_momentum`, weekly bars; `fills`: rebalance,
+    distributions, marks; `replay`: bars plus stored events to the next
+    events) and shell (`sources`: Kraken public OHLC and Tiingo EOD,
+    `TIINGO_API_KEY` as a header only; `store`: `paper_events`, append-only
+    by triggers with its own hash chain; `service`: the daily
+    `paper_sleeves` run and review lines). A sleeve's rule is registered by
+    hash: any edit starts a new track. Each sleeve has a `-bh` benchmark
+    track. Fills land at the next bar's raw open. The weekly review gets
+    per-track aggregates only, and paper events never count as ledger
+    activity
   - `tests/`: pytest suite (app, brain, llm_proxy, marketing, telegram,
     profile, persona, persona_api, persona_learning, connectors, crm,
     crm_api, lifespan)
@@ -353,6 +365,12 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   `/ledger undo <id>`, `/ledger list [n]`, `/ledger month [YYYY-MM]`,
   `/ledger verify`, each as its own message. Use client aliases, never
   real names.
+
+**Paper sleeves (no routes, mounted when the profile defines `paper`)**
+- The `paper_sleeves` schedule (daily 06:30, `catch_up`) advances every
+  sleeve to its newest completed weekly bar. Silent on success; at most
+  one Telegram line a day on failure. `TIINGO_API_KEY` unset means the
+  ETF sleeve reports `not configured` and the crypto sleeve still runs.
 
 **Canary**
 - `POST /webhook/test`: echo payload back

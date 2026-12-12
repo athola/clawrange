@@ -37,6 +37,8 @@ from homelab import sources as homelab_sources
 from homelab.config import HomelabConfig
 from ledger import service as ledger_service
 from ledger import store as ledger_store
+from paper import models as paper_models
+from paper import service as paper_service
 
 if TYPE_CHECKING:
     from reddit_search import RedditPost
@@ -1639,6 +1641,11 @@ async def income_review_generator(
         totals = ledger_store.totals(brain_db, since=since)
         lines = ledger_service.totals_lines(totals, cfg.currency)
         description += f" Ledger since {since[:10]}: " + "; ".join(lines) + "."
+    paper_lines = _paper_lines(brain_db, profile_name)
+    if paper_lines:
+        description += (
+            " Paper (simulated, never traded): " + "; ".join(paper_lines) + "."
+        )
 
     brain_db.create_task(description, priority=2, source="schedule")
     logger.info("income_review: enqueued weekly review")
@@ -1646,6 +1653,77 @@ async def income_review_generator(
         "📋 Weekly income review queued — claim the [DRAFT] task to run it."
     ):
         logger.warning("income_review: telegram notify failed (task kept)")
+
+
+# ─── Paper sleeves (TR-023) ─────────────────────────────────────────
+
+PAPER_TZ = "America/New_York"  # ETF days are US trading days (AC-3.4)
+
+
+def _paper_config(profile_name: str | None):
+    """The profile's validated paper config, or None (no block, unloadable)."""
+    try:
+        raw = tenant_profile.load_profile(profile_name).raw.get("paper")
+        return paper_models.parse_config(raw)
+    except Exception as exc:
+        logger.warning("paper: profile unavailable: %s", exc)
+        return None
+
+
+def _paper_lines(brain_db, profile_name: str | None) -> list[str]:
+    """Code-computed track aggregates for the review (AC-7.2), never fatal."""
+    cfg = _paper_config(profile_name)
+    if cfg is None:
+        return []
+    try:
+        return paper_service.summary_lines(brain_db, cfg)
+    except Exception as exc:
+        logger.warning("paper: review lines unavailable: %s", exc)
+        return []
+
+
+def _alerted_today(sched: dict | None, today) -> bool:
+    if not sched or not str(sched.get("last_status") or "").startswith("error"):
+        return False
+    try:
+        last = datetime.fromisoformat(sched["last_run"]).astimezone(ZoneInfo(PAPER_TZ))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return last.date() == today
+
+
+async def paper_sleeves_generator(
+    brain_db,
+    profile_name: str | None = None,
+    schedule_id: str = "paper_sleeves",
+    **kwargs,
+) -> None:
+    """Advance the pre-registered paper sleeves to the newest completed bar.
+
+    Silent on success; at most one Telegram line per day on failure
+    (AC-6.4). Never trades: there is no broker key anywhere in the stack.
+    """
+    cfg = _paper_config(profile_name)
+    if cfg is None:
+        logger.info("paper_sleeves: no paper block, skipping")
+        return
+    today = datetime.now(ZoneInfo(PAPER_TZ)).date()
+    out = await paper_service.run_sleeves(
+        brain_db,
+        cfg,
+        today_et=today,
+        tiingo_key=os.environ.get("TIINGO_API_KEY", ""),
+    )
+    status = paper_service.status_line(out)
+    previous = brain_db.get_schedule(schedule_id)
+    _record_status(brain_db, schedule_id, status)
+    logger.info("paper_sleeves: %s", status)
+    failed = [f"{n} ({r['source']})" for n, r in out.items() if r["status"] == "failed"]
+    if failed and not _alerted_today(previous, today):
+        if not await telegram.notify(
+            f"Paper sleeves failed: {', '.join(failed)}. See /sched paper_sleeves."
+        ):
+            logger.warning("paper_sleeves: telegram alert failed")
 
 
 # ─── Homelab deals ───────────────────────────────────────────────────
@@ -1826,6 +1904,7 @@ GENERATORS: dict[str, Callable[..., Any]] = {
     "persona_reflect": persona_reflect_generator,
     "research_pulse": research_pulse_generator,
     "income_review": income_review_generator,
+    "paper_sleeves": paper_sleeves_generator,
     "homelab_deals": homelab_deals_generator,
     "homelab_watch": homelab_watch_generator,
     "homelab_report": homelab_report_generator,

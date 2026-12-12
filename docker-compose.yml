@@ -187,6 +187,9 @@ services:
       # Empty -> the scanner's built-in agent for the keyless Atom fallback.
       - REDDIT_FEED_USER_AGENT=${REDDIT_FEED_USER_AGENT:-}
       - GITHUB_PAT=${GITHUB_PAT:-}
+      # Paper sleeves: Tiingo EOD prices for the ETF sleeve (optional; unset
+      # means that sleeve reports "not configured" and crypto still runs).
+      - TIINGO_API_KEY=${TIINGO_API_KEY:-}
       # Homelab deal rundown: eBay Browse API keys and the operator's gear
       # description for the buy read (both optional).
       - EBAY_CLIENT_ID=${EBAY_CLIENT_ID:-}

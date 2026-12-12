@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-023 | execute | accepted | Paper sleeves: separate append-only store, rules pre-registered by hash, never trades |
 | TR-022 | execute | accepted | Income ledger: local append-only store, `/ledger` entry, weekly review gated in code (no LLM draft without new entries) |
 | TR-021 | execute | accepted | Z.AI replaced by `claude-sub`: tmux-driven `claude` CLI on the subscription, tools stay with OpenClaw |
 | TR-020 | specify | accepted | Homelab watch is pull-only: polls HA, Kuma and the scanner census; never logs in to the router |
@@ -48,6 +49,43 @@ and TR-014 were recovered the same way from the design specs and plans in
 checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan.
+
+## TR-023: Paper sleeves live in their own append-only store, with rules pre-registered by hash
+
+- **Phase**: execute (proposed at specify)
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of building a 12-month
+  paper track record that a lender or investor can trust, facing the
+  risk that paper P&L mixes with business money and that rules get
+  quietly tuned after the fact, we decided to keep paper events in a
+  **separate append-only `paper_events` table** with its own hash chain,
+  and to **pre-register each sleeve's rule by hash**. The hash covers
+  the rule, costs, start cash, price source and fill-model version, and
+  a change starts a new track. Fills happen at the next bar's raw open
+  and are written as separate events from signals. This achieves a
+  record that cannot be restated or backfilled, accepting a second store
+  and a slower start, because new tracks begin at registration with no
+  historical fills.
+- **Options weighed**: new ledger books and kinds (the `kind` CHECK
+  can't change without rebuilding an append-only table, and money would
+  mix), a JSON log file (no constraints or chain on the brain
+  connection), and backfilled history (a backtest that looks like a
+  track record).
+- **Negative consequences**: the ETF track holds only cash until the
+  first month boundary, and adjusted-price restatements mean the stored
+  signal inputs and a fresh recomputation can differ (by design, the
+  stored ones win).
+- **Changed since the spec**: stable assets are declared in the profile
+  (`paper.stable_assets`), so core code names no tenant's stablecoin.
+  A cash shortfall is shared pro-rata across buys (`_fit_buys`); changing
+  that needs a `FILL_MODEL_VERSION` bump. A labelled backtest may be
+  computed on demand from the same `replay.plan`, but is never written to
+  `paper_events` or merged into live results.
+- **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
+  `workflows/brain_db.py`, `paper_sleeves_generator` and `_paper_lines`
+  in `workflows/generators.py`; tests in
+  `workflows/tests/test_paper_{store,models,rules,fills,sources,replay,service,generator}.py`
+  (the one-pass versus bar-by-bar equivalence test covers AC-6.2).
 
 ## TR-021: Claude subscription through a tmux bridge replaces Z.AI
 
@@ -162,7 +200,8 @@ the plan.
   sets `reverses_id`, with no separate `reversal` kind, so totals net
   across months. The store lives on the brain connection (`BrainDB.conn`),
   not in a separate file.
-- **Deferred**: paper-trading books (they need a price source), bank
+- **Deferred**: paper-trading books (superseded: paper results got their
+  own store, TR-023), bank
   adapters (bank CSV export, Plaid, SimpleFIN or Actual), monthly
   reconciliation, and accounting exports.
 - **Evidence**: `workflows/ledger/`, `ledger_entries` DDL and triggers in
