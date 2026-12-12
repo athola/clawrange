@@ -62,10 +62,13 @@ reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)
 .PHONY: test test-openclaw test-workflows test-deerflow test-ollama test-research \
 	test-unit coverage validate tome-bridge tome-bridge-watch \
 	retrieval-eval retrieval-eval-refresh retrieval-harvest retrieval-eval-brain \
-	models-check
+	models-check arb-test
 
 test: ## Run full validation suite (6 tests)
 	@./scripts/tests/all.sh
+
+arb-test: ## Foundry tests for flasharb/ (fork tests skip unless MAINNET_RPC_URL is set)
+	@cd flasharb && set -a && { [ ! -f .env ] || . ./.env; } && set +a && forge test -vv
 
 test-openclaw: ## Test OpenClaw layer only
 	@./scripts/tests/openclaw.sh
