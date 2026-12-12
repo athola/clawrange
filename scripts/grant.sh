@@ -20,20 +20,56 @@ NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
 
 die() { echo "grant: $*" >&2; exit 1; }
 
+# Follow symlinks by hand: macOS has no `realpath -e`. Fails on a loop, a
+# dangling link or a missing directory.
+resolve() {  # $1 = path; prints the physical absolute path
+  local path="$1" dir target hops=0
+  while [ -L "$path" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] || return 1
+    target="$(readlink -- "$path")" || return 1
+    case "$target" in
+      /*) path="$target" ;;
+      *) path="$(dirname -- "$path")/$target" ;;
+    esac
+  done
+  dir="$(cd -P -- "$(dirname -- "$path")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "${dir%/}" "$(basename -- "$path")"
+}
+
+# The bot's own data/ or config/, in a checkout of any name or place.
+in_bot_state() {  # $1 = resolved absolute path
+  local dir="${1%/*}" child=""
+  while [ -n "$dir" ]; do
+    if [ -f "$dir/workflows/llm_proxy.py" ] || [ -f "$dir/openclaw/soul-ops.template.md" ]; then
+      case "$child" in data | config) return 0 ;; esac
+    fi
+    child="${dir##*/}"
+    dir="${dir%/*}"
+  done
+  return 1
+}
+
 # Paths that hold credentials or the bot's own state. Matched on the
-# resolved path, so a harmless-looking symlink to one is refused too.
+# resolved path, so a harmless-looking symlink to one is refused too, and
+# in lower case: macOS file systems ignore case.
 secret_reason() {  # $1 = resolved path relative to $HOME
-  local rel="$1" base="${1##*/}" lower
-  lower="$(printf '%s' "$rel" | tr '[:upper:]' '[:lower:]')"
-  case "/$rel/" in
+  local lower base
+  lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  base="${lower##*/}"
+  case "/$lower/" in
     */.ssh/* | */.gnupg/* | */.aws/* | */.azure/* | */.kube/* | */.docker/* \
       | */.claude/* | */.config/gh/* | */.password-store/* | */.local/share/keyrings/* \
+      | */.config/gcloud/* | */.config/rclone/* | */.config/op/* | */.terraform.d/* \
+      | */.mozilla/* | */.config/google-chrome/* | */.config/chromium/* \
       | /clawrange/data/* | /clawrange/config/*)
       echo "it is under a credential or bot-state directory"; return ;;
   esac
   case "$base" in
-    .env | .env.* | *.pem | *.key | *.p12 | *.pfx | *.kdbx | id_rsa* | id_ecdsa* \
-      | id_ed25519* | .netrc | .pgpass | .git-credentials | known_hosts)
+    .env | .env.* | *.env | *.pem | *.key | *.p8 | *.p12 | *.pfx | *.jks | *.keystore \
+      | *.kdbx | *.ppk | *.ovpn | *.gpg | *.asc | id_rsa* | id_dsa* | id_ecdsa* \
+      | id_ed25519* | .netrc | _netrc | .pgpass | .my.cnf | .npmrc | .pypirc \
+      | .git-credentials | known_hosts | rclone.conf | *_history)
       echo "its name marks it as a secret"; return ;;
   esac
   case "$lower" in
@@ -66,8 +102,8 @@ cmd_grant() {
   [ -n "$src" ] || die "usage: grant <path>"
   [ -e "$src" ] || die "$src does not exist"
   local real home rel name why
-  real="$(realpath -e -- "$src")"
-  home="$(realpath -e -- "$HOME")"
+  real="$(resolve "$src")" || die "cannot resolve $src"
+  home="$(cd -P -- "$HOME" && pwd -P)"
   [ -f "$real" ] || die "$src is not a regular file (grant files one at a time)"
   case "$real" in
     "$home"/*) rel="${real#"$home"/}" ;;
@@ -76,10 +112,13 @@ cmd_grant() {
   local label  # how the source is shown: ~/<path>, a label, not a path
   printf -v label '%s/%s' '~' "$rel"
   why="$(secret_reason "$rel")"
+  if [ -z "$why" ] && in_bot_state "$real"; then
+    why="it is under a credential or bot-state directory"
+  fi
   if [ -n "$why" ] && [ "${FORCE:-}" != 1 ]; then
     die "refusing $label: $why. Re-run with FORCE=1 if you are sure."
   fi
-  [ "$(stat -c %s -- "$real")" -le "$MAX_BYTES" ] || die "$label is over 2 MB"
+  [ "$(wc -c <"$real")" -le "$MAX_BYTES" ] || die "$label is over 2 MB"
 
   name="${NAME:-${real##*/}}"
   [[ $name =~ $NAME_RE ]] && [ "$name" != INDEX.md ] || die "bad name '$name' (use NAME=)"

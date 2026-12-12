@@ -15,8 +15,8 @@ usage() {
   echo "  --skip-core     Do not (re)start OpenClaw + workflows; use when the"
   echo "                  core stack was already started (e.g. make start-prod-full)"
   echo "  --ensure-soul   Only run the pre-flight checks and render a missing"
-  echo "                  openclaw/soul.md, then exit (make start-prod runs this"
-  echo "                  before its own compose up)"
+  echo "                  openclaw/soul.md, create the grant mount points, then"
+  echo "                  exit (make start-prod runs this before its compose up)"
 }
 
 WITH_DEERFLOW=false
@@ -114,8 +114,18 @@ ensure_soul() {
   fi
 }
 
+# Grant mounts (TR-024): create the source and both mount points as the
+# operator first, or Docker creates them root-owned and `make grant` cannot
+# write. The state directory is the one docker-compose.yml mounts.
+ensure_grant_mounts() {
+  local state="${OPENCLAW_STATE_DIR:-./data/openclaw-state}"
+  mkdir -p data/openclaw-grants "$state/workspace/granted" \
+    "$state/workspace-max-ops/granted"
+}
+
 if [ "$ENSURE_SOUL_ONLY" = true ]; then
   ensure_soul
+  ensure_grant_mounts
   exit 0
 fi
 
@@ -124,11 +134,7 @@ if [ "$SKIP_CORE" = true ]; then
   echo "Skipping core stack bring-up (--skip-core)."
 else
   ensure_soul
-  # Grant mounts (TR-024): create the source and both mount points as the
-  # operator first, or Docker creates them root-owned and `make grant`
-  # cannot write.
-  mkdir -p data/openclaw-grants data/openclaw-state/workspace/granted \
-    data/openclaw-state/workspace-max-ops/granted
+  ensure_grant_mounts
   echo "Starting core stack (OpenClaw + workflows)..."
   docker compose up -d
 fi

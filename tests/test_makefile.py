@@ -40,3 +40,62 @@ def test_target_loads_env_before_running(target, args):
     assert script.index(". ./.env") < script.index("uv run"), (
         f"make {target} runs uv before loading .env"
     )
+
+
+# WSL exports NAME=<hostname>, and FORCE or ALL can be left over in any shell.
+# Only a value typed on the make command line may reach grant.sh.
+STRAY = {"NAME": "stray-host", "FORCE": "1", "ALL": "1"}
+
+
+@pytest.mark.parametrize("target", ["grant", "revoke"])
+def test_grant_targets_ignore_shell_variables(target):
+    out = subprocess.run(
+        ["make", "-n", "-C", ROOT, target, "P=notes.md"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, **STRAY},
+    ).stdout
+    assert "stray-host" not in out
+    assert 'FORCE="1"' not in out and 'ALL="1"' not in out
+
+
+def test_grant_targets_take_command_line_values():
+    out = _dry_run("grant", ["P=notes.md", "NAME=n.md", "FORCE=1"])
+    assert 'NAME="n.md"' in out and 'FORCE="1"' in out
+    assert 'ALL="1"' in _dry_run("revoke", ["ALL=1"])
+
+
+def test_stray_variables_never_reach_grant_sh(tmp_path):
+    """End to end: make passes its environment on, so the recipe must
+    override a stray FORCE or ALL, not merely leave it unset."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "api-token.txt").write_text("secret")
+    (home / "a.md").write_text("a")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(home),
+        "GRANTS_DIR": str(tmp_path / "grants"),
+    }
+
+    def make(*args, **extra):
+        return subprocess.run(
+            ["make", "-C", ROOT, *args],
+            capture_output=True,
+            text=True,
+            env={**env, **extra},
+        )
+
+    assert make("grant", f"P={home / 'a.md'}", **STRAY).returncode == 0
+    assert (tmp_path / "grants" / "a.md").is_file()
+    assert make("grant", f"P={home / 'api-token.txt'}", **STRAY).returncode != 0
+    assert make("revoke", **STRAY).returncode != 0
+    assert (tmp_path / "grants" / "a.md").is_file()
+
+
+def test_persona_comment_sits_above_its_target():
+    with open(os.path.join(ROOT, "Makefile")) as f:
+        lines = f.read().splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("persona:"))
+    assert "data/brain/brain.db is missing" in lines[at - 1]

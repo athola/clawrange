@@ -9,6 +9,7 @@ Run with: pytest tests/test_openclaw_scripts.py -v
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -606,6 +607,32 @@ class TestStartSoul:
         assert calls.index("make persona") < calls.index("docker compose up")
         assert (root / "openclaw" / "soul.md").is_file()
 
+    @pytest.mark.parametrize("args", [[], ["--ensure-soul"]])
+    @pytest.mark.parametrize("state", ["", "elsewhere/state"])
+    def test_grant_mounts_exist_before_compose_up(self, repo, args, state):
+        """Docker would create them root-owned. `make start-prod` only runs
+        --ensure-soul, and OPENCLAW_STATE_DIR moves the state directory."""
+        root, bin_dir, _ = repo
+        (root / "openclaw" / "soul.md").write_text("persona\n")
+        if state:
+            with (root / ".env").open("a") as env_file:
+                env_file.write(f"OPENCLAW_STATE_DIR=./{state}\n")
+        proc = subprocess.run(
+            ["bash", str(root / "scripts" / "start.sh"), *args],
+            capture_output=True,
+            text=True,
+            env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        base = root / (state or "data/openclaw-state")
+        assert (root / "data" / "openclaw-grants").is_dir()
+        for workspace in ("workspace", "workspace-max-ops"):
+            assert (base / workspace / "granted").is_dir()
+        if state:
+            assert not (root / "data" / "openclaw-state").exists()
+
     def test_failed_render_stops_before_compose_up(self, repo):
         proc, calls = self._start(repo, "exit 2\n")
         assert proc.returncode != 0
@@ -678,3 +705,16 @@ def test_workflows_auth_init_rejects_placeholder(tmp_path, value, ok):
         assert "Authorization: Bearer a-real-token" in proc.stdout
     else:
         assert "PROXY_AUTH_TOKEN" in proc.stderr
+
+
+def test_scripts_stay_within_macos_bash_and_userland():
+    """macOS ships bash 3.2 (no mapfile) and BSD realpath/stat/readlink."""
+    banned = re.compile(r"\b(mapfile|readarray|realpath|readlink -f|stat -c)\b")
+    scripts = [*ROOT.glob("scripts/*.sh"), *ROOT.glob("scripts/tests/*.sh")]
+    hits = [
+        f"{path.name}:{n}: {line.strip()}"
+        for path in scripts
+        for n, line in enumerate(path.read_text().splitlines(), 1)
+        if banned.search(line.split("#", 1)[0])
+    ]
+    assert not hits, hits

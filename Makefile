@@ -133,19 +133,24 @@ persona-export: ## Export approved persona learnings to learned.yaml (PROFILE=<n
 	@test -n "$(PROFILE)" || { echo "usage: make persona-export PROFILE=<name>"; exit 1; }
 	@$(LOAD_ENV); uv run python workflows/scripts/persona_export.py "$(PROFILE)"
 
-# PROFILE is passed as argv, never interpolated into the Python source.
-# Renders brain approvals plus learned.yaml (overlay only, with a warning,
-# when data/brain/brain.db is missing).
+# NAME, FORCE and ALL count only when typed on the make command line. Make
+# also imports shell variables, WSL exports NAME=<hostname>, and a stray
+# FORCE or ALL would skip the secret check or revoke everything.
+cli = $(if $(filter command,$(origin $(1))),$($(1)))
+
 grant: ## Let OpenClaw read one file, read-only (P=<path> [NAME=<name>] [FORCE=1])
 	@test -n "$(P)" || { echo "usage: make grant P=<path>"; exit 1; }
-	@NAME="$(NAME)" FORCE="$(FORCE)" ./scripts/grant.sh grant "$(P)"
+	@NAME="$(call cli,NAME)" FORCE="$(call cli,FORCE)" ./scripts/grant.sh grant "$(P)"
 
 grants: ## List the files OpenClaw may read
 	@./scripts/grant.sh list
 
 revoke: ## Remove a granted file (NAME=<name>, or ALL=1)
-	@ALL="$(ALL)" ./scripts/grant.sh revoke "$(NAME)"
+	@ALL="$(call cli,ALL)" ./scripts/grant.sh revoke "$(call cli,NAME)"
 
+# PROFILE is passed as argv, never interpolated into the Python source.
+# Renders brain approvals plus learned.yaml (overlay only, with a warning,
+# when data/brain/brain.db is missing).
 persona: ## Render soul.md + identity.md from a profile, brain approvals and learned overlay (PROFILE=<name>)
 	@test -n "$(PROFILE)" || { echo "usage: make persona PROFILE=<name>"; exit 1; }
 	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$(PROFILE)"

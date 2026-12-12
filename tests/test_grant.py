@@ -72,6 +72,24 @@ def test_regrant_of_the_same_source_refreshes_the_copy(env):
         "notes/api-token.txt",
         "notes/server.pem",
         ".config/gh/hosts.yml",
+        "prod.env",
+        "SERVER.PEM",
+        "notes/cert.jks",
+        "notes/app.keystore",
+        "notes/seed.ovpn",
+        "notes/host.ppk",
+        "notes/AuthKey.p8",
+        "notes/mail.gpg",
+        "notes/mail.asc",
+        "notes/ID_RSA.bak",
+        ".npmrc",
+        ".pypirc",
+        ".bash_history",
+        ".zsh_history",
+        "backup/rclone.conf",
+        ".config/rclone/x",
+        ".config/gcloud/x.json",
+        ".SSH/config",
     ],
 )
 def test_secrets_are_refused_without_force(env, rel):
@@ -81,6 +99,67 @@ def test_secrets_are_refused_without_force(env, rel):
     proc = run(env, "grant", str(path))
     assert proc.returncode != 0 and "FORCE=1" in proc.stderr
     assert granted(env) == []
+
+
+@pytest.mark.parametrize(
+    "marker", ["workflows/llm_proxy.py", "openclaw/soul-ops.template.md"]
+)
+@pytest.mark.parametrize("sub", ["data/brain/brain.db", "config/homelab/ha.yaml"])
+def test_bot_state_is_refused_in_any_checkout(env, marker, sub):
+    """The checkout can live anywhere under home, under any name."""
+    repo = env["home"] / "src" / "my-fork"
+    for rel in (marker, sub):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x")
+    proc = run(env, "grant", str(repo / sub))
+    assert proc.returncode != 0 and "FORCE=1" in proc.stderr
+    assert granted(env) == []
+
+
+@pytest.mark.parametrize("rel", ["src/other/data/rows.csv", "notes/environment.md"])
+def test_ordinary_files_are_still_granted(env, rel):
+    path = env["home"] / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x")
+    proc = run(env, "grant", str(path))
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_docs_in_a_checkout_are_still_granted(env):
+    repo = env["home"] / "src" / "clawrange"
+    for rel in ("workflows/llm_proxy.py", "openclaw/soul-ops.template.md"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x")
+    (repo / "README.md").write_text("x")
+    proc = run(env, "grant", str(repo / "README.md"))
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_works_without_gnu_realpath_and_stat(env, tmp_path):
+    """macOS has no `realpath -e` (or no realpath at all) and no `stat -c`."""
+    stubs = tmp_path / "bsd"
+    stubs.mkdir()
+    for tool in ("realpath", "stat"):
+        (stubs / tool).write_text("#!/bin/sh\necho 'illegal option' >&2\nexit 1\n")
+        (stubs / tool).chmod(0o755)
+    path = f"{stubs}{os.pathsep}{os.environ['PATH']}"
+    src = env["home"] / "notes" / "garden.md"
+    (env["home"] / "rel.md").symlink_to("notes/hop.md")
+    (env["home"] / "notes" / "hop.md").symlink_to("garden.md")
+    for source in (src, env["home"] / "rel.md"):
+        proc = run(env, "grant", str(source), PATH=path)
+        assert proc.returncode == 0, proc.stderr
+        assert "~/notes/garden.md" in proc.stdout
+    link = env["home"] / "notes" / "key.txt"
+    link.symlink_to("../.ssh/id_ed25519")
+    assert run(env, "grant", str(link), PATH=path).returncode != 0
+
+
+def test_a_symlink_loop_is_refused(env):
+    loop = env["home"] / "loop"
+    loop.symlink_to(loop)
+    proc = run(env, "grant", str(loop))
+    assert proc.returncode != 0 and granted(env) == []
 
 
 def test_force_overrides_the_secret_check(env):

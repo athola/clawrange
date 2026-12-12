@@ -34,7 +34,9 @@ SENT="dogfood-$(date +%s)-$$"
 CTX=$'Conversation info: ⟦openclaw:ctx⟧\n```json\n{"chat":"todo-smoke"}\n```\n\n'
 
 # "word entity" per line, from todo_lists in the private local_file.
-mapfile -t LISTS < <(python3 - "$LISTS_FILE" <<'PY'
+# A read loop, not mapfile: macOS ships bash 3.2.
+LISTS=()
+while IFS= read -r line; do LISTS+=("$line"); done < <(python3 - "$LISTS_FILE" <<'PY'
 import sys, yaml
 for word, ent in sorted((yaml.safe_load(open(sys.argv[1])) or {}).get("todo_lists", {}).items()):
     print(word, ent)
