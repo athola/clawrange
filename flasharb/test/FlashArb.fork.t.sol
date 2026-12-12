@@ -13,8 +13,10 @@ interface IRouterFactory {
     function factory() external view returns (address);
 }
 
-/// Mainnet-fork tests. Skipped when MAINNET_RPC_URL is unset so the repo's
-/// hooks and CI stay green without an RPC.
+/// Mainnet-fork tests. Skipped when MAINNET_RPC_URL is unset, as in CI, which
+/// relies on FlashArbMock.t.sol instead. The two economics tests (NoSpread and
+/// ProfitableArb) need the profit policy and fail until _checkProfit is written;
+/// `make arb-test` leaves them out.
 ///
 /// Addresses below are checked in setUp (code present, pairs derived from
 /// each router's factory) rather than trusted blindly.
@@ -115,15 +117,17 @@ contract FlashArbForkTest is Test {
         FlashArb.Params memory p = _params(SUSHI_ROUTER, UNI_ROUTER, 50_000e6, 0);
         p.buyMinOut = type(uint256).max;
         vm.prank(owner);
-        vm.expectRevert(); // router's INSUFFICIENT_OUTPUT_AMOUNT
+        vm.expectRevert(bytes("UniswapV2Router: INSUFFICIENT_OUTPUT_AMOUNT"));
         arb.execute(p);
     }
 
+    /// The skew makes the trade profitable, so only the deadline can stop it.
     function test_RevertWhen_DeadlinePassed() public {
+        _skewSushiWethCheap(300 ether);
         FlashArb.Params memory p = _params(SUSHI_ROUTER, UNI_ROUTER, 10_000e6, 0);
         p.deadline = block.timestamp - 1;
         vm.prank(owner);
-        vm.expectRevert(); // router's EXPIRED
+        vm.expectRevert(bytes("UniswapV2Router: EXPIRED"));
         arb.execute(p);
     }
 

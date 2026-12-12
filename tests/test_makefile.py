@@ -7,6 +7,7 @@ target and check that the .env load comes before the first command.
 """
 
 import os
+import shutil
 import subprocess
 
 import pytest
@@ -99,3 +100,32 @@ def test_persona_comment_sits_above_its_target():
         lines = f.read().splitlines()
     at = next(i for i, line in enumerate(lines) if line.startswith("persona:"))
     assert "data/brain/brain.db is missing" in lines[at - 1]
+
+
+def test_ci_leaves_out_the_same_unfinished_arb_tests_as_make():
+    with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
+        ci = f.read()
+    local = _dry_run("arb-test", [])
+    for needle in (
+        "--no-match-contract FlashArbProfitTest",
+        "--no-match-test 'NoSpread|ProfitableArb'",
+    ):
+        assert needle in local and needle in ci
+        assert needle not in _dry_run("arb-test-wip", [])
+
+
+def test_arb_test_says_how_to_install_forge(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "make"):
+        found = shutil.which(tool)
+        assert found
+        (bin_dir / tool).symlink_to(found)
+    proc = subprocess.run(
+        ["make", "-C", ROOT, "arb-test"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(bin_dir), "HOME": str(tmp_path)},
+    )
+    assert proc.returncode != 0
+    assert "getfoundry.sh" in proc.stderr

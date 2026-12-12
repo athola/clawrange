@@ -140,9 +140,11 @@ contract FlashArb is IFlashLoanRecipient {
     /// @return profit   loanToken left over once principal and fee are repaid
     /// Must revert with NotProfitable(afterBal, required) when the floor isn't met,
     /// including on a loss, where plain subtraction would Panic instead.
+    /// Virtual only so tests can supply a stand-in; never deploy a subclass.
     function _checkProfit(uint256 before, uint256 afterBal, uint256 fee, uint256 minProfit)
         internal
         pure
+        virtual
         returns (uint256 profit)
     {
         // TODO(you): implement the profit policy; test/FlashArbProfit.t.sol specifies it.

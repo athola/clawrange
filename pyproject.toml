@@ -52,6 +52,7 @@ exclude = [
     ".venv",
     "deer-flow",
     "deerflow",
+    "flasharb/lib",  # git submodules
     ".mypy_cache",
     ".ruff_cache",
     "build",
