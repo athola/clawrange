@@ -124,6 +124,11 @@ if [ "$SKIP_CORE" = true ]; then
   echo "Skipping core stack bring-up (--skip-core)."
 else
   ensure_soul
+  # Grant mounts (TR-024): create the source and both mount points as the
+  # operator first, or Docker creates them root-owned and `make grant`
+  # cannot write.
+  mkdir -p data/openclaw-grants data/openclaw-state/workspace/granted \
+    data/openclaw-state/workspace-max-ops/granted
   echo "Starting core stack (OpenClaw + workflows)..."
   docker compose up -d
 fi

@@ -60,7 +60,7 @@ reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)
 # ─── Testing ──────────────────────────────────────────────────────
 
 .PHONY: test test-openclaw test-workflows test-deerflow test-ollama test-research \
-	test-unit coverage validate claude-bridge tome-bridge tome-bridge-watch \
+	test-unit test-todo-live coverage validate claude-bridge tome-bridge tome-bridge-watch \
 	retrieval-eval retrieval-eval-refresh retrieval-harvest retrieval-eval-brain \
 	models-check arb-test
 
@@ -84,6 +84,11 @@ test-ollama: ## Test local Ollama inference
 
 test-research: ## Smoke test the /research endpoint with a live topic
 	@./scripts/tests/research.sh "$(TOPIC)"
+
+# Needs the live proxy and HA, so it stays out of `make test`. Touches only
+# sentinel items and removes them on exit. DRY=1 shows the plan, sends nothing.
+test-todo-live: ## Live /todo + /shop round trip against HA (sentinel items only)
+	@./scripts/tests/todo_smoke.sh $(if $(DRY),--dry-run)
 
 # The task queue API requires a bearer token: export PROXY_AUTH_TOKEN from
 # .env (never printed) and refuse to run without it. The old .env.example
@@ -131,6 +136,16 @@ persona-export: ## Export approved persona learnings to learned.yaml (PROFILE=<n
 # PROFILE is passed as argv, never interpolated into the Python source.
 # Renders brain approvals plus learned.yaml (overlay only, with a warning,
 # when data/brain/brain.db is missing).
+grant: ## Let OpenClaw read one file, read-only (P=<path> [NAME=<name>] [FORCE=1])
+	@test -n "$(P)" || { echo "usage: make grant P=<path>"; exit 1; }
+	@NAME="$(NAME)" FORCE="$(FORCE)" ./scripts/grant.sh grant "$(P)"
+
+grants: ## List the files OpenClaw may read
+	@./scripts/grant.sh list
+
+revoke: ## Remove a granted file (NAME=<name>, or ALL=1)
+	@ALL="$(ALL)" ./scripts/grant.sh revoke "$(NAME)"
+
 persona: ## Render soul.md + identity.md from a profile, brain approvals and learned overlay (PROFILE=<name>)
 	@test -n "$(PROFILE)" || { echo "usage: make persona PROFILE=<name>"; exit 1; }
 	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$(PROFILE)"
@@ -174,7 +189,7 @@ validate: ## Validate config files and project structure
 
 # ─── Tenant Profiles (multi-tenant template) ──────────────────────
 
-.PHONY: profile persona persona-demo seed-demo persona-export
+.PHONY: profile persona grant grants revoke persona-demo seed-demo persona-export
 
 profile: ## Render a profile's persona files (as make persona) + set it in .env (PROFILE=<name>)
 	@test -n "$(PROFILE)" || { echo "usage: make profile PROFILE=<name>"; exit 1; }

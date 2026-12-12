@@ -28,6 +28,8 @@ import embeddings
 import heartbeat
 import telegram
 import tenant_profile
+from commands import REGISTRY
+from commands.registry import Ctx
 from homelab import HOMELAB_REPLY_MARKER
 from ledger import LEDGER_REPLY_MARKER
 
@@ -810,6 +812,7 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
 
 # Regex to strip OpenClaw's metadata prefix from user messages.
 # Format: "<label> (untrusted metadata):\n```json\n{...}\n```\n<actual message>"
+# or, since OpenClaw 2026.11, "Conversation info: ⟦openclaw:ctx⟧\n```json...".
 # OpenClaw can stack several blocks (Conversation info, Sender, ...), so all
 # leading ones are removed. 2026.11.6 labels them "<label>: ⟦openclaw:ctx⟧"
 # instead, with the timestamp envelope in front of the label.
@@ -1525,7 +1528,7 @@ _TIER_COMMANDS = frozenset(
 _CONFIRM_CODE_RE = re.compile(
     r"([!/]home\s+confirm\s+)\S+"
 )  # one-time codes stay out of logs
-_POISON_MARKERS = (
+_POISON_MARKERS: tuple[str, ...] = (
     "temporarily on pause",
     "took too long to respond",
     "<exec",
@@ -1534,6 +1537,8 @@ _POISON_MARKERS = (
     HOMELAB_REPLY_MARKER,  # !home / !net replies carry attacker-chosen names
     LEDGER_REPLY_MARKER,  # /ledger replies carry the operator's money (TR-022)
 )
+# Registered commands declare their own reply markers.
+_POISON_MARKERS = tuple(dict.fromkeys(_POISON_MARKERS + REGISTRY.markers()))
 
 # Appended as a TRAILING system message. LLMs weight instructions near the
 # end of context most heavily: at the start (where soul.md lives) it gets
@@ -1559,6 +1564,16 @@ _ANTI_HALLUCINATION_PLAIN = (
     "Never output XML tags, bracket syntax, or tool_call blocks — "
     "those are not real tools and will be stripped. "
     "Answer directly using your knowledge and conversation context."
+)
+
+
+# TR-024: OpenClaw sees no host files except what the owner granted. Say so
+# on every turn, so the model asks for a grant instead of guessing contents.
+_FILE_ACCESS_HINT = (
+    "You cannot see the owner's computer. Files the owner granted are in "
+    "granted/ in your workspace; read granted/INDEX.md for the list. If you "
+    "need a file that is not there, ask the owner to run `make grant "
+    "P=<path>` on the host, and never guess what a file contains."
 )
 
 
@@ -1644,6 +1659,20 @@ async def chat_completions(
             profile_provider=state.profile_provider,
         )
 
+    # Registered chat commands (commands/): one matcher, one dispatch. This
+    # sits where /todo was evaluated before the registry, so a legacy command
+    # whose text ends in a /todo line (`/task x\n/todo`) keeps precedence.
+    reply = await REGISTRY.dispatch(
+        last_user_msg,
+        Ctx(
+            brain_db=brain_db,
+            profile=getattr(state, "profile", None),
+            scheduler=getattr(state, "scheduler", None),
+        ),
+    )
+    if reply is not None:
+        return chat_commands._reply(reply, is_stream)
+
     # Intercept !home / !net: answered from live homelab state by
     # deterministic code. Hostnames and entity names are attacker-chosen,
     # so these never reach an LLM.
@@ -1715,6 +1744,9 @@ async def chat_completions(
     reminder = (
         _ANTI_HALLUCINATION_TOOLS if body.get("tools") else _ANTI_HALLUCINATION_PLAIN
     )
+    if hints := REGISTRY.llm_hints():
+        reminder = f"{reminder}\n{hints}"
+    reminder = f"{reminder}\n{_FILE_ACCESS_HINT}"
     messages.append({"role": "system", "content": reminder})
 
     # Tier routing — explicit !keyword overrides, otherwise race all free tiers

@@ -65,8 +65,11 @@ services:
       - ./openclaw/secrets-plan.json:/opt/secrets-plan.json:ro
       - ./openclaw/config/openclaw.json:/opt/openclaw.json.template:ro
       - ./openclaw/render-config.js:/opt/render-config.js:ro
-      # Host home — read-only access for agent file reads
-      - ${HOME}:/mnt/host-home:ro
+      # No view of the host home (TR-024). Files the owner grants with
+      # `make grant P=<path>` appear read-only as granted/ in each agent's
+      # workspace, which tools.fs.workspaceOnly already confines file tools to.
+      - ./data/openclaw-grants:/home/node/.openclaw/workspace/granted:ro
+      - ./data/openclaw-grants:/home/node/.openclaw/workspace-max-ops/granted:ro
       # Healthcheck script: gateway /healthz plus the heartbeat-sync failure
       # marker. It cannot detect stuck Telegram polling (see the script).
       - ./scripts/healthcheck-openclaw.sh:/opt/healthcheck.sh:ro

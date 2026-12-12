@@ -30,8 +30,9 @@ import research_router
 import telegram
 import tenant_profile
 from brain_db import TaskStatus, project_list
+from commands import REGISTRY
 from errors import UpstreamError
-from homelab import HOMELAB_REPLY_MARKER
+from homelab import HOMELAB_NOT_CONFIGURED, HOMELAB_REPLY_MARKER
 from homelab import report as homelab_report
 from homelab import service as homelab_service
 from homelab.config import HomelabConfig
@@ -162,7 +163,7 @@ MARKETING
 
   /marketing                     Queue Reddit + GitHub scan tasks for every
                                  tracked project (runs morning_scan)"""
-    return llm_proxy._synthetic_response(text)
+    return llm_proxy._synthetic_response(text + "\n\n" + REGISTRY.help_text())
 
 
 # ─── !task Command ──────────────────────────────────────────────
@@ -869,7 +870,7 @@ async def _dispatch_persona_command(
 
 # ─── !home / !net Commands ──────────────────────────────────────
 
-HOME_NOT_CONFIGURED = "Homelab watch is not configured."
+HOME_NOT_CONFIGURED = HOMELAB_NOT_CONFIGURED
 HOME_DO_USAGE = "Usage: /home do <domain.service> <entity_id>"
 HOME_CONFIRM_USAGE = "Usage: /home confirm <6-digit code>"
 HOME_OWN_MESSAGE = (

@@ -36,13 +36,13 @@
             "web_fetch",
             "memory_search",
             "memory_get",
+            "read",
             "message",
             "tts"
           ],
           "deny": [
             "exec",
             "process",
-            "read",
             "write",
             "edit",
             "apply_patch",
@@ -157,7 +157,17 @@
       "groupPolicy": "disabled",
       "streaming": {
         "mode": "off"
-      }
+      },
+      "customCommands": [
+        {
+          "command": "todo",
+          "description": "Add: /todo <item>. Alone: show both lists"
+        },
+        {
+          "command": "shop",
+          "description": "Add: /shop <item>. Alone: show shopping list"
+        }
+      ]
     }
   },
   "tools": {
