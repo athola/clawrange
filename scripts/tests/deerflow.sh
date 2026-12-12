@@ -50,7 +50,7 @@ fi
 echo ""
 echo "Test 2: Available models"
 RESPONSE=$(df_curl -sf --connect-timeout 5 --max-time 10 "${BASE}/api/models" 2>/dev/null) || RESPONSE=""
-if [ -n "$RESPONSE" ] && echo "$RESPONSE" | grep -qi "openrouter\|researcher\|writer"; then
+if [ -n "$RESPONSE" ] && grep -qi "openrouter\|researcher\|writer" <<<"$RESPONSE"; then
   pass "Models endpoint returned OpenRouter-configured models"
 else
   fail "Models endpoint did not return expected configuration"
@@ -69,7 +69,7 @@ RESPONSE=$(df_curl -sf --connect-timeout 5 --max-time 120 -X POST "${BASE}/api/l
     "config": {}
   }' 2>/dev/null) || RESPONSE=""
 
-if echo "$RESPONSE" | grep -qiE "postgres|index|query|vacuum|planner"; then
+if grep -qiE "postgres|index|query|vacuum|planner" <<<"$RESPONSE"; then
   pass "Research request returned relevant results"
   echo "  Response preview: $(echo "$RESPONSE" | head -c 300)"
 else

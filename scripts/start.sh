@@ -71,7 +71,7 @@ set +a
 
 # Check for required API key (catch empty and placeholder values)
 OPENROUTER_VAL="${OPENROUTER_API_KEY:-}"
-if [ -z "$OPENROUTER_VAL" ] || echo "$OPENROUTER_VAL" | grep -qi "your-key\|example\|placeholder"; then
+if [ -z "$OPENROUTER_VAL" ] || grep -qi "your-key\|example\|placeholder" <<<"$OPENROUTER_VAL"; then
   echo "WARNING: OPENROUTER_API_KEY is empty or still a placeholder in .env — LLM calls will fail."
   echo "  Get a key at https://openrouter.ai/settings/keys"
 fi

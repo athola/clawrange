@@ -56,10 +56,10 @@ RESPONSE=$(docker exec msp-openclaw runuser -u node -- openclaw agent --agent "$
 
 AGENT_TEXT=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('result',{}).get('payloads',[{}])[0].get('text',''))" 2>/dev/null) || AGENT_TEXT=""
 
-if echo "$AGENT_TEXT" | grep -qiE "$EXPECT"; then
+if grep -qiE "$EXPECT" <<<"$AGENT_TEXT"; then
   pass "Got expected response (${EXPECT})"
   echo "  Response: $(echo "$AGENT_TEXT" | head -c 200)"
-elif echo "$AGENT_TEXT" | grep -qi "billing\|credits\|balance\|insufficient"; then
+elif grep -qi "billing\|credits\|balance\|insufficient" <<<"$AGENT_TEXT"; then
   pass "Agent works (OpenRouter balance empty)"
   echo "  Top up at: https://openrouter.ai/settings/credits"
 else
