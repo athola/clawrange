@@ -339,3 +339,38 @@ def test_has_mac_table():
     assert not has_mac_table("login banner\nwelcome")
     assert not has_mac_table(" #  ADDRESS  STATUS\n 0  192.0.2.1  up\n")
     assert has_mac_table(" #  ADDRESS  MAC-ADDRESS\n")
+
+
+def test_entities_from_states_reads_attention_items():
+    states = [
+        {
+            "entity_id": "sensor.house_attention",
+            "state": "2",
+            "attributes": {
+                "friendly_name": "House attention",
+                "items": [
+                    {"text": "Fridge door is open", "level": "urgent"},
+                    {"id": "garage_open", "text": "Garage is open", "level": "warn"},
+                    {"text": "no level"},
+                    {"text": 5, "level": "info"},
+                    "not a dict",
+                    {"text": "Odd level", "level": "panic"},
+                ],
+            },
+        },
+        {"entity_id": "todo.shop", "state": "1", "attributes": {"items": "a string"}},
+    ]
+    house, todo = entities_from_states(states)
+    assert [(i.text, i.level) for i in house.items] == [
+        ("Fridge door is open", "urgent"),
+        ("Garage is open", "warn"),
+    ]
+    assert todo.items == ()
+
+
+def test_attention_items_are_capped():
+    items = [{"text": f"item {n}", "level": "info"} for n in range(50)]
+    (house,) = entities_from_states(
+        [{"entity_id": "sensor.h", "state": "50", "attributes": {"items": items}}]
+    )
+    assert len(house.items) == 20

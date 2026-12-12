@@ -212,7 +212,12 @@ checkout.
    added to the profile's lists and checked by the same rules, and
    `kev_reviewed`, a list of CVE ids you have checked against the running
    RouterOS (they are counted, not listed, and never alert; re-check them
-   after a downgrade):
+   after a downgrade), and `attention_entity`, an HA sensor whose `items`
+   attribute is a list of `{text, level}` items (`level` is `urgent`,
+   `warn` or `info`). `/home` and the daily report then list those items
+   under "Needs attention". Nothing alerts on them, because HA already
+   notifies about its own urgent items. A missing or unavailable sensor
+   shows as an outage, never as "nothing":
 
    ```yaml
    ignore_entities:
@@ -226,6 +231,7 @@ checkout.
        entities: ["light.*"]
    kev_reviewed:
      - CVE-2018-14847                # fixed in 6.42.1
+   attention_entity: sensor.<attention_sensor>   # optional
    ```
 
    If the file is missing or invalid, the whole file is ignored (none of its

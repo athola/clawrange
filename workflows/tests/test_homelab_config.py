@@ -179,3 +179,16 @@ def test_bad_kev_reviewed_drops_the_file(tmp_path, value):
     cfg = _with_local(_local(tmp_path, f"kev_reviewed: {value}\n"))
     assert "kev_reviewed" in cfg.local_error
     assert cfg.watch.kev_reviewed == frozenset()
+
+
+def test_local_file_attention_entity(tmp_path):
+    cfg = _with_local(_local(tmp_path, "attention_entity: sensor.house_attention\n"))
+    assert cfg.watch.attention_entity == "sensor.house_attention"
+    assert cfg.local_error == ""
+
+
+@pytest.mark.parametrize("value", ["[sensor.a]", "not_an_entity", "'sensor.a b'", "7"])
+def test_bad_attention_entity_drops_the_file(tmp_path, value):
+    cfg = _with_local(_local(tmp_path, f"attention_entity: {value}\n"))
+    assert "attention_entity" in cfg.local_error
+    assert cfg.watch.attention_entity == ""
