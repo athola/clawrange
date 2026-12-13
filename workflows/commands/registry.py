@@ -106,10 +106,13 @@ class Registry:
 
     def _command_among(self, args: str) -> str | None:
         """A known command word that leads one of the pasted items, or None."""
-        for item in re.split(r"[;,]|[\r\n]+", args):
-            word = leading_command(item)
-            if word in self._known:
-                return word
+        # str.splitlines(), as split_items uses: "\u2028" or "\x85" starts
+        # a new item there, so it must start one here too.
+        for line in args.splitlines():
+            for item in re.split(r"[;,]", line):
+                word = leading_command(item)
+                if word in self._known:
+                    return word
         return None
 
     def takes_lines_below(self, text: str) -> bool:
