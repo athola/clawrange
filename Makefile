@@ -51,7 +51,10 @@ start-prod-full: ## Start full stack (prod mode) including DeerFlow
 	@docker compose $(PROD_COMPOSE) up -d --build
 	@./scripts/start.sh --with-deerflow --skip-core
 
-stop-prod: ## Stop production stack
+stop-prod: ## Stop production stack, the Claude connector included
+	@# The connector runs from its own overlay file, so `down` alone would
+	@# leave it running on the network it removes (scripts/stop.sh does the same).
+	@docker rm -f msp-connector >/dev/null 2>&1 || true
 	@docker compose $(PROD_COMPOSE) down
 
 reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)
@@ -60,12 +63,25 @@ reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)
 # ─── Testing ──────────────────────────────────────────────────────
 
 .PHONY: test test-openclaw test-workflows test-deerflow test-ollama test-research \
-	test-unit coverage validate claude-bridge tome-bridge tome-bridge-watch \
+	test-unit test-todo-live coverage validate claude-bridge tome-bridge tome-bridge-watch \
 	retrieval-eval retrieval-eval-refresh retrieval-harvest retrieval-eval-brain \
-	models-check
+	models-check arb-test
 
 test: ## Run full validation suite (6 tests)
 	@./scripts/tests/all.sh
+
+# foundryup installs to ~/.foundry/bin, which is not always on PATH.
+FORGE_TEST = export PATH="$$PATH:$$HOME/.foundry/bin"; \
+	command -v forge >/dev/null 2>&1 || { \
+		echo "forge not found: install Foundry (https://getfoundry.sh), see flasharb/README.md" >&2; exit 1; }; \
+	cd flasharb || exit 1; \
+	[ -d lib/forge-std/src ] && [ -d lib/openzeppelin-contracts/contracts ] || { \
+		echo "flasharb/lib is empty: run git submodule update --init" >&2; exit 1; }; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	forge test -vv
+
+arb-test: ## All flasharb/ tests (the fork tests need MAINNET_RPC_URL, else skip)
+	@$(FORGE_TEST)
 
 test-openclaw: ## Test OpenClaw layer only
 	@./scripts/tests/openclaw.sh
@@ -81,6 +97,11 @@ test-ollama: ## Test local Ollama inference
 
 test-research: ## Smoke test the /research endpoint with a live topic
 	@./scripts/tests/research.sh "$(TOPIC)"
+
+# Needs the live proxy and HA, so it stays out of `make test`. Touches only
+# sentinel items and removes them on exit. DRY=1 shows the plan, sends nothing.
+test-todo-live: ## Live /todo + /shop round trip against HA (sentinel items only)
+	@./scripts/tests/todo_smoke.sh $(if $(DRY),--dry-run)
 
 # The task queue API requires a bearer token: export PROXY_AUTH_TOKEN from
 # .env (never printed) and refuse to run without it. The old .env.example
@@ -124,6 +145,21 @@ tome-bridge-watch: ## Watch task queue for research:tome tasks
 persona-export: ## Export approved persona learnings to learned.yaml (PROFILE=<name>)
 	@test -n "$(PROFILE)" || { echo "usage: make persona-export PROFILE=<name>"; exit 1; }
 	@$(LOAD_ENV); uv run python workflows/scripts/persona_export.py "$(PROFILE)"
+
+# NAME, FORCE and ALL count only when typed on the make command line. Make
+# also imports shell variables, WSL exports NAME=<hostname>, and a stray
+# FORCE or ALL would skip the secret check or revoke everything.
+cli = $(if $(filter command,$(origin $(1))),$($(1)))
+
+grant: ## Let OpenClaw read one file, read-only (P=<path> [NAME=<name>] [FORCE=1])
+	@test -n "$(P)" || { echo "usage: make grant P=<path>"; exit 1; }
+	@NAME="$(call cli,NAME)" FORCE="$(call cli,FORCE)" ./scripts/grant.sh grant "$(P)"
+
+grants: ## List the files OpenClaw may read
+	@./scripts/grant.sh list
+
+revoke: ## Remove a granted file (NAME=<name>, or ALL=1)
+	@ALL="$(call cli,ALL)" ./scripts/grant.sh revoke "$(call cli,NAME)"
 
 # PROFILE is passed as argv, never interpolated into the Python source.
 # Renders brain approvals plus learned.yaml (overlay only, with a warning,
@@ -171,7 +207,7 @@ validate: ## Validate config files and project structure
 
 # ─── Tenant Profiles (multi-tenant template) ──────────────────────
 
-.PHONY: profile persona persona-demo seed-demo persona-export
+.PHONY: profile persona grant grants revoke persona-demo seed-demo persona-export
 
 profile: ## Render a profile's persona files (as make persona) + set it in .env (PROFILE=<name>)
 	@test -n "$(PROFILE)" || { echo "usage: make profile PROFILE=<name>"; exit 1; }
@@ -318,3 +354,31 @@ help: ## Show this help
 	@echo "  make setup        # create .env"
 	@echo "  make start        # bring up stack"
 	@echo "  make test         # validate everything"
+
+# ─── Claude connector ─────────────────────────────────────────────
+.PHONY: connector-start connector-stop connector-logs connector-test connector-lock
+
+CONNECTOR_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.connector.yml
+
+connector-start: ## Start the Claude connector (remote MCP server); run `make start` first
+	@docker inspect -f '{{.State.Running}}' msp-workflows 2>/dev/null | grep -qx true \
+		|| { echo "workflows is not running: start the stack first (make start)"; exit 1; }
+	@mkdir -p data/connector
+	@# --no-deps: never recreate workflows from this file's view of its config.
+	@$(CONNECTOR_COMPOSE) up -d --build --no-deps connector
+
+connector-stop: ## Stop the Claude connector only
+	@$(CONNECTOR_COMPOSE) stop connector
+
+connector-logs: ## Tail the Claude connector logs
+	@$(CONNECTOR_COMPOSE) logs -f connector
+
+connector-test: ## Offline tests for the Claude connector (auth over HTTP included)
+	@uv run --with-requirements connector/requirements.txt pytest -q connector/tests
+
+# The image installs with --require-hashes, so every indirect dependency is
+# pinned and hashed here. Edit connector/requirements.in, then run this.
+connector-lock: ## Re-pin the connector's dependencies (with hashes) from requirements.in
+	@uv pip compile connector/requirements.in --universal --python-version 3.12 \
+		--generate-hashes --custom-compile-command "make connector-lock" \
+		-q -o connector/requirements.txt

@@ -37,6 +37,8 @@ from homelab import sources as homelab_sources
 from homelab.config import HomelabConfig
 from ledger import service as ledger_service
 from ledger import store as ledger_store
+from paper import models as paper_models
+from paper import service as paper_service
 
 if TYPE_CHECKING:
     from reddit_search import RedditPost
@@ -120,12 +122,13 @@ async def morning_scan_generator(
         topic_str = ", ".join(topics[:3]) if topics else slug
         sub_str = ", ".join(subreddits[:5]) if subreddits else "project defaults"
 
-        desc = (
-            f"Scan reddit for {slug}: search '{topic_str}' across {sub_str}. "
-            f"Surface posts where commenting would be relevant."
-        )
-        brain_db.create_task(desc, priority=3, source="schedule")
-        logger.info("morning_scan: enqueued reddit task for %s", slug)
+        if not reddit_search.retired():
+            desc = (
+                f"Scan reddit for {slug}: search '{topic_str}' across {sub_str}. "
+                f"Surface posts where commenting would be relevant."
+            )
+            brain_db.create_task(desc, priority=3, source="schedule")
+            logger.info("morning_scan: enqueued reddit task for %s", slug)
 
         term_str = ", ".join(search_terms[:3]) if search_terms else topic_str
         desc2 = (
@@ -252,6 +255,7 @@ async def content_idea_generator(
     brain_db,
     project_slugs: list[str] | None = None,
     sessions_window: int = 5,
+    schedule_id: str | None = None,
     **kwargs,
 ) -> None:
     """Turn recent research findings into content ideas per project.
@@ -267,11 +271,19 @@ async def content_idea_generator(
     - or an X thread (broadcast).
 
     The generator never auto-posts. It only proposes; the operator approves.
+    Records its outcome on ``schedule_id``'s row when one is given.
     """
+
+    def record(status: str) -> None:
+        if schedule_id:
+            _record_status(brain_db, schedule_id, status)
+        logger.info("content_idea: %s", status)
+
     projects = brain_db.list_projects()
     if project_slugs:
         projects = [p for p in projects if p["slug"] in project_slugs]
     if not projects:
+        record("skipped: no tracked projects")
         return
 
     sessions = brain_db.list_research_sessions(limit=sessions_window)
@@ -284,7 +296,7 @@ async def content_idea_generator(
             candidate_findings.append({**f, "topic": s["topic"]})
 
     if not candidate_findings:
-        logger.info("content_idea: no recent research findings, skipping idea pass")
+        record("skipped: no recent research findings")
         return
 
     # Highest-relevance first, but still cap one idea per project per run.
@@ -294,6 +306,7 @@ async def content_idea_generator(
     # tomorrow just because it is no longer pending.
     existing = {t["description"] for t in brain_db.list_tasks()}
 
+    queued = 0
     for project in projects:
         slug = project["slug"]
         posture = project.get("posture", "")
@@ -316,11 +329,19 @@ async def content_idea_generator(
             logger.info("content_idea: %s already has this idea, skipping", slug)
             continue
         brain_db.create_task(desc, priority=3, source="schedule")
+        queued += 1
         logger.info(
             "content_idea: enqueued idea for %s based on session %s",
             slug,
             top.get("session_id", "unknown"),
         )
+    newest = (sessions[0].get("created_at") or "") if sessions else ""
+    if queued:
+        record(f"queued {queued} ideas")
+    else:
+        # The same top finding wins until new research lands, so this is
+        # what a stalled research feed looks like from here.
+        record(f"skipped: no new findings since {newest[:10] or '?'}")
 
 
 async def comment_draft_generator(
@@ -1036,7 +1057,12 @@ async def hot_pulse_generator(
 
     n_picks = sum(len(v) for v in by_project.values())
     outage = health.requests > 0 and health.ok == 0
-    health_note = health.summary() if health.requests else "no reddit requests"
+    if health.requests:
+        health_note = health.summary()
+    elif health.mode == "retired":
+        health_note = "reddit retired"
+    else:
+        health_note = "no reddit requests"
 
     # Update the schedule's last_run/last_status so the operator can
     # see the cron is firing even on silent cycles. APScheduler-driven
@@ -1497,9 +1523,13 @@ async def research_pulse_generator(
     brain_db,
     topics: list[str] | None = None,
     stale_hours: int = 24,
+    schedule_id: str | None = None,
     **kwargs,
 ) -> None:
     """Queue a heavy-research task when research has gone stale.
+
+    Records its outcome on ``schedule_id``'s row: APScheduler fires bypass
+    run_schedule_now, so without this /sched shows the last manual run.
 
     Research only runs via ``POST /research`` or the tome bridge; the
     restricted LLM personas have no tool that can issue a POST, so a
@@ -1517,10 +1547,17 @@ async def research_pulse_generator(
     the whole list rotates and no topic is double-queued.
     Never auto-posts -- it only enqueues a research task for review.
     """
+    status = _research_pulse(brain_db, topics, stale_hours)
+    if schedule_id:
+        _record_status(brain_db, schedule_id, status)
+    logger.info("research_pulse: %s", status)
+
+
+def _research_pulse(brain_db, topics: list[str] | None, stale_hours: int) -> str:
+    """research_pulse_generator's body; returns the schedule status."""
     recent = brain_db.list_research_sessions(limit=1)
     if recent and _hours_since(recent[0].get("created_at")) < stale_hours:
-        logger.info("research_pulse: research is fresh, skipping")
-        return
+        return "skipped: research is fresh"
 
     candidates: list[str] = [t.strip() for t in (topics or []) if t and t.strip()]
     if not candidates:
@@ -1529,30 +1566,38 @@ async def research_pulse_generator(
                 if topic and topic.strip():
                     candidates.append(topic.strip())
     if not candidates:
-        logger.info("research_pulse: no topic configured, skipping")
-        return
+        return "skipped: no topic configured"
 
     # Every status counts for "when was it last queued"; only pending and
     # active tasks block a topic. Deduping against pending alone requeued
     # topic 1 as soon as the bridge claimed it.
     open_descs: set[str] = set()
     last_queued: dict[str, str] = {}
+    # The newest research task of any topic: a failed one means the bridge
+    # is broken (e.g. an expired claude login), which the status must say.
+    newest: tuple[str, str] = ("", "")
     for task in brain_db.list_tasks():
         desc = task["description"]
+        created = task["created_at"] or ""
         if task["status"] in ("pending", "active"):
             open_descs.add(desc)
-        last_queued[desc] = max(last_queued.get(desc, ""), task["created_at"] or "")
+        last_queued[desc] = max(last_queued.get(desc, ""), created)
+        if desc.startswith("research:tome:") and created > newest[0]:
+            newest = (created, task["status"])
+    previous_failed = newest[1] == "failed"
 
     descs = [f"research:tome: {t}" for t in dict.fromkeys(candidates)]
     eligible = [d for d in descs if d not in open_descs]
     if not eligible:
-        logger.info("research_pulse: all candidate topics already queued, skipping")
-        return
+        return "skipped: all candidate topics already queued"
     # Never-queued topics ("") first, then least recently queued; ties keep
     # the configured order (min is stable).
     desc = min(eligible, key=lambda d: last_queued.get(d, ""))
     brain_db.create_task(desc, priority=3, source="schedule")
-    logger.info("research_pulse: enqueued '%s'", desc)
+    status = f"queued '{_task_text(desc, 80)}'"
+    if previous_failed:
+        status = f"error: the last research task failed; {status}"
+    return status
 
 
 INCOME_REVIEW_DESC = "[DRAFT] income: weekly strategy review"
@@ -1606,7 +1651,10 @@ def _last_income_review_at(brain_db) -> str:
 
 
 async def income_review_generator(
-    brain_db, profile_name: str | None = None, **kwargs
+    brain_db,
+    profile_name: str | None = None,
+    schedule_id: str | None = None,
+    **kwargs,
 ) -> None:
     """Enqueue the weekly strategy review as a [DRAFT] task.
 
@@ -1617,9 +1665,21 @@ async def income_review_generator(
     config/profiles/marketing/income-strategy.md.
     """
 
-    pending = {t["description"] for t in brain_db.list_tasks(status="pending")}
-    if any(d.startswith(INCOME_REVIEW_DESC) for d in pending):
-        logger.info("income_review: review already queued, skipping")
+    def record(status: str) -> None:
+        if schedule_id:
+            _record_status(brain_db, schedule_id, status)
+        logger.info("income_review: %s", status)
+
+    waiting = [
+        t
+        for t in brain_db.list_tasks(status="pending")
+        if t["description"].startswith(INCOME_REVIEW_DESC)
+    ]
+    if waiting:
+        # Skipping is right (one review at a time), but a review left
+        # pending blocks every later week, so the status names its date.
+        oldest = min((t.get("created_at") or "") for t in waiting)
+        record(f"skipped: the review queued {oldest[:10] or '?'} is still pending")
         return
 
     description = f"{INCOME_REVIEW_DESC} — {_income_review_checklist(profile_name)}"
@@ -1635,17 +1695,113 @@ async def income_review_generator(
                 "<amount> income|expense <alias> (or /ledger hours <h> <alias>)."
             ):
                 logger.warning("income_review: telegram nudge failed")
+                record(f"FAILED telegram nudge (no ledger entries since {since[:10]})")
+                return
+            record(f"nudged: no ledger entries since {since[:10]}")
             return
         totals = ledger_store.totals(brain_db, since=since)
         lines = ledger_service.totals_lines(totals, cfg.currency)
         description += f" Ledger since {since[:10]}: " + "; ".join(lines) + "."
+    paper_lines = _paper_lines(brain_db, profile_name)
+    if paper_lines:
+        description += (
+            " Paper (simulated, never traded): " + "; ".join(paper_lines) + "."
+        )
 
     brain_db.create_task(description, priority=2, source="schedule")
-    logger.info("income_review: enqueued weekly review")
     if not await telegram.notify(
         "📋 Weekly income review queued — claim the [DRAFT] task to run it."
     ):
         logger.warning("income_review: telegram notify failed (task kept)")
+        record("queued review; FAILED telegram notice (task kept)")
+        return
+    record("queued review")
+
+
+# ─── Paper sleeves (TR-023) ─────────────────────────────────────────
+
+PAPER_TZ = "America/New_York"  # ETF days are US trading days (AC-3.4)
+
+
+def _paper_config(profile_name: str | None):
+    """The profile's validated paper config, or None when it has no block.
+
+    Raises when the profile cannot be loaded or the block is invalid: a
+    track record with a hole in it must not look like "nothing to do".
+    """
+    raw = tenant_profile.load_profile(profile_name).raw.get("paper")
+    return paper_models.parse_config(raw)
+
+
+def _paper_lines(brain_db, profile_name: str | None) -> list[str]:
+    """Code-computed track aggregates for the review (AC-7.2), never fatal."""
+    try:
+        cfg = _paper_config(profile_name)
+        if cfg is None:
+            return []
+        lines = paper_service.summary_lines(brain_db, cfg)
+        if problem := paper_service.chain_problem(brain_db):
+            lines.insert(0, f"do not trust these numbers, {problem}")
+        return lines
+    except Exception as exc:
+        logger.warning("paper: review lines unavailable: %s", exc)
+        return ["unavailable, see /sched paper_sleeves"]
+
+
+def _alerted_today(sched: dict | None, today) -> bool:
+    if not sched or not str(sched.get("last_status") or "").startswith("error"):
+        return False
+    try:
+        last = datetime.fromisoformat(sched["last_run"]).astimezone(ZoneInfo(PAPER_TZ))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return last.date() == today
+
+
+async def paper_sleeves_generator(
+    brain_db,
+    profile_name: str | None = None,
+    schedule_id: str = "paper_sleeves",
+    **kwargs,
+) -> None:
+    """Advance the pre-registered paper sleeves to the newest completed bar.
+
+    Silent on success; at most one Telegram line per day on failure
+    (AC-6.4). Never trades: there is no broker key anywhere in the stack.
+    """
+    today = datetime.now(ZoneInfo(PAPER_TZ)).date()
+
+    async def finish(status: str, failed: str = "") -> None:
+        previous = brain_db.get_schedule(schedule_id)
+        _record_status(brain_db, schedule_id, status)
+        logger.info("paper_sleeves: %s", status)
+        if failed and not _alerted_today(previous, today):
+            if not await telegram.notify(
+                f"Paper sleeves failed: {failed}. See /sched paper_sleeves."
+            ):
+                logger.warning("paper_sleeves: telegram alert failed")
+
+    try:
+        cfg = _paper_config(profile_name)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"[:160]
+        await finish(f"error: paper config: {reason}", "the config is invalid")
+        return
+    if cfg is None:
+        await finish("skipped: no paper block")
+        return
+    # Never append to a chain that no longer verifies (TR-023).
+    if problem := paper_service.chain_problem(brain_db):
+        await finish(f"error: {problem}", problem)
+        return
+    out = await paper_service.run_sleeves(
+        brain_db,
+        cfg,
+        today_et=today,
+        tiingo_key=os.environ.get("TIINGO_API_KEY", ""),
+    )
+    failed = [f"{n} ({r['source']})" for n, r in out.items() if r["status"] == "failed"]
+    await finish(paper_service.status_line(out), ", ".join(failed))
 
 
 # ─── Homelab deals ───────────────────────────────────────────────────
@@ -1826,6 +1982,7 @@ GENERATORS: dict[str, Callable[..., Any]] = {
     "persona_reflect": persona_reflect_generator,
     "research_pulse": research_pulse_generator,
     "income_review": income_review_generator,
+    "paper_sleeves": paper_sleeves_generator,
     "homelab_deals": homelab_deals_generator,
     "homelab_watch": homelab_watch_generator,
     "homelab_report": homelab_report_generator,

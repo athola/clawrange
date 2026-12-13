@@ -28,6 +28,8 @@ import embeddings
 import heartbeat
 import telegram
 import tenant_profile
+from commands import REGISTRY
+from commands.registry import Ctx
 from homelab import HOMELAB_REPLY_MARKER
 from ledger import LEDGER_REPLY_MARKER
 
@@ -810,9 +812,9 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
 
 # Regex to strip OpenClaw's metadata prefix from user messages.
 # Format: "<label> (untrusted metadata):\n```json\n{...}\n```\n<actual message>"
-# OpenClaw can stack several blocks (Conversation info, Sender, ...), so all
-# leading ones are removed. 2026.11.6 labels them "<label>: ⟦openclaw:ctx⟧"
-# instead, with the timestamp envelope in front of the label.
+# or, since OpenClaw 2026.11, "<label>: ⟦openclaw:ctx⟧\n```json...", where
+# 2026.11.6 also puts the timestamp envelope in front of the label. Several
+# blocks can stack (Conversation info, Sender, ...): all leading ones go.
 _OPENCLAW_META_RE = re.compile(
     r"^(?:[^\n]*(?:\(untrusted metadata\)\s*:|:\s*⟦openclaw:[a-z_-]+⟧)"
     r"\s*```json\s*\{.*?\}\s*```\s*)+",
@@ -1525,7 +1527,9 @@ _TIER_COMMANDS = frozenset(
 _CONFIRM_CODE_RE = re.compile(
     r"([!/]home\s+confirm\s+)\S+"
 )  # one-time codes stay out of logs
-_POISON_MARKERS = (
+# Wider than the command itself: any mention hides the line from the log.
+_LEDGER_MENTION_RE = re.compile(r"[!/]ledger\b", re.IGNORECASE)
+_POISON_MARKERS: tuple[str, ...] = (
     "temporarily on pause",
     "took too long to respond",
     "<exec",
@@ -1534,6 +1538,8 @@ _POISON_MARKERS = (
     HOMELAB_REPLY_MARKER,  # !home / !net replies carry attacker-chosen names
     LEDGER_REPLY_MARKER,  # /ledger replies carry the operator's money (TR-022)
 )
+# Registered commands declare their own reply markers.
+_POISON_MARKERS = tuple(dict.fromkeys(_POISON_MARKERS + REGISTRY.markers()))
 
 # Appended as a TRAILING system message. LLMs weight instructions near the
 # end of context most heavily: at the start (where soul.md lives) it gets
@@ -1562,6 +1568,16 @@ _ANTI_HALLUCINATION_PLAIN = (
 )
 
 
+# TR-024: OpenClaw sees no host files except what the owner granted. Say so
+# on every turn, so the model asks for a grant instead of guessing contents.
+_FILE_ACCESS_HINT = (
+    "You cannot see the owner's computer. Files the owner granted are in "
+    "granted/ in your workspace; read granted/INDEX.md for the list. If you "
+    "need a file that is not there, ask the owner to run `make grant "
+    "P=<path>` on the host, and never guess what a file contains."
+)
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -1583,9 +1599,48 @@ async def chat_completions(
     last_user_msg = _get_last_user_message(messages)
     msg_lower = last_user_msg.lower().strip()
     shown = _CONFIRM_CODE_RE.sub(r"\1******", msg_lower[:200])
-    if chat_commands._extract_ledger_command(last_user_msg) is not None:
+    if (
+        _LEDGER_MENTION_RE.search(last_user_msg)
+        or chat_commands._extract_ledger_command(last_user_msg) is not None
+    ):
         shown = "/ledger <redacted>"  # money and client aliases stay out of logs
     print(f"[PROXY] extracted msg: {shown!r} stream={is_stream}", flush=True)
+
+    # Chat commands and the heartbeat work on the serving app's brain,
+    # profile and scheduler, never on a module global.
+    state = request.app.state
+    brain_db = state.brain_db
+
+    # Intercept /ledger first: money and client aliases, answered by code only.
+    # A /ledger line inside any other message refuses the whole message, so it
+    # never becomes a task, a Home Assistant item or a prompt (TR-022).
+    ledger_cmd = chat_commands._extract_ledger_command(last_user_msg)
+    if ledger_cmd is not None:
+        return await chat_commands._dispatch_ledger_command(
+            ledger_cmd,
+            is_stream,
+            brain_db=brain_db,
+            profile=getattr(state, "profile", None),
+        )
+
+    async def registry_reply():
+        reply = await REGISTRY.dispatch(
+            last_user_msg,
+            Ctx(
+                brain_db=brain_db,
+                profile=getattr(state, "profile", None),
+                scheduler=getattr(state, "scheduler", None),
+            ),
+        )
+        return None if reply is None else chat_commands._reply(reply, is_stream)
+
+    # A list pasted below /todo or /shop owns all its lines: none of them may
+    # fall through to the last-line checks below ("status" is an item here).
+    if REGISTRY.takes_lines_below(last_user_msg):
+        pasted = await registry_reply()
+        if pasted is not None:
+            return pasted
+
     # Intercept !help — return full command reference
     last_line = msg_lower.rstrip().rsplit("\n", 1)[-1].strip()
     if msg_lower in _HELP_COMMANDS or last_line in _HELP_COMMANDS:
@@ -1599,11 +1654,6 @@ async def chat_completions(
         if is_stream:
             return _wrap_json_as_sse(resp)
         return resp
-
-    # Chat commands and the heartbeat work on the serving app's brain,
-    # profile and scheduler, never on a module global.
-    state = request.app.state
-    brain_db = state.brain_db
 
     # Intercept heartbeat messages — run checks in Python instead of LLM
     if heartbeat._is_heartbeat(last_user_msg):
@@ -1644,6 +1694,13 @@ async def chat_completions(
             profile_provider=state.profile_provider,
         )
 
+    # Registered chat commands (commands/): one matcher, one dispatch. This
+    # sits where /todo was evaluated before the registry, so a legacy command
+    # whose text ends in a /todo line (`/task x\n/todo`) keeps precedence.
+    registered = await registry_reply()
+    if registered is not None:
+        return registered
+
     # Intercept !home / !net: answered from live homelab state by
     # deterministic code. Hostnames and entity names are attacker-chosen,
     # so these never reach an LLM.
@@ -1656,26 +1713,19 @@ async def chat_completions(
             profile=getattr(state, "profile", None),
         )
 
-    # Intercept /ledger: money and client aliases, answered by code only.
-    ledger_cmd = chat_commands._extract_ledger_command(last_user_msg)
-    if ledger_cmd is not None:
-        return await chat_commands._dispatch_ledger_command(
-            ledger_cmd,
-            is_stream,
-            brain_db=brain_db,
-            profile=getattr(state, "profile", None),
+    # Earlier /ledger commands are the operator's money, and /todo and /shop
+    # turns were answered by code: drop those user turns from forwarded
+    # history along with their marked replies.
+    def answered_by_code(msg: dict) -> bool:
+        if msg.get("role") != "user":
+            return False
+        text = _get_last_user_message([msg])
+        return (
+            chat_commands._extract_ledger_command(text) is not None
+            or REGISTRY.match(text) is not None
         )
 
-    # Earlier /ledger commands are the operator's money: drop those user
-    # turns from forwarded history along with their [ledger] replies.
-    messages = [
-        msg
-        for msg in messages
-        if not (
-            msg.get("role") == "user"
-            and chat_commands._extract_ledger_command(_get_last_user_message([msg]))
-        )
-    ]
+    messages = [msg for msg in messages if not answered_by_code(msg)]
 
     # Strip poisoned assistant messages from conversation history.
     # Uses both static markers (synthetic responses, tool hallucinations)
@@ -1715,6 +1765,9 @@ async def chat_completions(
     reminder = (
         _ANTI_HALLUCINATION_TOOLS if body.get("tools") else _ANTI_HALLUCINATION_PLAIN
     )
+    if hints := REGISTRY.llm_hints():
+        reminder = f"{reminder}\n{hints}"
+    reminder = f"{reminder}\n{_FILE_ACCESS_HINT}"
     messages.append({"role": "system", "content": reminder})
 
     # Tier routing — explicit !keyword overrides, otherwise race all free tiers

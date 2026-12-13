@@ -343,3 +343,74 @@ def test_partly_reviewed_kev_lists_only_what_is_left_to_check():
 def test_daily_report_uses_the_reviewed_list():
     cfg = replace(CFG, kev_reviewed=frozenset({"CVE-2000-0001", "CVE-2000-0002"}))
     assert "(all reviewed)" in render_report(full_obs(), state(), cfg)
+
+
+# ─── house attention (sensor.house_attention items) ─────────────────
+
+from homelab.models import AttentionItem  # noqa: E402
+
+ATT_CFG = replace(CFG, attention_entity="sensor.house_attention")
+
+
+def _att(state, *items):
+    return ent(
+        "sensor.house_attention",
+        state,
+        "House attention",
+        items=tuple(AttentionItem(t, lvl) for t, lvl in items),
+    )
+
+
+def test_home_lists_attention_items_with_urgency():
+    att = _att("2", ("Fridge door is open", "urgent"), ("Garage is open", "warn"))
+    obs = full_obs(ha=HA + (att,))
+    text = render_home(obs, ATT_CFG)
+    assert "Needs attention: 2 (1 urgent)" in text
+    assert "- Fridge door is open (urgent)" in text
+    assert "- Garage is open" in text
+    assert "Garage is open (warn)" not in text
+
+
+def test_home_says_when_nothing_needs_attention():
+    text = render_home(full_obs(ha=HA + (_att("0"),)), ATT_CFG)
+    assert "Needs attention: nothing" in text
+
+
+def test_attention_outages_are_shown_not_hidden():
+    missing = render_home(full_obs(), ATT_CFG)
+    assert "Needs attention: entity not found" in missing
+    down = render_home(full_obs(ha=HA + (_att("unavailable"),)), ATT_CFG)
+    assert "Needs attention: unavailable" in down
+
+
+def test_attention_is_off_unless_configured():
+    obs = full_obs(ha=HA + (_att("1", ("Garage is open", "warn")),))
+    assert "Needs attention" not in render_home(obs, CFG)
+
+
+def test_attention_text_is_sanitised():
+    obs = full_obs(ha=HA + (_att("1", ("Fridge_*door* `x`", "urgent")),))
+    text = render_home(obs, ATT_CFG)
+    assert "Fridge\\_\\*door\\* \\`x\\`" in text
+
+
+def test_daily_report_carries_attention():
+    obs = full_obs(ha=HA + (_att("1", ("Garage is open", "warn")),))
+    assert "- Garage is open" in render_report(obs, WatchState(), ATT_CFG)
+
+
+def test_attention_unreadable_is_not_nothing():
+    broken = replace(_att("3"), items_ok=False)
+    text = render_home(full_obs(ha=HA + (broken,)), ATT_CFG)
+    assert "Needs attention: nothing" not in text
+    assert "Needs attention: the sensor's item list could not be read" in text
+
+
+def test_attention_says_how_many_items_are_not_shown():
+    att = replace(_att("3", ("Garage is open", "warn")), items_hidden=2)
+    text = render_home(full_obs(ha=HA + (att,)), ATT_CFG)
+    assert "Needs attention: 3" in text and "- and 2 more not shown" in text
+    none_shown = replace(_att("2"), items_hidden=2)
+    text = render_home(full_obs(ha=HA + (none_shown,)), ATT_CFG)
+    assert "Needs attention: nothing" not in text
+    assert "- and 2 more not shown" in text

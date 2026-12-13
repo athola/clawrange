@@ -315,6 +315,9 @@ async def gather_other_channels(
 
 
 def reddit_status(health: SearchHealth) -> SourceStatus:
+    if health.mode == "retired":
+        # Not an outage and nothing to fix: no approved API access.
+        return SourceStatus("Reddit", True, "retired (no API access)")
     # Healthy when something was read, or nothing was even attempted.
     # Skips mean Reddit was not searched, which is not a quiet day.
     ok = health.ok > 0 or (health.requests == 0 and not health.skipped)

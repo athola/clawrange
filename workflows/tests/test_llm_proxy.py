@@ -3795,6 +3795,29 @@ class TestAntiHallucinationTrailer:
         # Regression guard: the old "you have zero tools" wording is gone.
         assert "zero tools" not in content.lower()
 
+    @pytest.mark.parametrize("tools", [False, True])
+    @patch("llm_proxy._background_notify")
+    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    def test_trailer_carries_registry_command_hints(
+        self, mock_call, _mock_bg, client, tools
+    ):
+        """
+        GIVEN "add these todos" sent as chat, not as /todo
+        WHEN it reaches the model
+        THEN the trailer says the model cannot add items and names /todo,
+             so it points the owner at the command instead of faking one
+             (seen live 2026-11-26: it posted "/todo add ..." text itself).
+        """
+        body = {"messages": [{"role": "user", "content": "add these todos: a, b"}]}
+        if tools:
+            body["tools"] = [{"type": "function", "function": {"name": "noop"}}]
+        r = client.post("/v1/chat/completions", json=body, headers=AUTH_HEADER)
+        assert r.status_code == 200
+        content = mock_call.call_args.args[2]["messages"][-1]["content"]
+        assert "/todo" in content and "cannot" in content
+        # TR-024: the model learns where granted files are and how to ask.
+        assert "granted/INDEX.md" in content and "make grant" in content
+
     @patch("llm_proxy._background_notify")
     @patch("llm_proxy._call_provider", side_effect=_all_succeed)
     def test_trailing_message_present_with_tools_demands_openai_format(

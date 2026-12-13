@@ -24,6 +24,9 @@ for arg in "$@"; do
 done
 
 compose_down() {
+  # The Claude connector runs from its own overlay file, so a plain
+  # `docker compose down` would leave it running on the network it removes.
+  docker rm -f msp-connector >/dev/null 2>&1 || true
   if [ "$REMOVE_ALL" = true ]; then
     docker compose down -v --remove-orphans 2>/dev/null || true
   else

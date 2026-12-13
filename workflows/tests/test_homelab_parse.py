@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+import pytest
+
 from homelab.models import Device, EntityState, KevEntry, Monitor
 from homelab.parse import (
     devices_from_census,
@@ -236,6 +238,7 @@ def test_entities_from_states():
         "battery",
         "%",
         datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        items_ok=False,  # no ``items`` attribute, so not an attention sensor
     )
     assert first.domain == "sensor"
     assert entities[1].name == "light.lamp"  # falls back to the id
@@ -339,3 +342,66 @@ def test_has_mac_table():
     assert not has_mac_table("login banner\nwelcome")
     assert not has_mac_table(" #  ADDRESS  STATUS\n 0  192.0.2.1  up\n")
     assert has_mac_table(" #  ADDRESS  MAC-ADDRESS\n")
+
+
+def test_entities_from_states_reads_attention_items():
+    states = [
+        {
+            "entity_id": "sensor.house_attention",
+            "state": "2",
+            "attributes": {
+                "friendly_name": "House attention",
+                "items": [
+                    {"text": "Fridge door is open", "level": "urgent"},
+                    {"id": "garage_open", "text": "Garage is open", "level": "warn"},
+                    {"text": "no level"},
+                    {"text": 5, "level": "info"},
+                    "not a dict",
+                    {"text": "Odd level", "level": "panic"},
+                ],
+            },
+        },
+        {"entity_id": "todo.shop", "state": "1", "attributes": {"items": "a string"}},
+    ]
+    house, todo = entities_from_states(states)
+    assert [(i.text, i.level) for i in house.items] == [
+        ("Fridge door is open", "urgent"),
+        ("Garage is open", "warn"),
+    ]
+    assert todo.items == ()
+
+
+def test_attention_items_are_capped():
+    items = [{"text": f"item {n}", "level": "info"} for n in range(50)]
+    (house,) = entities_from_states(
+        [{"entity_id": "sensor.h", "state": "50", "attributes": {"items": items}}]
+    )
+    assert len(house.items) == 20
+
+
+def _attention(items):
+    (house,) = entities_from_states(
+        [{"entity_id": "sensor.h", "state": "1", "attributes": {"items": items}}]
+    )
+    return house
+
+
+def test_attention_cap_keeps_urgent_items_and_counts_the_rest():
+    items = [{"text": f"i{n}", "level": "info"} for n in range(25)]
+    house = _attention([*items, {"text": "fire", "level": "urgent"}])
+    assert house.items[0].text == "fire" and len(house.items) == 20
+    assert house.items_hidden == 6
+
+
+def test_attention_counts_entries_it_cannot_read():
+    house = _attention([{"text": "ok", "level": "warn"}, {"text": "no level"}, 5])
+    assert house.items_hidden == 2 and house.items_ok
+
+
+@pytest.mark.parametrize("raw", ["a string", {"text": "x"}, 5, None])
+def test_attention_that_is_not_a_list_is_marked_unreadable(raw):
+    assert not _attention(raw).items_ok
+
+
+def test_attention_empty_list_is_readable():
+    assert _attention([]).items_ok

@@ -26,7 +26,8 @@ port 11434 if you run one; the stack does not start it.
 - [OpenRouter API key](https://openrouter.ai/settings/keys) with $10+ balance
 - Optional: a logged-in `claude` CLI and tmux for the `claude-sub`
   tier (`make claude-bridge`), Telegram bot token, Reddit
-  script-app credentials, GitHub PAT: see `.env.example`
+  script-app credentials (Reddit now approves these by hand; without
+  them the Reddit source is retired), GitHub PAT: see `.env.example`
 
 ## Quick Start
 
@@ -102,6 +103,7 @@ before the first start, or the container stops at start.
 | [docs/research-and-marketing.md](docs/research-and-marketing.md) | Running research, the tome bridge, and the marketing generators |
 | [docs/TESTBED_GUIDE.md](docs/TESTBED_GUIDE.md) | A local testbed |
 | [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) | Tailscale and Caddy deployment, upgrades, troubleshooting |
+| [docs/claude-connector.md](docs/claude-connector.md) | Using ClawRange from Claude (claude.ai, Claude Duet, Claude Code) as a custom connector |
 | [docs/tradeoffs.md](docs/tradeoffs.md) | Design decisions and what each gave up |
 | [CLAUDE.md](CLAUDE.md#api-endpoints) | Every HTTP route, and conventions for changing the code |
 | [CHANGELOG.md](CHANGELOG.md) | Changes per release, with upgrade notes first |

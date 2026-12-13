@@ -41,6 +41,33 @@ def _battery_level(entity: EntityState) -> float | None:
         return None
 
 
+def _attention_lines(ha: tuple[EntityState, ...], entity_id: str) -> list[str]:
+    """The house's own "needs attention" list, as HA computed it.
+
+    An outage reads as an outage: a missing or unavailable sensor must never
+    look like "nothing needs attention".
+    """
+    sensor = next((e for e in ha if e.entity_id == entity_id), None)
+    if sensor is None:
+        return ["Needs attention: entity not found"]
+    if sensor.state in UNAVAILABLE_STATES:
+        return [f"Needs attention: {safe_label(sensor.state, 20)}"]
+    if not sensor.items_ok:
+        return ["Needs attention: the sensor's item list could not be read"]
+    total = len(sensor.items) + sensor.items_hidden
+    if not total:
+        return ["Needs attention: nothing"]
+    urgent = sum(1 for i in sensor.items if i.level == "urgent")
+    head = f"Needs attention: {total}"
+    lines = [head + (f" ({urgent} urgent)" if urgent else "")]
+    for item in sensor.items:
+        tag = " (urgent)" if item.level == "urgent" else ""
+        lines.append(f"- {safe_label(item.text, 80)}{tag}")
+    if sensor.items_hidden:
+        lines.append(f"- and {sensor.items_hidden} more not shown")
+    return lines
+
+
 def render_home(obs: Observation, cfg: WatchConfig) -> str:
     lines: list[str] = []
     line = _status_line(obs, "ha")
@@ -87,6 +114,8 @@ def render_home(obs: Observation, cfg: WatchConfig) -> str:
                 f"Updates pending: {len(updates)} "
                 f"({_more(names[:LIST_CAP], len(names))})"
             )
+        if cfg.attention_entity:
+            lines.extend(_attention_lines(obs.ha, cfg.attention_entity))
     line = _status_line(obs, "kuma")
     if line:
         lines.append(line)

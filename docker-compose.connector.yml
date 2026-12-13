@@ -1,0 +1,44 @@
+# ClawRange connector: a remote MCP server so Claude (claude.ai, Claude Duet,
+# the desktop and mobile apps, Claude Code) can use the brain, tasks and
+# research. Overlay on the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.connector.yml up -d
+#   (or `make connector-start`)
+#
+# Binds to 127.0.0.1 only. Publish it with Tailscale Funnel (free) or the
+# droplet's Caddy, never by opening a port. See docs/claude-connector.md.
+
+services:
+  connector:
+    build: ./connector
+    container_name: msp-connector
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:${CONNECTOR_PORT:-8765}:8765"
+    volumes:
+      # Encrypted OAuth client registrations and tokens (FASTMCP_HOME).
+      - ./data/connector:/data
+    tmpfs:
+      - /tmp:size=16M
+    environment:
+      - WORKFLOWS_URL=http://workflows:5678
+      - PROXY_AUTH_TOKEN=${PROXY_AUTH_TOKEN:?Set PROXY_AUTH_TOKEN in .env}
+      - CONNECTOR_PUBLIC_URL=${CONNECTOR_PUBLIC_URL:?Set CONNECTOR_PUBLIC_URL in .env}
+      - CONNECTOR_ALLOWED_GITHUB_LOGINS=${CONNECTOR_ALLOWED_GITHUB_LOGINS:?Set CONNECTOR_ALLOWED_GITHUB_LOGINS in .env}
+      - CONNECTOR_JWT_SIGNING_KEY=${CONNECTOR_JWT_SIGNING_KEY:?Set CONNECTOR_JWT_SIGNING_KEY in .env}
+      - GITHUB_OAUTH_CLIENT_ID=${GITHUB_OAUTH_CLIENT_ID:?Set GITHUB_OAUTH_CLIENT_ID in .env}
+      - GITHUB_OAUTH_CLIENT_SECRET=${GITHUB_OAUTH_CLIENT_SECRET:?Set GITHUB_OAUTH_CLIENT_SECRET in .env}
+    depends_on:
+      workflows:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+          pids: 64
+    networks:
+      - msp-network

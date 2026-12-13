@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -17,7 +18,7 @@ from typing import Any
 import telegram
 from errors import UpstreamError
 
-from . import findings, sources
+from . import findings, sources, todo
 from .actions import PendingActions, authorize
 from .config import HomelabConfig
 from .models import SOURCES, Observation, WatchState
@@ -449,3 +450,102 @@ async def confirm_action(
     except UpstreamError as exc:
         return f"Home Assistant call failed: {safe_label(str(exc), 80)}."
     return f"Done: {safe_label(service)} on {safe_label(entity_id)}."
+
+
+# ─── /todo and /shop ────────────────────────────────────────────────
+
+TODO_NOT_CONFIGURED = (
+    "To-do lists are not configured (todo_lists in the homelab local_file)."
+)
+
+
+async def add_todo(cfg: HomelabConfig, word: str, text: str) -> str:
+    """Add one chat message's item(s) to the list named by ``word``."""
+    lists = dict(cfg.todo_lists)
+    if "ha" not in cfg.configured or word not in lists:
+        return TODO_NOT_CONFIGURED
+    label = todo.LIST_LABELS[word]
+    raw_items, skipped = todo.split_items_counted(word, text)
+    cleaned = [todo.clean_item(raw) for raw in raw_items]
+    items = [item for item in cleaned if item is not None]
+    if skipped and not cleaned:
+        return "Nothing to add: every line was a ticked item or a code fence."
+    if len(cleaned) > todo.ITEMS_MAX:
+        return f"At most {todo.ITEMS_MAX} items per message; nothing was added."
+    if not items or len(items) != len(cleaned):
+        return f"Each item needs 1 to {todo.ITEM_MAX} characters; nothing was added."
+    reply = await _send_items(cfg, lists[word], label, items)
+    if skipped:
+        noun = "line" if skipped == 1 else "lines"
+        reply += f"\nSkipped {skipped} ticked or code-fence {noun}."
+    return reply
+
+
+async def _send_items(
+    cfg: HomelabConfig, entity_id: str, label: str, items: list[str]
+) -> str:
+    """Add ``items`` to one list and say what Home Assistant really kept."""
+    # Count what the list already holds, so an item that was there before
+    # and gained no new entry is not reported as added. Best effort: an
+    # unreadable list here only means the check below counts from zero.
+    try:
+        before = Counter(await sources.fetch_todo_items(cfg, entity_id))
+    except UpstreamError:
+        before = Counter()
+    for n, item in enumerate(items):
+        try:
+            await sources.add_todo_item(cfg, entity_id, item)
+        except UpstreamError as exc:
+            done = f" Added: {_named(items[:n])}." if n else ""
+            return (
+                f"Adding to {label} failed: {safe_label(str(exc), 80)}.{done}"
+                f" Not added: {_named(items[n:])}."
+            )
+    # HA answers 200 even when it changed nothing (an unknown entity, say),
+    # so read the list back before claiming anything.
+    try:
+        after = Counter(await sources.fetch_todo_items(cfg, entity_id))
+    except UpstreamError as exc:
+        return (
+            f"Sent to {label}: {_named(items)}. Could not confirm it was saved "
+            f"({safe_label(str(exc), 60)})."
+        )
+    # Each item counts as kept only if the list gained an entry for it.
+    gained = after - before
+    kept: list[str] = []
+    missing: list[str] = []
+    for item in items:
+        if gained[item] > 0:
+            gained[item] -= 1
+            kept.append(item)
+        else:
+            missing.append(item)
+    if not missing:
+        return f"Added to {label}: {_named(items)}"
+    head = f"Added to {label}: {_named(kept)}\n" if kept else ""
+    return (
+        f"{head}Not on the list: {_named(missing)}. Home Assistant accepted the "
+        f"request but does not show it; check {label} before you resend."
+    )
+
+
+def _named(items: list[str]) -> str:
+    return "; ".join(safe_label(i, 80) for i in items)
+
+
+async def list_todos(cfg: HomelabConfig, word: str = "") -> str:
+    """Open items on one list, or on every configured list when ``word`` is ""."""
+    lists = dict(cfg.todo_lists)
+    if "ha" not in cfg.configured or not lists or (word and word not in lists):
+        return TODO_NOT_CONFIGURED
+    words = [word] if word else [w for w in todo.LIST_LABELS if w in lists]
+    parts = []
+    for w in words:
+        label = todo.LIST_LABELS[w]
+        try:
+            items = await sources.fetch_todo_items(cfg, lists[w])
+        except UpstreamError as exc:
+            parts.append(f"{label}: could not read ({safe_label(str(exc), 60)}).")
+            continue
+        parts.append(todo.render_items(label, items))
+    return "\n\n".join(parts)

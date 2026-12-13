@@ -73,9 +73,9 @@ RESPONSE=$(docker exec msp-openclaw runuser -u node -- openclaw agent --agent ma
 
 AGENT_TEXT=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('result',{}).get('payloads',[{}])[0].get('text',''))" 2>/dev/null) || AGENT_TEXT=""
 echo "  Response: $(echo "$AGENT_TEXT" | head -c 200)"
-if echo "$AGENT_TEXT" | grep -qi "PONG"; then
+if grep -qi "PONG" <<<"$AGENT_TEXT"; then
   pass
-elif echo "$AGENT_TEXT" | grep -qi "billing\|credits\|balance\|insufficient"; then
+elif grep -qi "billing\|credits\|balance\|insufficient" <<<"$AGENT_TEXT"; then
   echo "  OpenRouter balance empty — agent works but LLM call failed."
   echo "  Top up at: https://openrouter.ai/settings/credits"
   skip
@@ -94,7 +94,7 @@ RESPONSE=$(curl -sf --connect-timeout 5 --max-time 15 -X POST "http://localhost:
   -d '{"message": "ping", "source": "openclaw-test"}' 2>/dev/null) || RESPONSE=""
 
 echo "  Response: $(echo "$RESPONSE" | head -c 200)"
-if echo "$RESPONSE" | grep -qi "received"; then
+if grep -qi "received" <<<"$RESPONSE"; then
   pass
 else
   fail
@@ -122,7 +122,7 @@ else
   GET_RESPONSE=$(curl -sf --connect-timeout 5 --max-time 10 -H @"$WF_AUTH_HEADER" "http://localhost:${WORKFLOWS_PORT}/task/${TASK_ID}" 2>/dev/null) || GET_RESPONSE=""
   echo "  Read response: $(echo "$GET_RESPONSE" | head -c 160)"
   curl -sf --connect-timeout 5 --max-time 10 -X DELETE -H @"$WF_AUTH_HEADER" "http://localhost:${WORKFLOWS_PORT}/task/${TASK_ID}" >/dev/null 2>&1 || true
-  if echo "$GET_RESPONSE" | grep -qF "$TASK_DESC"; then
+  if grep -qF "$TASK_DESC" <<<"$GET_RESPONSE"; then
     pass
   else
     fail
@@ -139,7 +139,7 @@ echo "Test 5 — Tier and Balance Probe"
 RESPONSE=$(curl -sf --connect-timeout 5 --max-time 15 "http://localhost:${WORKFLOWS_PORT}/tier" 2>/dev/null) || RESPONSE=""
 
 echo "  Response: $(echo "$RESPONSE" | head -c 200)"
-if echo "$RESPONSE" | grep -qiE '"tiers"|"balance"|"current_tier"'; then
+if grep -qiE '"tiers"|"balance"|"current_tier"' <<<"$RESPONSE"; then
   pass
 else
   fail
@@ -177,7 +177,7 @@ else
     }' 2>&1) || RESPONSE=""
 
   echo "  Response: $(echo "$RESPONSE" | head -c 200)"
-  if echo "$RESPONSE" | grep -qiE "postgres|index|query|vacuum|planner"; then
+  if grep -qiE "postgres|index|query|vacuum|planner" <<<"$RESPONSE"; then
     pass
   else
     fail

@@ -104,6 +104,53 @@ def test_buried_command_executes_nothing(rig):
     assert store.list_recent(rig.brain_db, limit=5) == []
 
 
+def test_ledger_line_pasted_under_todo_is_never_a_todo_item(rig, monkeypatch):
+    """/todo takes pasted lines as items; money must not reach Home Assistant."""
+    from homelab import service
+
+    added = []
+
+    async def fake_add(*args, **kwargs):
+        added.append((args, kwargs))
+        return "added"
+
+    for name in [n for n in dir(service) if n.startswith("add_todo")]:
+        monkeypatch.setattr(service, name, fake_add)
+    out = rig.say("/todo\n/ledger add 450 income secretclient")
+    assert "nothing was recorded" in out
+    assert added == []
+
+
+# Every break str.splitlines() honours except "\n" and "\r\n": Telegram
+# and other clients can render these as new lines, so the text after one is
+# a pasted line, never part of the entry.
+_OTHER_BREAKS = [
+    "\r",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+]
+
+
+@pytest.mark.parametrize("brk", _OTHER_BREAKS)
+def test_a_ledger_line_over_a_paste_records_nothing(rig, brk):
+    out = rig.say(f"/ledger add 450 income acme{brk}/todo milk{brk}eggs")
+    assert "nothing was recorded" in out
+    assert store.list_recent(rig.brain_db, limit=5) == []
+
+
+@pytest.mark.parametrize("brk", _OTHER_BREAKS)
+def test_a_ledger_line_under_todo_records_nothing(rig, brk):
+    out = rig.say(f"/todo milk{brk}/ledger add 450 income acme")
+    assert "nothing was recorded" in out
+    assert store.list_recent(rig.brain_db, limit=5) == []
+
+
 def test_metadata_envelope_is_accepted(rig):
     msg = (
         'Conversation info (untrusted metadata):\n```json\n{"chat": 1}\n```\n\n'
@@ -207,3 +254,90 @@ def test_words_after_the_alias_are_the_note(rig):
     row = store.get(rig.brain_db, 1)
     assert row["category"] is None
     assert row["note"] == "first invoice"
+
+
+# ─── a /ledger line anywhere in a message (B3, #57) ─────────────────
+
+LINE = "/ledger add 450 income secretclient"
+BURIED = [
+    f"{LINE}\nbread",
+    f"hello\n{LINE}\nbread",
+    f"/todo milk\n{LINE}\nbread",
+    f"/todo milk\n- {LINE}\nbread",
+    f"/todo\n[ ] {LINE}\nbread",
+    f"/todo\n\u200b1. {LINE}\r\nbread",
+    f"> {LINE}\nwhat is this?",
+    f"/task look at this\n{LINE}",
+    f"{LINE}\nhelp",
+]
+
+
+@pytest.fixture()
+def no_homelab_writes(monkeypatch):
+    from homelab import service
+
+    added = []
+
+    async def fake_add(*args, **kwargs):
+        added.append(args)
+        return "added"
+
+    monkeypatch.setattr(service, "add_todo", fake_add)
+    return added
+
+
+@pytest.mark.parametrize("msg", BURIED)
+def test_a_ledger_line_anywhere_is_refused_and_kept_private(
+    rig, msg, no_homelab_writes, capsys, caplog
+):
+    assert "own message" in rig.say(msg)
+    assert store.list_recent(rig.brain_db, limit=5) == []
+    assert no_homelab_writes == []
+    assert rig.brain_db.list_tasks() == []
+    out = capsys.readouterr()
+    logged = out.out + out.err + caplog.text
+    assert "secretclient" not in logged and "450" not in logged
+
+
+@pytest.mark.parametrize("msg", [*BURIED, f"/todo milk; {LINE}"])
+def test_a_ledger_line_in_history_never_goes_upstream(rig, msg, monkeypatch):
+    body = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+    caller = AsyncMock(
+        return_value=httpx.Response(200, content=json.dumps(body).encode())
+    )
+    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
+    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    messages = [
+        {"role": "user", "content": msg},
+        {"role": "user", "content": "what's the weather?"},
+    ]
+    resp = rig.client.post(
+        "/v1/chat/completions", json={"messages": messages}, headers=AUTH
+    )
+    assert resp.status_code == 200
+    sent = json.dumps(caller.call_args.args[2]["messages"])
+    assert "secretclient" not in sent and "weather" in sent
+
+
+def test_an_inline_ledger_command_is_never_a_todo_item(rig, no_homelab_writes, capsys):
+    assert "nothing was added" in rig.raw(f"/todo milk; {LINE}").lower()
+    assert no_homelab_writes == []
+    assert "secretclient" not in capsys.readouterr().out
+
+
+def test_asking_about_the_ledger_still_reaches_the_model():
+    assert chat_commands._extract_ledger_command("how does /ledger work?") is None
+    assert chat_commands._extract_ledger_command("see /ledger\nthanks") is None
+
+
+@pytest.mark.parametrize("gap", ["\u00a0", "\u202f", "\u200b ", "\u3000", ": "])
+@pytest.mark.parametrize("head", ["", "/todo milk\n- "])
+def test_odd_spaces_do_not_hide_a_ledger_line(rig, gap, head, no_homelab_writes):
+    text = f"{head}/ledger{gap}add 450 income secretclient\nbread"
+    assert "own message" in rig.say(text)
+    assert no_homelab_writes == []
+
+
+def test_an_invisible_character_inside_the_word_does_not_hide_it():
+    assert chat_commands._extract_ledger_command("/led\u200bger add 450 income x")

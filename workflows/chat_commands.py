@@ -30,8 +30,9 @@ import research_router
 import telegram
 import tenant_profile
 from brain_db import TaskStatus, project_list
+from commands import REGISTRY, leading_command
 from errors import UpstreamError
-from homelab import HOMELAB_REPLY_MARKER
+from homelab import HOMELAB_NOT_CONFIGURED, HOMELAB_REPLY_MARKER
 from homelab import report as homelab_report
 from homelab import service as homelab_service
 from homelab.config import HomelabConfig
@@ -162,7 +163,7 @@ MARKETING
 
   /marketing                     Queue Reddit + GitHub scan tasks for every
                                  tracked project (runs morning_scan)"""
-    return llm_proxy._synthetic_response(text)
+    return llm_proxy._synthetic_response(text + "\n\n" + REGISTRY.help_text())
 
 
 # ─── !task Command ──────────────────────────────────────────────
@@ -412,6 +413,8 @@ async def _handle_scan_command(subcmd: str, args: str, *, brain_db) -> str:
             brain_db, subreddits, project_slug
         )
 
+        if reddit_search.retired():
+            return reddit_search.RETIRED_REASON
         try:
             results: list = await reddit_search.search_subreddits(
                 topic, subreddits, since=since, limit_per_sub=10
@@ -869,7 +872,7 @@ async def _dispatch_persona_command(
 
 # ─── !home / !net Commands ──────────────────────────────────────
 
-HOME_NOT_CONFIGURED = "Homelab watch is not configured."
+HOME_NOT_CONFIGURED = HOMELAB_NOT_CONFIGURED
 HOME_DO_USAGE = "Usage: /home do <domain.service> <entity_id>"
 HOME_CONFIRM_USAGE = "Usage: /home confirm <6-digit code>"
 HOME_OWN_MESSAGE = (
@@ -972,17 +975,21 @@ async def _dispatch_home_command(
 
 # The whole stripped message, ASCII, one line: a /ledger line quoted or
 # buried in longer text (a paste, a forward) must never record money.
-_LEDGER_RE = re.compile(r"[!/]ledger(?:[ \t]+([^\n]*))?", re.IGNORECASE | re.ASCII)
+_LEDGER_RE = re.compile(r"[!/]ledger(?:[ \t]+(\S[^\n]*))?", re.IGNORECASE | re.ASCII)
 
 
 def _extract_ledger_command(msg: str) -> tuple[str, str] | None:
-    """("run", args) for a whole-message /ledger, ("usage", text) when it
-    sits on the last line of a longer message, else None."""
+    """("run", args) for a whole-message /ledger, ("usage", text) when one
+    leads any line of a longer message (bullets and quote marks ignored),
+    else None. The proxy also uses this to keep those turns from the LLM."""
     text = msg.strip()
-    if m := _LEDGER_RE.fullmatch(text):
+    # One line by str.splitlines(), not just no "\n": "\r", U+2028 and the
+    # other breaks clients render as new lines would otherwise carry a
+    # pasted list into the entry's note.
+    lines = text.splitlines()
+    if len(lines) == 1 and (m := _LEDGER_RE.fullmatch(text)):
         return ("run", (m.group(1) or "").strip())
-    last_line = text.rsplit("\n", 1)[-1].strip()
-    if last_line != text and _LEDGER_RE.fullmatch(last_line):
+    if any(leading_command(line) == "ledger" for line in text.splitlines()):
         return ("usage", ledger_service.OWN_MESSAGE)
     return None
 

@@ -1,0 +1,7 @@
+# Top-level pins for the connector image. Kept apart from
+# workflows/requirements.txt (the uv export of uv.lock) so the workflows
+# container stays at its 128 MB cap. Edit here, then run
+# `make connector-lock` to rewrite requirements.txt with every indirect
+# dependency pinned and hashed.
+fastmcp==4.2.9
+httpx==0.28.1

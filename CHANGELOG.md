@@ -16,6 +16,69 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   Set `CLAUDE_BRIDGE_TOKEN` in `.env` (and drop `ZAI_API_KEY`), run the
   bridge, then restart the stack. The `!zai`/`!glm` hints no longer
   route; use `!sub`.
+- **OpenClaw no longer sees your home directory.** The read-only
+  `/mnt/host-home` mount is gone. Grant single files with
+  `make grant P=<path>` instead.
+- **The `max` agent gains the `read` tool**, limited to its workspace, so
+  it can open granted files. Move `read` back to its deny list in
+  `openclaw/config/openclaw.json` if you do not want that.
+- **Upgrade before adding `todo_lists`** to `config/homelab/ha-local.yaml`.
+  An older build does not know the key and drops the whole file, your
+  `ignore_entities` and `actions` included.
+- **Reddit without credentials is retired.** With no `REDDIT_*`
+  credentials nothing calls Reddit any more: reports show it as
+  retired, not as an outage, `morning_scan` queues GitHub tasks only,
+  `/research` drops `discourse` from its defaults and `POST /scan/reddit`
+  returns 503. Reddit stopped issuing self-service keys and is ending
+  keyless access. Set `REDDIT_PUBLIC_FALLBACK=1` to keep the old keyless
+  path while it lasts.
+
+### Added
+
+- **Homelab: the house's own "needs attention" list.** Set
+  `attention_entity` in `config/homelab/ha-local.yaml` to an HA sensor
+  whose `items` attribute lists `{text, level}` items. `/home` and the
+  daily report then show them, with urgent items marked. They are
+  report-only, and a missing or unavailable sensor reads as an outage.
+- **Claude connector.** A remote MCP server lets claude.ai, Claude Duet,
+  the mobile apps and Claude Code search the brain, queue tasks and run
+  research, behind GitHub sign-in and a login allowlist. It is off until
+  `make connector-start`; see `docs/claude-connector.md`.
+- **`/todo` and `/shop`** add to and list Home Assistant to-do lists from
+  Telegram, one item or a pasted list. Set `todo_lists` in
+  `config/homelab/ha-local.yaml`.
+- **Paper sleeves.** A profile's `paper` block records simulated trades for
+  pre-registered rules in an append-only, hash-chained table. Nothing is
+  ever traded. ETF sleeves need `TIINGO_API_KEY`.
+- **`make grant`, `make grants` and `make revoke`** control which single
+  files OpenClaw may read. Likely secrets are refused without `FORCE=1`.
+- **`flasharb/`**, a flash-loan arbitrage contract. It lands a trade only
+  when the proceeds repay the loan, its fee and the caller's `minProfit`.
+  It has had an internal review only: read `flasharb/AUDIT.md` before
+  deploying.
+
+### Fixed
+
+- A message with a `/ledger` line in it no longer reaches the LLM or the
+  logs when other text follows (#57).
+- A `/ledger` line followed by a list pasted with a line break other than
+  a newline (a carriage return or U+2028, which clients show as new lines)
+  no longer records an entry with the list as its note.
+- The research, income review and content-idea schedules record their
+  outcome, and a schedule with no registered generator is flagged.
+- `/todo` and `/shop` no longer report an item that was already on the
+  list as added when Home Assistant kept no new entry, and the reply says
+  how many ticked or code-fence lines it skipped.
+- A `/ledger` or `/home confirm` line pasted under `/todo` after a U+2028,
+  NEL or other line break is now caught, like one after a newline.
+- `make stop-prod` also removes the Claude connector, which `down` left
+  running on the network it removes.
+
+### Security
+
+- The connector image installs a hash-checked lock of every package,
+  indirect ones included (`connector/requirements.in`, re-pinned with
+  `make connector-lock`). The connector tests run at pre-push too.
 
 ## [0.2.0] - 2026-11-21
 

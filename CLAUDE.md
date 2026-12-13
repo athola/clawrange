@@ -12,6 +12,7 @@ Tailscale and Caddy gateway.
 
 - `docker-compose.yml`: OpenClaw and workflows orchestration
 - `docker-compose.prod.yml`: production overrides (Tailscale binding)
+- `docker-compose.connector.yml`: the optional Claude connector container
 - `openclaw/`: assistant config: `soul.md` (persona) and `soul-ops.md`
   (ops agent), both rendered and gitignored (`make persona PROFILE=<name>`;
   ops comes from `soul-ops.template.md` plus the profile's `assistant.ops`
@@ -73,6 +74,10 @@ Tailscale and Caddy gateway.
   - `chat_commands.py`: `/tier`, `!help`, `!task`, `!home`, `!net`, `!persona` (alias
     `!learn`), `/ledger`, `/sched`, `/scan` and `/projects` chat commands
     handled inside the proxy
+  - `commands/`: the chat command registry (TR-027), where new commands go.
+    `registry.py` has the one matching rule, dispatch, help, history
+    markers and menu; `todo.py` is `/todo`, `/todos` and `/shop`.
+    `/ledger` is checked before it
   - `heartbeat.py`: heartbeat interceptor (`_handle_heartbeat`, task
     selection and settling, stale-active reaping, proactive scan, thinking
     prompts, soul.md loading) plus the heartbeat-only helpers and state
@@ -91,7 +96,10 @@ Tailscale and Caddy gateway.
   - `scheduler.py`, `generators.py`: APScheduler jobs and generators
   - `watchdog.py`: heartbeat watchdog — alerts Telegram directly when
     OpenClaw heartbeats stall during active hours
-  - `reddit_search.py`, `github_search.py`: marketing scanners
+  - `reddit_search.py`, `github_search.py`: marketing scanners. Reddit
+    without all four `REDDIT_*` credentials is retired (`retired()`):
+    no request, reported as retired, never as an outage;
+    `REDDIT_PUBLIC_FALLBACK=1` restores the keyless path (TR-028)
   - `telegram.py`: Telegram delivery
   - `tenant_profile.py`: declarative profile loader/validator/env-resolver
   - `persona.py`: render `soul.md` and `identity.md` from a profile's
@@ -127,11 +135,33 @@ Tailscale and Caddy gateway.
     replies and earlier `/ledger` user turns from forwarded history. The
     weekly `income_review` is gated on new entries in code and gets
     per-book totals only
+  - `paper/`: paper-trading sleeves (TR-023), never trades. Pure core
+    (`models`: the `paper` block, rule hash, canonical JSON; `rules`:
+    `sma_trend`, `dual_momentum`, weekly bars; `fills`: rebalance,
+    distributions, marks; `replay`: bars plus stored events to the next
+    events) and shell (`sources`: Kraken public OHLC and Tiingo EOD,
+    `TIINGO_API_KEY` as a header only; `store`: `paper_events`, append-only
+    by triggers with its own hash chain; `service`: the daily
+    `paper_sleeves` run and review lines). A sleeve's rule is registered by
+    hash: any edit starts a new track. Each sleeve has a `-bh` benchmark
+    track. Fills land at the next bar's raw open. The weekly review gets
+    per-track aggregates only, and paper events never count as ledger
+    activity
   - `tests/`: pytest suite (app, brain, llm_proxy, marketing, telegram,
     profile, persona, persona_api, persona_learning, connectors, crm,
     crm_api, lifespan)
 - `deerflow/`: DeerFlow research agent config (optional, OpenRouter)
-- `scripts/`: POSIX shell scripts for lifecycle and testing
+- `connector/`: the Claude connector (TR-026), a FastMCP server and the only
+  public route into the stack: GitHub OAuth, then
+  `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
+  with the proxy token and exposes no deletes, homelab actions, persona
+  approvals or schedule edits. See `docs/claude-connector.md`
+- `flasharb/`: Foundry project for a flash-loan arbitrage contract. Internal
+  review only: read `flasharb/AUDIT.md` before deploying. `flasharb/lib` is
+  git submodules
+- `scripts/`: Bash scripts for lifecycle and testing. `grant.sh` copies one
+  file into `data/openclaw-grants`, the only host files OpenClaw can read
+  (TR-024)
 - `tests/`: Python validation suite (`validate_stack.py`)
 - `docs/`: testbed and deployment guides, the multi-tenant, homelab
   (`homelab-guide.md`) and research/marketing operator guides,
@@ -187,6 +217,10 @@ make retrieval-eval-brain # same matrix on the real brain (label queries first)
 make health           # quick curl health checks
 make claude-bridge    # host bridge for the claude-sub tier (or the systemd unit, docs/DEPLOYMENT_GUIDE.md)
 make logs             # tail docker logs
+make connector-start  # Claude connector (connector-stop, connector-logs, connector-test)
+make grant P=<path>   # let OpenClaw read one file (make grants, make revoke NAME=<name>)
+make test-todo-live   # live /todo and /shop round trip against Home Assistant
+make arb-test         # all flasharb tests (fork tests skip without MAINNET_RPC_URL)
 
 # Python quality — uv-managed (ruff + mypy + pytest via pyproject.toml/uv.lock)
 make lint             # ShellCheck + ruff + mypy (mirrors the pre-commit gate)
@@ -244,14 +278,15 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET/POST/PATCH/DELETE /sched` and `/sched/{id}`, `POST /sched/{id}/run`
   (returns `{status: ok|delivery_failed|error, schedule_id, last_status}`)
 - `POST /scan/reddit`, `POST /scan/github`, `POST /scan/web`: a scan whose
-  upstream failed returns 502 with the reason, never an empty 200
+  upstream failed returns 502 with the reason, never an empty 200; a
+  retired Reddit returns 503 with the reason
 
 **Research orchestrator**
 - `POST /research`: multi-source research across up to 5 channels
   (`discourse` Reddit, `code` GitHub, `discourse_web` OpenRouter
   `:online` web search, `academic` arXiv and Semantic Scholar, `triz`
   cross-domain); a request without `channels` runs `discourse`, `code`
-  and `discourse_web`. Dedup, ranking, triangulation, and confidence
+  and `discourse_web` (`discourse` left out while Reddit is retired). Dedup, ranking, triangulation, and confidence
   flags. Persists a session and returns `session_id`. Partial channel
   failures land in `errors`; when every channel fails it returns 502.
 - `GET /research/sessions`: list recent sessions, newest first
@@ -354,6 +389,12 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   `/ledger verify`, each as its own message. Use client aliases, never
   real names.
 
+**Paper sleeves (no routes, mounted when the profile defines `paper`)**
+- The `paper_sleeves` schedule (daily 06:30, `catch_up`) advances every
+  sleeve to its newest completed weekly bar. Silent on success; at most
+  one Telegram line a day on failure. `TIINGO_API_KEY` unset means the
+  ETF sleeve reports `not configured` and the crypto sleeve still runs.
+
 **Canary**
 - `POST /webhook/test`: echo payload back
 
@@ -378,6 +419,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 
 - New workflow endpoints go in `workflows/app.py` (or a new module
   registered with `app.include_router`).
+- New chat commands go in `workflows/commands/` as a module imported by
+  `commands/__init__.py`, plus a `customCommands` entry in `openclaw.json`
+  (a test compares the two). Do not add them to `chat_commands.py`.
 - New scheduled generators go in `workflows/generators.py` and must be
   added to the `GENERATORS` registry.
 - New connector kinds go in `workflows/connectors/` and must be registered

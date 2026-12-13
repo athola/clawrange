@@ -52,6 +52,17 @@ class Census:
     part_errors: Mapping[str, str] = field(default_factory=dict)
 
 
+ATTENTION_LEVELS = ("urgent", "warn", "info")
+
+
+@dataclass(frozen=True)
+class AttentionItem:
+    """One "needs attention" item from an HA sensor's ``items`` attribute."""
+
+    text: str
+    level: str  # one of ATTENTION_LEVELS
+
+
 @dataclass(frozen=True)
 class EntityState:
     entity_id: str
@@ -60,6 +71,10 @@ class EntityState:
     device_class: str | None = None
     unit: str | None = None
     last_changed: datetime | None = None
+    # Well-formed ``items`` attribute ({text, level} dicts), else empty.
+    items: tuple[AttentionItem, ...] = ()
+    items_ok: bool = True  # False: there is no readable ``items`` list
+    items_hidden: int = 0  # entries over the cap or malformed
 
     @property
     def domain(self) -> str:
@@ -103,6 +118,9 @@ class WatchConfig:
     # KEV entries the operator has checked against the running RouterOS:
     # listed by count only, never alerted.
     kev_reviewed: frozenset[str] = frozenset()
+    # HA sensor whose ``items`` attribute lists what needs attention
+    # (operator-private: set in local_file). "" = not shown.
+    attention_entity: str = ""
 
 
 @dataclass(frozen=True)

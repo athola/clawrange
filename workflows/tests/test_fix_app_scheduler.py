@@ -119,6 +119,29 @@ class TestInitScheduler:
         finally:
             s.shutdown(wait=False)
 
+    async def test_unregistered_schedule_reports_degraded(self, db, fresh_state):
+        # A row whose kind this build lacks (code rolled back past it) must
+        # show up in /healthz instead of silently never firing.
+        db.upsert_schedule("gone", "Gone", "no_such_kind", "*/5 * * * *")
+        db.upsert_schedule("s1", "S", "morning_scan", "0 9 * * *")
+        s = sch.init_scheduler(db)
+        try:
+            state = sch.scheduler_state()
+            assert state["status"] == "degraded"
+            assert any("schedule gone" in e for e in state["errors"])
+            assert s.get_job("marketing_s1") is not None
+        finally:
+            s.shutdown(wait=False)
+
+    async def test_paused_unknown_kind_is_not_an_error(self, db, fresh_state):
+        db.upsert_schedule("gone", "Gone", "no_such_kind", "*/5 * * * *")
+        db.set_schedule_paused("gone", True)
+        s = sch.init_scheduler(db)
+        try:
+            assert sch.scheduler_state()["status"] == "running"
+        finally:
+            s.shutdown(wait=False)
+
     async def test_start_failure_reports_failed(self, db, monkeypatch, fresh_state):
         def no_start(self, *a, **k):
             raise RuntimeError("no event loop")

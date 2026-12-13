@@ -47,7 +47,7 @@ MODEL="llama3.2:3b"
 echo ""
 echo "Checking for model: ${MODEL}"
 
-if ollama list 2>/dev/null | grep -q "llama3.2:3b"; then
+if grep -q "llama3.2:3b" < <(ollama list 2>/dev/null); then
   echo "Model ${MODEL} is already pulled."
 else
   echo "Pulling ${MODEL} (this may take a few minutes on first run)..."

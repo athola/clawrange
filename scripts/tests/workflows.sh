@@ -44,7 +44,7 @@ RESPONSE=$(curl -sf --connect-timeout 5 --max-time 15 -X POST "${BASE}/webhook/t
   -H "Content-Type: application/json" \
   -d '{"message": "ping", "source": "test-script"}' 2>/dev/null) || RESPONSE=""
 
-if echo "$RESPONSE" | grep -qi "received"; then
+if grep -qi "received" <<<"$RESPONSE"; then
   pass "Test webhook responded"
   echo "  Response: $(echo "$RESPONSE" | head -c 200)"
 else
@@ -68,7 +68,7 @@ else
     -H @"$WF_AUTH_HEADER" \
     -H "Content-Type: application/json" \
     -d '{"template": "lead_lookup", "params": {"q": "@"}}' 2>/dev/null) || RESPONSE=""
-  if echo "$RESPONSE" | grep -q '"rows"'; then
+  if grep -q '"rows"' <<<"$RESPONSE"; then
     pass "lead_lookup answered"
   else
     fail "lead_lookup did not return rows"
@@ -85,7 +85,7 @@ else
     -H @"$WF_AUTH_HEADER" \
     -H "Content-Type: application/json" \
     -d '{"template": "new_leads_count", "params": {}}' 2>/dev/null) || RESPONSE=""
-  if echo "$RESPONSE" | grep -q '"rows"'; then
+  if grep -q '"rows"' <<<"$RESPONSE"; then
     pass "new_leads_count answered"
   else
     fail "new_leads_count did not return rows"

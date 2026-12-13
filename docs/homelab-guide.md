@@ -209,10 +209,15 @@ checkout.
    recreate workflows once (`docker compose up -d --no-deps workflows`).
    After that the watch and the chat commands re-read the file on every
    use. The file may hold only `ignore_entities` and `actions`, which are
-   added to the profile's lists and checked by the same rules, and
-   `kev_reviewed`, a list of CVE ids you have checked against the running
+   added to the profile's lists and checked by the same rules,
+   `todo_lists` (step 8), and `kev_reviewed`, a list of CVE ids you have checked against the running
    RouterOS (they are counted, not listed, and never alert; re-check them
-   after a downgrade):
+   after a downgrade), and `attention_entity`, an HA sensor whose `items`
+   attribute is a list of `{text, level}` items (`level` is `urgent`,
+   `warn` or `info`). `/home` and the daily report then list those items
+   under "Needs attention". Nothing alerts on them, because HA already
+   notifies about its own urgent items. A missing or unavailable sensor
+   shows as an outage, never as "nothing":
 
    ```yaml
    ignore_entities:
@@ -226,6 +231,7 @@ checkout.
        entities: ["light.*"]
    kev_reviewed:
      - CVE-2018-14847                # fixed in 6.42.1
+   attention_entity: sensor.<attention_sensor>   # optional
    ```
 
    If the file is missing or invalid, the whole file is ignored (none of its
@@ -236,6 +242,39 @@ checkout.
    Send `/home do light.turn_on light.<entity_id>`. A code arrives as its own
    message. Reply `/home confirm <code>` within 120 s. With a non-admin HA
    user, try one allowed action once to confirm HA permits the call.
+
+8. **Optional: add to-do items from Telegram.** Map the two fixed chat words
+   to HA `todo.*` entities in `ha-local.yaml`:
+
+   ```yaml
+   todo_lists:
+     todo: todo.<your_todo_list>     # e.g. a Local To-do list named "Todo"
+     shop: todo.shopping_list        # the Shopping list integration
+   ```
+
+   Only the words `todo` and `shop` are accepted, and each value must be one
+   `todo.*` entity id. Upgrade clawrange before you add the key: an older
+   build rejects the unknown key and drops the whole file, including
+   `ignore_entities`. Then send:
+
+   - `/todo <text>` or `/shop <text>`: adds to that list. No code is
+     needed, because it only appends text that anyone can delete in HA. Like
+     `/home do`, it must be the whole message.
+   - Several items at once: `;` separates items on both lists, and `,` does
+     so on `/shop` only (`/shop salt, pepper mix` adds two). Each line pasted
+     below the command is an item too. Bullets and empty `[ ]` boxes are
+     removed. Ticked items (`[x]`) and code-fence lines (```` ``` ````) are
+     skipped, and the reply says how many. The limit is 15 items per message.
+   - A pasted list that holds another command, such as a `/ledger` or
+     `/home confirm` line, is refused as a whole and adds nothing.
+   - The reply comes from reading the list back, so it names any item that
+     HA accepted but does not show.
+   - `/todo` (or `/todos`): the open items on both lists. `/shop` shows the
+     Shopping list only.
+
+   The non-admin HA user can call `todo.add_item` and `todo.get_items`
+   without extra permissions. Item text is escaped in every reply. Neither
+   your `/todo` and `/shop` messages nor the replies are sent to the LLM.
 
 ## Rollback
 
