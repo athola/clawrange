@@ -51,7 +51,10 @@ start-prod-full: ## Start full stack (prod mode) including DeerFlow
 	@docker compose $(PROD_COMPOSE) up -d --build
 	@./scripts/start.sh --with-deerflow --skip-core
 
-stop-prod: ## Stop production stack
+stop-prod: ## Stop production stack, the Claude connector included
+	@# The connector runs from its own overlay file, so `down` alone would
+	@# leave it running on the network it removes (scripts/stop.sh does the same).
+	@docker rm -f msp-connector >/dev/null 2>&1 || true
 	@docker compose $(PROD_COMPOSE) down
 
 reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)

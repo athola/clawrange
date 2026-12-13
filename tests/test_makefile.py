@@ -129,3 +129,43 @@ def test_arb_test_says_how_to_install_forge(tmp_path):
     )
     assert proc.returncode != 0
     assert "getfoundry.sh" in proc.stderr
+
+
+def _fake_docker(tmp_path, running: str) -> tuple[dict[str, str], str]:
+    """A PATH whose docker logs each call and reports msp-workflows state."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "docker.log"
+    for tool in ("sh", "make", "grep", "mkdir", "cat"):
+        found = shutil.which(tool)
+        assert found
+        (bin_dir / tool).symlink_to(found)
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in inspect) echo {running} ;; esac\n'
+    )
+    docker.chmod(0o755)
+    return {"PATH": str(bin_dir), "HOME": str(tmp_path)}, str(log)
+
+
+@pytest.mark.parametrize("running", ["false", ""])
+def test_connector_start_refuses_without_workflows(tmp_path, running):
+    """--no-deps would start the connector against nothing; refuse instead."""
+    env, log = _fake_docker(tmp_path, running)
+    proc = subprocess.run(
+        ["make", "-C", ROOT, "connector-start"], capture_output=True, text=True, env=env
+    )
+    assert proc.returncode != 0
+    assert "make start" in proc.stdout + proc.stderr
+    with open(log) as f:
+        calls = f.read()
+    assert " up " not in calls
+
+
+def test_stop_prod_also_removes_the_connector():
+    """The connector runs from its own overlay, so `down` alone leaves it up."""
+    out = _dry_run("stop-prod", [])
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    rm = next(i for i, ln in enumerate(lines) if "rm -f msp-connector" in ln)
+    down = next(i for i, ln in enumerate(lines) if "compose" in ln and " down" in ln)
+    assert rm < down
