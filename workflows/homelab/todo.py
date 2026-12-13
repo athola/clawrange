@@ -68,22 +68,33 @@ def split_items(word: str, text: str) -> list[str]:
     ``word`` is the list ("todo" or "shop"); ``text`` is everything after it.
     Each returned string still goes through ``clean_item``.
     """
+    return split_items_counted(word, text)[0]
+
+
+def split_items_counted(word: str, text: str) -> tuple[list[str], int]:
+    """``split_items`` plus how many lines it left out (ticked or a fence).
+
+    The count lets the reply say so, rather than dropping lines unseen.
+    """
     # One item per line, so a list pasted below /todo works. Within a line,
     # /shop splits on "," and ";" (shopping items rarely hold a comma); a
     # todo often does ("call mum, ask about Sunday"), so /todo splits on ";".
     sep = r"[,;]" if word == "shop" else ";"
     items: list[str] = []
+    skipped = 0
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("```"):
-            continue  # a pasted code fence
+            skipped += 1  # a pasted code fence
+            continue
         # "- [x] done": the box comes after the bullet.
         line = _BULLET.sub("", line)
         if _DONE_MARK.match(line):
-            continue  # a checklist item already done
+            skipped += 1  # a checklist item already done
+            continue
         line = _OPEN_BOX.sub("", line)
         items += [p.strip() for p in re.split(sep, line) if p.strip()]
-    return items
+    return items, skipped
 
 
 def render_items(label: str, items: list[str]) -> str:

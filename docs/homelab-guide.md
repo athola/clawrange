@@ -263,7 +263,8 @@ checkout.
    - Several items at once: `;` separates items on both lists, and `,` does
      so on `/shop` only (`/shop salt, pepper mix` adds two). Each line pasted
      below the command is an item too. Bullets and empty `[ ]` boxes are
-     removed and ticked items are skipped. The limit is 15 items per message.
+     removed. Ticked items (`[x]`) and code-fence lines (```` ``` ````) are
+     skipped, and the reply says how many. The limit is 15 items per message.
    - A pasted list that holds another command, such as a `/ledger` or
      `/home confirm` line, is refused as a whole and adds nothing.
    - The reply comes from reading the list back, so it names any item that

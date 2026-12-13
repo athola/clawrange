@@ -814,6 +814,11 @@ def test_list_pasted_above_a_todo_line_adds_nothing(todo_rig):
         "/todo milk; /home do light.turn_on light.kitchen",
         "/shop eggs, /todo call mum",
         "/todo /help",
+        # Breaks other than "\n" that clients show as new lines.
+        "/todo milk\u2028/home confirm 424242",
+        "/todo milk\x85/task fix the router",
+        "/todo\nmilk\u2029/home confirm 424242",
+        "/shop eggs\x0b/todo call mum",
     ],
 )
 def test_a_command_inside_a_pasted_list_adds_nothing(todo_rig, msg):
@@ -851,6 +856,50 @@ def test_todo_reports_items_home_assistant_did_not_keep(todo_rig, monkeypatch):
     reply = todo_rig.say("/shop milk, eggs")
     assert "Added to Shopping: milk" in reply
     assert "Not on the list" in reply and "eggs" in reply
+
+
+def test_the_reply_names_lines_it_skipped(todo_rig):
+    reply = todo_rig.say("/todo\n- [x] paid rent\n```\nbuy stamps\n```")
+    assert reply == "Added to Todo: buy stamps\nSkipped 3 ticked or code-fence lines."
+    assert todo_rig.added == [("todo.todo", "buy stamps")]
+
+
+def test_a_paste_of_only_ticked_items_adds_nothing_and_says_why(todo_rig):
+    reply = todo_rig.say("/todo\n- [x] paid rent")
+    assert reply == "Nothing to add: every line was a ticked item or a code fence."
+    assert todo_rig.added == []
+
+
+def test_an_item_already_on_the_list_is_not_reported_as_added(todo_rig, monkeypatch):
+    # HA keeps "file taxes" already; a quiet no-op must not read as an add.
+    async def ignores(cfg, entity_id, item, **kw):
+        return None
+
+    monkeypatch.setattr(sources, "add_todo_item", ignores)
+    reply = todo_rig.say("/todo file taxes")
+    assert "Added to Todo" not in reply
+    assert "Not on the list" in reply and "file taxes" in reply
+
+
+def test_a_duplicate_add_that_lands_is_reported_as_added(todo_rig):
+    reply = todo_rig.say("/todo file taxes")
+    assert reply == "Added to Todo: file taxes"
+
+
+def test_an_unreadable_list_before_the_add_still_confirms_after(todo_rig, monkeypatch):
+    from errors import UpstreamError
+
+    calls = []
+
+    async def first_fails(cfg, entity_id, **kw):
+        calls.append(entity_id)
+        if len(calls) == 1:
+            raise UpstreamError("HTTP 503")
+        return list(todo_rig.lists[entity_id])
+
+    monkeypatch.setattr(sources, "fetch_todo_items", first_fails)
+    reply = todo_rig.say("/shop milk")
+    assert reply == "Added to Shopping: milk"
 
 
 def test_todo_says_when_it_cannot_confirm_the_add(todo_rig, monkeypatch):

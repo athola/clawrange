@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -464,15 +465,36 @@ async def add_todo(cfg: HomelabConfig, word: str, text: str) -> str:
     if "ha" not in cfg.configured or word not in lists:
         return TODO_NOT_CONFIGURED
     label = todo.LIST_LABELS[word]
-    cleaned = [todo.clean_item(raw) for raw in todo.split_items(word, text)]
+    raw_items, skipped = todo.split_items_counted(word, text)
+    cleaned = [todo.clean_item(raw) for raw in raw_items]
     items = [item for item in cleaned if item is not None]
+    if skipped and not cleaned:
+        return "Nothing to add: every line was a ticked item or a code fence."
     if len(cleaned) > todo.ITEMS_MAX:
         return f"At most {todo.ITEMS_MAX} items per message; nothing was added."
     if not items or len(items) != len(cleaned):
         return f"Each item needs 1 to {todo.ITEM_MAX} characters; nothing was added."
+    reply = await _send_items(cfg, lists[word], label, items)
+    if skipped:
+        noun = "line" if skipped == 1 else "lines"
+        reply += f"\nSkipped {skipped} ticked or code-fence {noun}."
+    return reply
+
+
+async def _send_items(
+    cfg: HomelabConfig, entity_id: str, label: str, items: list[str]
+) -> str:
+    """Add ``items`` to one list and say what Home Assistant really kept."""
+    # Count what the list already holds, so an item that was there before
+    # and gained no new entry is not reported as added. Best effort: an
+    # unreadable list here only means the check below counts from zero.
+    try:
+        before = Counter(await sources.fetch_todo_items(cfg, entity_id))
+    except UpstreamError:
+        before = Counter()
     for n, item in enumerate(items):
         try:
-            await sources.add_todo_item(cfg, lists[word], item)
+            await sources.add_todo_item(cfg, entity_id, item)
         except UpstreamError as exc:
             done = f" Added: {_named(items[:n])}." if n else ""
             return (
@@ -482,16 +504,24 @@ async def add_todo(cfg: HomelabConfig, word: str, text: str) -> str:
     # HA answers 200 even when it changed nothing (an unknown entity, say),
     # so read the list back before claiming anything.
     try:
-        held = set(await sources.fetch_todo_items(cfg, lists[word]))
+        after = Counter(await sources.fetch_todo_items(cfg, entity_id))
     except UpstreamError as exc:
         return (
             f"Sent to {label}: {_named(items)}. Could not confirm it was saved "
             f"({safe_label(str(exc), 60)})."
         )
-    missing = [i for i in items if i not in held]
+    # Each item counts as kept only if the list gained an entry for it.
+    gained = after - before
+    kept: list[str] = []
+    missing: list[str] = []
+    for item in items:
+        if gained[item] > 0:
+            gained[item] -= 1
+            kept.append(item)
+        else:
+            missing.append(item)
     if not missing:
         return f"Added to {label}: {_named(items)}"
-    kept = [i for i in items if i in held]
     head = f"Added to {label}: {_named(kept)}\n" if kept else ""
     return (
         f"{head}Not on the list: {_named(missing)}. Home Assistant accepted the "
