@@ -121,6 +121,36 @@ def test_ledger_line_pasted_under_todo_is_never_a_todo_item(rig, monkeypatch):
     assert added == []
 
 
+# Every break str.splitlines() honours except "\n" and "\r\n": Telegram
+# and other clients can render these as new lines, so the text after one is
+# a pasted line, never part of the entry.
+_OTHER_BREAKS = [
+    "\r",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+]
+
+
+@pytest.mark.parametrize("brk", _OTHER_BREAKS)
+def test_a_ledger_line_over_a_paste_records_nothing(rig, brk):
+    out = rig.say(f"/ledger add 450 income acme{brk}/todo milk{brk}eggs")
+    assert "nothing was recorded" in out
+    assert store.list_recent(rig.brain_db, limit=5) == []
+
+
+@pytest.mark.parametrize("brk", _OTHER_BREAKS)
+def test_a_ledger_line_under_todo_records_nothing(rig, brk):
+    out = rig.say(f"/todo milk{brk}/ledger add 450 income acme")
+    assert "nothing was recorded" in out
+    assert store.list_recent(rig.brain_db, limit=5) == []
+
+
 def test_metadata_envelope_is_accepted(rig):
     msg = (
         'Conversation info (untrusted metadata):\n```json\n{"chat": 1}\n```\n\n'

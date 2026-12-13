@@ -983,7 +983,11 @@ def _extract_ledger_command(msg: str) -> tuple[str, str] | None:
     leads any line of a longer message (bullets and quote marks ignored),
     else None. The proxy also uses this to keep those turns from the LLM."""
     text = msg.strip()
-    if m := _LEDGER_RE.fullmatch(text):
+    # One line by str.splitlines(), not just no "\n": "\r", U+2028 and the
+    # other breaks clients render as new lines would otherwise carry a
+    # pasted list into the entry's note.
+    lines = text.splitlines()
+    if len(lines) == 1 and (m := _LEDGER_RE.fullmatch(text)):
         return ("run", (m.group(1) or "").strip())
     if any(leading_command(line) == "ledger" for line in text.splitlines()):
         return ("usage", ledger_service.OWN_MESSAGE)

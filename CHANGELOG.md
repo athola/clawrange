@@ -59,6 +59,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 - A message with a `/ledger` line in it no longer reaches the LLM or the
   logs when other text follows (#57).
+- A `/ledger` line followed by a list pasted with a line break other than
+  a newline (a carriage return or U+2028, which clients show as new lines)
+  no longer records an entry with the list as its note.
 - The research, income review and content-idea schedules record their
   outcome, and a schedule with no registered generator is flagged.
 
