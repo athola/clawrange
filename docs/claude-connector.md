@@ -103,4 +103,9 @@ Every call also checks that its path survives unchanged.
   pages must stay open to your browser.
 - Funnel has [bandwidth limits you cannot change](https://tailscale.com/kb/1223/funnel).
   Tool calls are small, so this should not matter.
-- `make connector-test` runs the offline tests.
+- `make connector-test` runs the offline tests, against the same locked
+  versions the image installs. Pre-push runs them too.
+- Dependencies: edit the pins in `connector/requirements.in`, then run
+  `make connector-lock`. It rewrites `connector/requirements.txt` with
+  every indirect package pinned and hashed, and the image installs it with
+  `--require-hashes --no-deps`.

@@ -356,7 +356,7 @@ help: ## Show this help
 	@echo "  make test         # validate everything"
 
 # ─── Claude connector ─────────────────────────────────────────────
-.PHONY: connector-start connector-stop connector-logs connector-test
+.PHONY: connector-start connector-stop connector-logs connector-test connector-lock
 
 CONNECTOR_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.connector.yml
 
@@ -374,4 +374,11 @@ connector-logs: ## Tail the Claude connector logs
 	@$(CONNECTOR_COMPOSE) logs -f connector
 
 connector-test: ## Offline tests for the Claude connector (auth over HTTP included)
-	@uv run --with fastmcp==4.2.9 --with httpx==0.28.1 pytest -q connector/tests
+	@uv run --with-requirements connector/requirements.txt pytest -q connector/tests
+
+# The image installs with --require-hashes, so every indirect dependency is
+# pinned and hashed here. Edit connector/requirements.in, then run this.
+connector-lock: ## Re-pin the connector's dependencies (with hashes) from requirements.in
+	@uv pip compile connector/requirements.in --universal --python-version 3.12 \
+		--generate-hashes --custom-compile-command "make connector-lock" \
+		-q -o connector/requirements.txt

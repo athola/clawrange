@@ -2,7 +2,8 @@ FROM python:3.12.16-slim-trixie
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -q -r requirements.txt
+# Every package, indirect ones included, is pinned and hashed (make connector-lock).
+RUN pip install --no-cache-dir -q --require-hashes --no-deps -r requirements.txt
 COPY server.py .
 
 # OAuth client registrations and tokens (encrypted at rest) live here.

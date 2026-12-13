@@ -54,7 +54,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   files OpenClaw may read. Likely secrets are refused without `FORCE=1`.
 - **`flasharb/`**, a flash-loan arbitrage contract. It lands a trade only
   when the proceeds repay the loan, its fee and the caller's `minProfit`.
-  It is unaudited and its mainnet-fork tests need an RPC: do not deploy it.
+  It has had an internal review only: read `flasharb/AUDIT.md` before
+  deploying.
 
 ### Fixed
 
@@ -65,6 +66,19 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   no longer records an entry with the list as its note.
 - The research, income review and content-idea schedules record their
   outcome, and a schedule with no registered generator is flagged.
+- `/todo` and `/shop` no longer report an item that was already on the
+  list as added when Home Assistant kept no new entry, and the reply says
+  how many ticked or code-fence lines it skipped.
+- A `/ledger` or `/home confirm` line pasted under `/todo` after a U+2028,
+  NEL or other line break is now caught, like one after a newline.
+- `make stop-prod` also removes the Claude connector, which `down` left
+  running on the network it removes.
+
+### Security
+
+- The connector image installs a hash-checked lock of every package,
+  indirect ones included (`connector/requirements.in`, re-pinned with
+  `make connector-lock`). The connector tests run at pre-push too.
 
 ## [0.2.0] - 2026-11-21
 
