@@ -15,8 +15,7 @@ interface IRouterFactory {
 
 /// Mainnet-fork tests. Skipped when MAINNET_RPC_URL is unset, as in CI, which
 /// relies on FlashArbMock.t.sol instead. The two economics tests (NoSpread and
-/// ProfitableArb) need the profit policy and fail until _checkProfit is written;
-/// `make arb-test` leaves them out.
+/// ProfitableArb) exercise the profit policy against real pools.
 ///
 /// Addresses below are checked in setUp (code present, pairs derived from
 /// each router's factory) rather than trusted blindly.

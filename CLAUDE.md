@@ -156,8 +156,8 @@ Tailscale and Caddy gateway.
   `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
   with the proxy token and exposes no deletes, homelab actions, persona
   approvals or schedule edits. See `docs/claude-connector.md`
-- `flasharb/`: Foundry project for a flash-loan arbitrage contract. Work in
-  progress, do not deploy: `_checkProfit` is unwritten. `flasharb/lib` is
+- `flasharb/`: Foundry project for a flash-loan arbitrage contract. Do not
+  deploy: unaudited, and the mainnet-fork tests need `MAINNET_RPC_URL`. `flasharb/lib` is
   git submodules
 - `scripts/`: Bash scripts for lifecycle and testing. `grant.sh` copies one
   file into `data/openclaw-grants`, the only host files OpenClaw can read
@@ -220,7 +220,7 @@ make logs             # tail docker logs
 make connector-start  # Claude connector (connector-stop, connector-logs, connector-test)
 make grant P=<path>   # let OpenClaw read one file (make grants, make revoke NAME=<name>)
 make test-todo-live   # live /todo and /shop round trip against Home Assistant
-make arb-test         # flasharb tests that must pass (arb-test-wip: all, expected red)
+make arb-test         # all flasharb tests (fork tests skip without MAINNET_RPC_URL)
 
 # Python quality — uv-managed (ruff + mypy + pytest via pyproject.toml/uv.lock)
 make lint             # ShellCheck + ruff + mypy (mirrors the pre-commit gate)

@@ -62,7 +62,7 @@ reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)
 .PHONY: test test-openclaw test-workflows test-deerflow test-ollama test-research \
 	test-unit test-todo-live coverage validate claude-bridge tome-bridge tome-bridge-watch \
 	retrieval-eval retrieval-eval-refresh retrieval-harvest retrieval-eval-brain \
-	models-check arb-test arb-test-wip
+	models-check arb-test
 
 test: ## Run full validation suite (6 tests)
 	@./scripts/tests/all.sh
@@ -77,14 +77,7 @@ FORGE_TEST = export PATH="$$PATH:$$HOME/.foundry/bin"; \
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
 	forge test -vv
 
-# The tests left out need _checkProfit, which is not written yet. CI runs the
-# same set: keep the filters in .github/workflows/ci.yml in step.
-ARB_WIP = --no-match-contract FlashArbProfitTest --no-match-test 'NoSpread|ProfitableArb'
-
-arb-test: ## Foundry tests for flasharb/ that must pass (fork tests need MAINNET_RPC_URL)
-	@$(FORGE_TEST) $(ARB_WIP)
-
-arb-test-wip: ## All flasharb/ tests: WIP, expected red until _checkProfit exists, do not deploy
+arb-test: ## All flasharb/ tests (the fork tests need MAINNET_RPC_URL, else skip)
 	@$(FORGE_TEST)
 
 test-openclaw: ## Test OpenClaw layer only

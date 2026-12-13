@@ -52,8 +52,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   ever traded. ETF sleeves need `TIINGO_API_KEY`.
 - **`make grant`, `make grants` and `make revoke`** control which single
   files OpenClaw may read. Likely secrets are refused without `FORCE=1`.
-- **`flasharb/`**, a flash-loan arbitrage contract in progress. Its profit
-  policy is not written yet, so it always reverts: do not deploy it.
+- **`flasharb/`**, a flash-loan arbitrage contract. It lands a trade only
+  when the proceeds repay the loan, its fee and the caller's `minProfit`.
+  It is unaudited and its mainnet-fork tests need an RPC: do not deploy it.
 
 ### Fixed
 

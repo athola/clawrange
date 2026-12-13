@@ -113,11 +113,8 @@ jobs:
         with:
           submodules: true
 
-      # Same filters as `make arb-test`: the tests left out specify
-      # _checkProfit, which is not written yet. Fork tests skip with no RPC.
+      # Every test, as `make arb-test` runs them. Fork tests skip with no RPC.
       - name: forge test
         run: |
           docker run --rm --user root -v "$PWD/flasharb:/src" -w /src \
-            --entrypoint forge "$FOUNDRY_IMAGE" test -vv \
-            --no-match-contract FlashArbProfitTest \
-            --no-match-test 'NoSpread|ProfitableArb'
+            --entrypoint forge "$FOUNDRY_IMAGE" test -vv

@@ -102,16 +102,16 @@ def test_persona_comment_sits_above_its_target():
     assert "data/brain/brain.db is missing" in lines[at - 1]
 
 
-def test_ci_leaves_out_the_same_unfinished_arb_tests_as_make():
+def test_ci_and_make_run_every_arb_test():
+    """_checkProfit is written, so neither may filter tests out again."""
     with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
         ci = f.read()
     local = _dry_run("arb-test", [])
-    for needle in (
-        "--no-match-contract FlashArbProfitTest",
-        "--no-match-test 'NoSpread|ProfitableArb'",
-    ):
-        assert needle in local and needle in ci
-        assert needle not in _dry_run("arb-test-wip", [])
+    assert "forge test" in local
+    assert '"$FOUNDRY_IMAGE" test -vv' in ci
+    for flag in ("--no-match-contract", "--no-match-test", "--match-"):
+        assert flag not in local
+        assert flag not in ci
 
 
 def test_arb_test_says_how_to_install_forge(tmp_path):

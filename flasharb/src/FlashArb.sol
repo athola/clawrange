@@ -147,9 +147,12 @@ contract FlashArb is IFlashLoanRecipient {
         virtual
         returns (uint256 profit)
     {
-        // TODO(you): implement the profit policy; test/FlashArbProfit.t.sol specifies it.
-        before; afterBal; fee; minProfit; profit;
-        revert("TODO: _checkProfit");
+        // Compare before subtracting: a loss must revert as NotProfitable, not
+        // as an underflow Panic. The sum only overflows on a floor no trade
+        // could meet, and then the checked add reverts anyway.
+        uint256 required = before + fee + minProfit;
+        if (afterBal < required) revert NotProfitable(afterBal, required);
+        profit = afterBal - before - fee;
     }
 
     function _swap(address router, address tokenIn, address tokenOut, uint256 amountIn, uint256 minOut, uint256 deadline)

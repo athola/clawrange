@@ -2,9 +2,12 @@
 
 Owner-only, atomic two-leg arbitrage funded by a Balancer V2 flash loan.
 
-**Work in progress. Do not deploy.** The profit policy, `_checkProfit` in
-`src/FlashArb.sol`, is not written yet and always reverts.
-`test/FlashArbProfit.t.sol` specifies it.
+**Do not deploy yet.** The contract is complete and its unit tests pass,
+but it is unaudited and the mainnet-fork tests (the only ones that trade
+against real pools) have not been run. The profit policy, `_checkProfit` in
+`src/FlashArb.sol`, lands a trade only when the balance after both swaps
+covers the starting balance, the loan fee and `minProfit`; otherwise it
+reverts with `NotProfitable`. `test/FlashArbProfit.t.sol` specifies it.
 
 ## Setup
 
@@ -16,10 +19,6 @@ Owner-only, atomic two-leg arbitrage funded by a Balancer V2 flash loan.
 
 ## Tests
 
-| Command | Runs | Expected |
-|---|---|---|
-| `make arb-test` | everything that does not need the profit policy | green |
-| `make arb-test-wip` | all tests, the profit policy's included | red until `_checkProfit` is written |
-
-The fork tests skip when `MAINNET_RPC_URL` is unset. When `_checkProfit` is
-done, drop the exclusions from `arb-test` and delete `arb-test-wip`.
+`make arb-test` runs every test; CI runs the same set. The fork tests skip
+when `MAINNET_RPC_URL` is unset, so run them with an RPC set before any
+deployment.
