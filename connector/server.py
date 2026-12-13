@@ -6,10 +6,11 @@ connects to this server as a custom connector over Streamable HTTP at
 internal Docker network, made with ``PROXY_AUTH_TOKEN``. Claude never sees
 that token.
 
-Auth: OAuth through GitHub (FastMCP's OAuth proxy). Claude registers itself
-(CIMD or DCR), the operator signs in with GitHub, and every MCP request is
-then checked against ``CONNECTOR_ALLOWED_GITHUB_LOGINS``. An empty allowlist
-fails closed: nobody gets a tool.
+Auth: OAuth through GitHub (FastMCP's OAuth proxy). Claude identifies itself
+(CIMD or DCR, see ``ClaudeGitHubProvider``), the operator signs in with
+GitHub, and only logins in ``CONNECTOR_ALLOWED_GITHUB_LOGINS`` get a token.
+The list is checked again on every request. An empty allowlist fails closed:
+nobody gets a tool.
 
 Deliberately not exposed: deletes, homelab actions (they keep their
 Telegram-only confirmation, see docs/tradeoffs.md TR-018), persona approval,
@@ -23,36 +24,52 @@ import os
 import time
 from collections import deque
 from typing import Annotated, Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth.oauth_proxy.models import ProxyDCRClient
 from fastmcp.server.auth.providers.github import GitHubProvider
+from fastmcp.server.auth.redirect_validation import validate_redirect_uri
 from fastmcp.server.middleware import AuthMiddleware
 from fastmcp.utilities.authorization import AuthContext
-from pydantic import Field
+from mcp.server.auth.provider import RegistrationError, TokenError
+from pydantic import AnyUrl, Field
 from starlette.middleware import Middleware
 
 WORKFLOWS_URL = os.environ.get("WORKFLOWS_URL", "http://workflows:5678").rstrip("/")
 PROXY_AUTH_TOKEN = os.environ.get("PROXY_AUTH_TOKEN", "")
 
-# Hosted Claude apps use one fixed OAuth callback; Claude Code uses loopback.
-CLAUDE_REDIRECT_URIS = [
-    "https://claude.ai/api/mcp/auth_callback",
-    "http://localhost:*",
-    "http://127.0.0.1:*",
-]
+MCP_PATH = "/mcp"
+
+# Claude is the only client, so every registration is one of these two:
+# the hosted apps with their one fixed callback, or Claude Code on loopback.
+HOSTED_CLIENT_ID = "claude-hosted"
+LOOPBACK_CLIENT_ID = "claude-loopback"
+CLIENTS = {
+    HOSTED_CLIENT_ID: ("Claude", ["https://claude.ai/api/mcp/auth_callback"]),
+    LOOPBACK_CLIENT_ID: (
+        "Claude Code on this computer",
+        ["http://localhost:*", "http://127.0.0.1:*"],
+    ),
+}
+CLAUDE_REDIRECT_URIS = [uri for _, uris in CLIENTS.values() for uri in uris]
+
+# Hosts whose client metadata documents the server will fetch.
+CLIENT_DOCUMENT_HOSTS = ("claude.ai", "claude.com", "anthropic.com")
 
 # How much of each task's result task_list shows.
 RESULT_PREVIEW_CHARS = 300
 
-# Dynamic client registration is open to anyone by design (Claude registers
-# itself), so bound what one caller can make the server store.
-REGISTRATION_TTL_SECONDS = 30 * 24 * 3600  # unused registrations expire
-REGISTRATION_MAX_BODY = 8 * 1024  # bytes; Claude's request is well under 1 KB
-REGISTRATION_LIMIT = 20  # registrations per window, across all callers
-REGISTRATION_WINDOW_SECONDS = 3600
+# Bounds on the OAuth routes, which anyone can reach. Real requests are well
+# under 2 KB, and one sign-in uses /authorize once and /consent twice.
+OAUTH_MAX_BODY = 8 * 1024
+OAUTH_MAX_QUERY = 4 * 1024
+SIGNIN_LIMIT = 300  # /authorize and /consent requests per window, all callers
+SIGNIN_WINDOW_SECONDS = 300
+# Registrations made before the two fixed clients existed expire.
+REGISTRATION_TTL_SECONDS = 30 * 24 * 3600
 
 READ = {"readOnlyHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -64,13 +81,84 @@ def allowed_logins(raw: str | None = None) -> frozenset[str]:
     return frozenset(x.strip().lower() for x in raw.split(",") if x.strip())
 
 
+def login_allowed(claims: dict[str, Any] | None) -> bool:
+    """Whether verified GitHub claims name a login on the allowlist."""
+    return str((claims or {}).get("login") or "").lower() in allowed_logins()
+
+
 def owner_only(ctx: AuthContext) -> bool:
     """Auth check: the signed-in GitHub login must be on the allowlist."""
-    logins = allowed_logins()
-    if not logins or ctx.token is None:
-        return False
-    login = str((ctx.token.claims or {}).get("login") or "").lower()
-    return login in logins
+    return ctx.token is not None and login_allowed(ctx.token.claims)
+
+
+def _claude_document(client_id: str) -> bool:
+    """Whether a URL client id is a document on one of Claude's own hosts."""
+    host = urlsplit(client_id).hostname or ""
+    return any(host == h or host.endswith(f".{h}") for h in CLIENT_DOCUMENT_HOSTS)
+
+
+class ClaudeGitHubProvider(GitHubProvider):
+    """GitHub sign-in for Claude only, with nothing stored for strangers.
+
+    Registration needs no sign-in, so storing each one lets anyone fill the
+    disk, and a cap on them lets anyone lock the owner out. Instead every
+    registration is answered with one of two fixed clients (RFC 7591 lets a
+    server choose the client id). They hold no secret: PKCE, the redirect
+    list, the consent page and the login allowlist are what protect a sign-in.
+    """
+
+    async def register_client(self, client_info: Any) -> None:
+        uris = client_info.redirect_uris or []
+        for client_id, (_, patterns) in CLIENTS.items():
+            if uris and all(validate_redirect_uri(uri, patterns) for uri in uris):
+                # The response is built from this object after we return.
+                client_info.client_id = client_id
+                client_info.client_secret = None
+                client_info.client_secret_expires_at = None
+                client_info.token_endpoint_auth_method = "none"
+                return
+        raise RegistrationError("invalid_redirect_uri", "Only Claude can connect here.")
+
+    async def get_client(self, client_id: str) -> Any:
+        if client_id in CLIENTS:
+            name, patterns = CLIENTS[client_id]
+            return ProxyDCRClient(
+                client_id=client_id,
+                client_secret=None,
+                redirect_uris=[AnyUrl(uri.replace(":*", "")) for uri in patterns],
+                grant_types=["authorization_code", "refresh_token"],
+                scope="read:user",
+                token_endpoint_auth_method="none",
+                application_type="native",
+                allowed_redirect_uri_patterns=patterns,
+                client_name=name,
+            )
+        # A URL client id makes this server fetch that URL.
+        if "://" in client_id and not _claude_document(client_id):
+            return None
+        return await super().get_client(client_id)
+
+    async def _is_allowed(self, github_token: str) -> bool:
+        verified = await self._token_validator.verify_token(github_token)
+        return verified is not None and login_allowed(verified.claims)
+
+    async def exchange_authorization_code(
+        self, client: Any, authorization_code: Any
+    ) -> Any:
+        """Anyone with a GitHub account gets this far; only listed logins pass.
+
+        Checked before the parent stores the GitHub token and issues ours.
+        """
+        stored = await self._code_store.get(key=authorization_code.code)
+        if stored and not await self._is_allowed(stored.idp_tokens["access_token"]):
+            await self._code_store.delete(key=authorization_code.code)
+            raise TokenError("invalid_grant", "This GitHub account is not allowed.")
+        return await super().exchange_authorization_code(client, authorization_code)
+
+    async def load_access_token(self, token: str) -> Any:
+        """A login taken off the list loses its session, not only its tools."""
+        access = await super().load_access_token(token)
+        return access if access and login_allowed(access.claims) else None
 
 
 def build_auth() -> GitHubProvider | None:
@@ -91,7 +179,7 @@ def build_auth() -> GitHubProvider | None:
         raise SystemExit(f"connector: refusing to start, unset: {', '.join(missing)}")
     if not allowed_logins():
         raise SystemExit("connector: CONNECTOR_ALLOWED_GITHUB_LOGINS is empty")
-    return GitHubProvider(
+    return ClaudeGitHubProvider(
         client_id=os.environ["GITHUB_OAUTH_CLIENT_ID"],
         client_secret=os.environ["GITHUB_OAUTH_CLIENT_SECRET"],
         base_url=os.environ["CONNECTOR_PUBLIC_URL"],
@@ -100,54 +188,74 @@ def build_auth() -> GitHubProvider | None:
         # Enough to read the login; GitHub's default "user" can edit the profile.
         required_scopes=["read:user"],
         client_registration_ttl_seconds=REGISTRATION_TTL_SECONDS,
+        # Ask every time: the fixed clients are shared, so a remembered
+        # approval would cover whoever starts the next sign-in.
+        require_authorization_consent=True,
     )
 
 
-class RegistrationGuard:
-    """ASGI middleware: cap the size and rate of POST /register.
+class PublicGuard:
+    """ASGI middleware: bound the OAuth routes, which need no sign-in.
 
-    The OAuth proxy stores every registration, and registration needs no
-    sign-in, so without this anyone who finds the URL can fill the disk.
+    Caps the size of every request outside /mcp, and the rate of the two
+    routes that write state before anyone has signed in: /authorize stores a
+    transaction and /consent a form token. FastMCP drops both after 15
+    minutes and sweeps them from disk hourly, so the limit bounds the disk.
+
+    The limit is shared by all callers, so a stranger can use it up. That
+    delays a new sign-in; it never affects anyone already signed in.
     """
 
     def __init__(
         self,
         app: Any,
         *,
-        max_body: int = REGISTRATION_MAX_BODY,
-        limit: int = REGISTRATION_LIMIT,
-        window: float = REGISTRATION_WINDOW_SECONDS,
+        max_body: int = OAUTH_MAX_BODY,
+        max_query: int = OAUTH_MAX_QUERY,
+        limit: int = SIGNIN_LIMIT,
+        window: float = SIGNIN_WINDOW_SECONDS,
     ) -> None:
         self.app = app
         self.max_body = max_body
+        self.max_query = max_query
         self.limit = limit
         self.window = window
         self._recent: deque[float] = deque()
 
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if not (
-            scope["type"] == "http"
-            and scope["method"] == "POST"
-            and scope["path"].rstrip("/").endswith("/register")
-        ):
-            await self.app(scope, receive, send)
-            return
+    def _over_limit(self) -> bool:
         now = time.monotonic()
         while self._recent and now - self._recent[0] > self.window:
             self._recent.popleft()
         if len(self._recent) >= self.limit:
-            await _plain(send, 429, "too many registrations, try later")
+            return True
+        self._recent.append(now)
+        return False
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        path = scope.get("path", "").rstrip("/")
+        # /mcp checks the token before it reads a body.
+        if scope["type"] != "http" or path == MCP_PATH:
+            await self.app(scope, receive, send)
+            return
+        if len(scope.get("query_string", b"")) > self.max_query:
+            await _plain(send, 414, "request too large")
+            return
+        # Count before reading the body: counting afterwards let any number
+        # of requests that were still sending theirs pass together.
+        if path in ("/authorize", "/consent") and self._over_limit():
+            await _plain(send, 429, "too many sign-in attempts, try later")
             return
         body = b""
-        more = True
+        more = scope["method"] in ("POST", "PUT", "PATCH")
         while more:
             message = await receive()
+            if message["type"] == "http.disconnect":
+                return
             body += message.get("body", b"")
             more = message.get("more_body", False)
             if len(body) > self.max_body:
-                await _plain(send, 413, "registration request too large")
+                await _plain(send, 413, "request too large")
                 return
-        self._recent.append(now)
         replayed = False
 
         async def replay() -> Any:
@@ -201,6 +309,10 @@ async def _call(
     """Call the workflows API and turn failures into readable tool errors."""
     if not PROXY_AUTH_TOKEN:
         raise ToolError("PROXY_AUTH_TOKEN is not set on the connector")
+    # Backstop for a tool that forgets to escape an argument: httpx resolves
+    # dot segments, so check the path it would send is the one asked for.
+    if "?" in path or httpx.URL(f"http://x{path}").raw_path.decode() != path:
+        raise ToolError(f"Unsafe path: {path!r}")
     params = {k: v for k, v in (params or {}).items() if v is not None}
     try:
         async with httpx.AsyncClient(base_url=WORKFLOWS_URL, timeout=timeout) as c:
@@ -413,8 +525,8 @@ def main() -> None:
         transport="http",
         host=os.environ.get("CONNECTOR_HOST", "0.0.0.0"),
         port=int(os.environ.get("CONNECTOR_PORT", "8765")),
-        path="/mcp",
-        middleware=[Middleware(RegistrationGuard)],
+        path=MCP_PATH,
+        middleware=[Middleware(PublicGuard)],
     )
 
 

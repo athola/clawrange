@@ -109,8 +109,21 @@ is not built.
     token stays inside the Docker network.
   - Left out on purpose: deletes, homelab actions (TR-018), persona
     approval, schedule edits and manual runs.
-  - Client registration needs no sign-in, so its size, rate and lifetime
-    are capped. Path arguments are escaped per segment and `..` is refused.
+  - The login is checked before a token is issued and again on every
+    request, so another GitHub account leaves nothing behind.
+  - Registration needs no sign-in, so it stores nothing: every caller gets
+    one of two fixed clients. The first version stored each one and capped
+    them at 20 an hour. That cap could be passed by parallel slow requests,
+    and reaching it would have locked the owner out, the same trade SYN
+    floods forced on TCP ([RFC 4987](https://www.rfc-editor.org/rfc/rfc4987)).
+    [RFC 7591](https://www.rfc-editor.org/rfc/rfc7591) leaves the client id
+    to the server. The consent page is always shown, as the
+    [MCP guidance](https://modelcontextprotocol.io/docs/tutorials/security/security_best_practices)
+    requires of a proxy with one upstream client.
+  - `/authorize` still stores a short-lived record per request, so it has a
+    shared rate limit. Using that up delays new sign-ins only.
+  - Path arguments are escaped per segment, `..` is refused, and `_call`
+    refuses any path that would change on the way out.
   - The port binds to loopback. Funnel or Caddy publishes it, so stopping
     either closes the route.
 - **Negative consequences**: an allowed GitHub account is enough to read

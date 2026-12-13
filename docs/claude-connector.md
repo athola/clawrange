@@ -43,20 +43,31 @@ on custom connectors, and Anthropic has
 in research preview; TR-026 in `docs/tradeoffs.md` says why neither is
 used. Signing in works like this:
 
-1. Claude registers itself (Client ID Metadata Document, or Dynamic Client
-   Registration as a fallback) and gets sent to GitHub.
+1. Claude identifies itself, by a metadata document on one of its own hosts
+   or by registering, and you get a consent page, then GitHub.
 2. You sign in with GitHub and approve the `read:user` scope.
-3. Every MCP request is then checked against
-   `CONNECTOR_ALLOWED_GITHUB_LOGINS`. Anyone else who signs in gets no tools.
-   An empty list refuses to start.
+3. Only logins in `CONNECTOR_ALLOWED_GITHUB_LOGINS` get a token. The list is
+   checked again on every request, so removing a login and restarting ends
+   its sessions. An empty list refuses to start.
 
 The workflows token never leaves the Docker network.
 
-Registration needs no sign-in, so the connector bounds it: requests over
-8 KB get 413, more than 20 registrations an hour get 429, and a
-registration that never gets a token expires after 30 days. Slugs and ids
-are escaped one path segment at a time, and `.` or `..` segments are
-refused, so a tool can only reach the workflows route it names.
+Anyone can reach the sign-in routes, so the connector bounds what they cost:
+
+- Registration stores nothing. Every caller gets one of two fixed clients,
+  `claude-hosted` or `claude-loopback` (Claude Code), each tied to its own
+  redirect addresses. Anything else is refused.
+- Starting a sign-in stores a record for 15 minutes, so `/authorize` and
+  `/consent` share a limit of 300 requests per 5 minutes. A stranger can use
+  that up and delay a new sign-in (429), but people already signed in are
+  not affected.
+- Requests over 8 KB get 413, and queries over 4 KB get 414.
+- Client documents are fetched only from `claude.ai`, `claude.com` and
+  `anthropic.com`.
+
+Slugs and ids are escaped one path segment at a time, and `.` or `..`
+segments are refused, so a tool can only reach the workflows route it names.
+Every call also checks that its path survives unchanged.
 
 ## Setup
 

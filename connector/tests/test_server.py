@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import fastmcp
 import httpx
 import pytest
 
@@ -39,7 +40,8 @@ def test_build_auth_refuses_missing_settings(monkeypatch):
 
 
 def test_build_auth_refuses_empty_allowlist(monkeypatch, tmp_path):
-    monkeypatch.setenv("FASTMCP_HOME", str(tmp_path))
+    # FastMCP reads FASTMCP_HOME once, at import, so set the value itself.
+    monkeypatch.setattr(fastmcp.settings, "home", tmp_path)
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "id")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "secret")
     monkeypatch.setenv("CONNECTOR_PUBLIC_URL", "https://x.example")
@@ -129,8 +131,8 @@ def test_task_list_all_statuses_is_still_bounded(monkeypatch):
 # ── Path escaping (review B1) ─────────────────────────────────────
 
 
-def _sent_paths(monkeypatch, tool, args):
-    """Call a tool and return the raw paths httpx actually sent."""
+def _mock_workflows(monkeypatch):
+    """Stand in for the workflows API; returns the raw paths it receives."""
     sent = []
 
     def handler(request):
@@ -144,6 +146,12 @@ def _sent_paths(monkeypatch, tool, args):
 
     monkeypatch.setattr(server, "PROXY_AUTH_TOKEN", "t")
     monkeypatch.setattr(server.httpx, "AsyncClient", client)
+    return sent
+
+
+def _sent_paths(monkeypatch, tool, args):
+    """Call a tool and return the raw paths httpx actually sent."""
+    sent = _mock_workflows(monkeypatch)
 
     async def run():
         async with Client(server.create_server(None)) as c:
@@ -180,12 +188,31 @@ def test_ids_are_escaped(monkeypatch):
     assert sent == ["/task/a%20b%3Fc"]
 
 
+@pytest.mark.parametrize("slug", ["%2e%2e/x", "a/%2E%2E%2Fb", "..%2fx", "a\\\\..\\\\b"])
+def test_encoded_tricks_stay_data_after_one_decode(monkeypatch, slug):
+    """uvicorn decodes a path once before routing: it must get the slug back."""
+    from urllib.parse import unquote
+
+    sent, _ = _sent_paths(monkeypatch, "brain_get_page", {"slug": slug})
+    assert [unquote(p) for p in sent] == [f"/brain/pages/{slug}"]
+
+
+@pytest.mark.parametrize("path", ["/task/../sched", "/task/a?b=1", "/a/./b", "/a#b"])
+def test_call_refuses_a_path_that_would_change(monkeypatch, path):
+    """The backstop for a future tool that forgets to escape an argument."""
+    sent = _mock_workflows(monkeypatch)
+    with pytest.raises(Exception, match="[Uu]nsafe path"):
+        asyncio.run(server._call("GET", path))
+    assert sent == []
+
+
 # ── Over HTTP with real auth (review I1, B2) ──────────────────────
 
 
 @pytest.fixture
 def http_client(monkeypatch, tmp_path):
-    monkeypatch.setenv("FASTMCP_HOME", str(tmp_path))
+    # FastMCP reads FASTMCP_HOME once, at import, so set the value itself.
+    monkeypatch.setattr(fastmcp.settings, "home", tmp_path)
     monkeypatch.delenv("CONNECTOR_DEV_NO_AUTH", raising=False)
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "id")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "secret")
@@ -197,7 +224,7 @@ def http_client(monkeypatch, tmp_path):
 
     app = server.create_server(server.build_auth()).http_app(
         path="/mcp",
-        middleware=[Middleware(server.RegistrationGuard, limit=3)],
+        middleware=[Middleware(server.PublicGuard, limit=3)],
     )
     with TestClient(app, base_url="https://connector.example") as c:
         yield c
@@ -237,15 +264,253 @@ REG = {
 }
 
 
-def test_registration_works_then_is_rate_limited(http_client):
-    codes = [http_client.post("/register", json=REG).status_code for _ in range(4)]
-    assert codes[:3] == [201, 201, 201]
-    assert codes[3] == 429
+LOOPBACK = {**REG, "redirect_uris": ["http://localhost:51234/callback"]}
 
 
-def test_large_registration_is_refused(http_client):
-    big = {**REG, "client_name": "x" * (server.REGISTRATION_MAX_BODY + 1)}
+def _files(path):
+    return sorted(p for p in path.rglob("*") if p.is_file())
+
+
+def _authorize(client, client_id, redirect=REG["redirect_uris"][0], **extra):
+    return client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect,
+            "code_challenge": "a" * 43,
+            "code_challenge_method": "S256",
+            "state": "s",
+            **extra,
+        },
+        follow_redirects=False,
+    )
+
+
+def test_registration_stores_nothing_and_never_locks_the_owner_out(
+    http_client, tmp_path
+):
+    """Anyone may register, so a registration must cost the server nothing."""
+    before = _files(tmp_path)
+    replies = [
+        http_client.post("/register", json={**REG, "client_name": f"c{i}"})
+        for i in range(50)
+    ]
+    assert {r.status_code for r in replies} == {201}
+    assert len({r.json()["client_id"] for r in replies}) == 1
+    assert replies[0].json().get("client_secret") is None
+    assert _files(tmp_path) == before
+
+
+def test_hosted_and_loopback_clients_cannot_use_each_others_redirects(http_client):
+    hosted = http_client.post("/register", json=REG).json()["client_id"]
+    local = http_client.post("/register", json=LOOPBACK).json()["client_id"]
+    assert hosted != local
+    assert _authorize(http_client, hosted).status_code == 302
+    # Claude Code picks a new port each time.
+    assert (
+        _authorize(http_client, local, "http://localhost:60000/callback").status_code
+        == 302
+    )
+    assert (
+        _authorize(http_client, hosted, "http://localhost:1/callback").status_code
+        == 400
+    )
+
+
+@pytest.mark.parametrize(
+    "uris",
+    [
+        ["https://evil.example/cb"],
+        ["https://claude.ai/api/mcp/auth_callback", "https://evil.example/cb"],
+        ["https://claude.ai/api/mcp/auth_callback", "http://localhost:1/callback"],
+        ["https://claude.ai.evil.example/api/mcp/auth_callback"],
+        ["http://localhost:1@evil.example/callback"],
+    ],
+)
+def test_other_redirects_cannot_register(http_client, uris):
+    r = http_client.post("/register", json={**REG, "redirect_uris": uris})
+    assert r.status_code == 400
+
+
+def test_registered_client_cannot_authorize_another_redirect(http_client):
+    cid = http_client.post("/register", json=REG).json()["client_id"]
+    assert _authorize(http_client, cid, "https://evil.example/cb").status_code == 400
+
+
+def test_authorize_is_rate_limited_before_it_writes(http_client, tmp_path):
+    """Each /authorize stores a transaction without any sign-in."""
+    cid = http_client.post("/register", json=REG).json()["client_id"]
+    before = len(_files(tmp_path))
+    codes = [_authorize(http_client, cid).status_code for _ in range(3)]
+    stored = len(_files(tmp_path))
+    assert codes == [302, 302, 302] and stored > before
+    codes = [_authorize(http_client, cid).status_code for _ in range(3)]
+    assert codes == [429, 429, 429]
+    assert len(_files(tmp_path)) == stored
+
+
+def test_oversize_oauth_requests_are_refused(http_client):
+    cid = http_client.post("/register", json=REG).json()["client_id"]
+    assert _authorize(http_client, cid, state="s" * 9000).status_code == 414
+    big = {**REG, "client_name": "x" * (server.OAUTH_MAX_BODY + 1)}
     assert http_client.post("/register", json=big).status_code == 413
+    assert http_client.post("/token", data={"code": "x" * 9000}).status_code == 413
+
+
+def _guard_codes(requests, **options):
+    """Drive the guard itself, so request bodies can be held open."""
+
+    async def app(scope, receive, send):
+        await receive()
+        await server._plain(send, 200, "ok")
+
+    guard = server.PublicGuard(app, **options)
+
+    async def one(path, gate):
+        sent = []
+
+        async def receive():
+            await gate.wait()
+            return {"type": "http.request", "body": b"x", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "query_string": b"",
+            "headers": [],
+        }
+        await guard(scope, receive, send)
+        return sent[0]["status"]
+
+    async def run():
+        gate = asyncio.Event()
+        pending = [asyncio.create_task(one(path, gate)) for path in requests]
+        await asyncio.sleep(0)
+        gate.set()
+        return await asyncio.gather(*pending)
+
+    return asyncio.run(run())
+
+
+def test_parallel_slow_requests_cannot_pass_the_limit():
+    """Counting after the body is read let every open request through."""
+    codes = _guard_codes(["/authorize"] * 30, limit=3)
+    assert codes.count(200) == 3 and codes.count(429) == 27
+
+
+def test_mcp_requests_are_not_limited():
+    assert set(_guard_codes(["/mcp"] * 30, limit=3)) == {200}
+
+
+# ── Who may sign in ───────────────────────────────────────────────
+
+
+@pytest.fixture
+def provider(monkeypatch, tmp_path):
+    # FastMCP reads FASTMCP_HOME once, at import, so set the value itself.
+    monkeypatch.setattr(fastmcp.settings, "home", tmp_path)
+    monkeypatch.delenv("CONNECTOR_DEV_NO_AUTH", raising=False)
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "id")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("CONNECTOR_PUBLIC_URL", "https://connector.example")
+    monkeypatch.setenv("CONNECTOR_JWT_SIGNING_KEY", "k" * 40)
+    monkeypatch.setenv("CONNECTOR_ALLOWED_GITHUB_LOGINS", "owner")
+    return server.build_auth()
+
+
+def _github_says(monkeypatch, provider, login):
+    async def verify(token):
+        return SimpleNamespace(claims={"login": login}) if login else None
+
+    monkeypatch.setattr(provider._token_validator, "verify_token", verify)
+
+
+async def _signed_in_code(provider):
+    """A code as the GitHub callback stores it once somebody signed in."""
+    from fastmcp.server.auth.oauth_proxy.models import ClientCode
+
+    client = await provider.get_client(server.HOSTED_CLIENT_ID)
+    await provider._code_store.put(
+        key="code",
+        value=ClientCode(
+            code="code",
+            client_id=client.client_id,
+            redirect_uri=REG["redirect_uris"][0],
+            code_challenge="c",
+            code_challenge_method="S256",
+            scopes=["read:user"],
+            idp_tokens={"access_token": "gho_x", "scope": "read:user"},
+            expires_at=2**33,
+            created_at=0,
+        ),
+        ttl=300,
+    )
+    return client, await provider.load_authorization_code(client, "code")
+
+
+@pytest.mark.parametrize("login", ["stranger", None])
+def test_other_github_accounts_get_no_token(monkeypatch, provider, login):
+    """Any GitHub user can sign in; only listed ones may leave anything behind."""
+    from mcp.server.auth.provider import TokenError
+
+    provider.set_mcp_path("/mcp")
+    _github_says(monkeypatch, provider, login)
+    stored = []
+
+    async def put(**kw):
+        stored.append(kw["key"])
+
+    monkeypatch.setattr(provider._upstream_token_store, "put", put)
+
+    async def run():
+        client, code = await _signed_in_code(provider)
+        with pytest.raises(TokenError):
+            await provider.exchange_authorization_code(client, code)
+        assert await provider.load_authorization_code(client, "code") is None
+
+    asyncio.run(run())
+    assert stored == []
+
+
+def test_owner_gets_a_token_that_dies_with_the_allowlist(monkeypatch, provider):
+    provider.set_mcp_path("/mcp")
+    _github_says(monkeypatch, provider, "Owner")
+
+    async def run():
+        client, code = await _signed_in_code(provider)
+        token = await provider.exchange_authorization_code(client, code)
+        assert await provider.load_access_token(token.access_token) is not None
+        monkeypatch.setenv("CONNECTOR_ALLOWED_GITHUB_LOGINS", "someone-else")
+        assert await provider.load_access_token(token.access_token) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("url", "fetched"),
+    [
+        ("https://claude.ai/oauth/claude-code-client-metadata", True),
+        ("https://evil.example/client", False),
+        ("https://claude.ai.evil.example/client", False),
+        ("https://evilclaude.ai/client", False),
+        ("https://claude.ai@evil.example/client", False),
+    ],
+)
+def test_only_claude_client_documents_are_fetched(monkeypatch, provider, url, fetched):
+    """A URL client id makes the server fetch it, so strangers must not pick it."""
+    asked = []
+
+    async def get_client(client_id):
+        asked.append(client_id)
+
+    monkeypatch.setattr(provider._cimd_manager, "get_client", get_client)
+    asyncio.run(provider.get_client(url))
+    assert asked == ([url] if fetched else [])
 
 
 def test_brain_list_pages_leaves_bodies_out(monkeypatch):
