@@ -91,7 +91,10 @@ Tailscale and Caddy gateway.
   - `scheduler.py`, `generators.py`: APScheduler jobs and generators
   - `watchdog.py`: heartbeat watchdog — alerts Telegram directly when
     OpenClaw heartbeats stall during active hours
-  - `reddit_search.py`, `github_search.py`: marketing scanners
+  - `reddit_search.py`, `github_search.py`: marketing scanners. Reddit
+    without all four `REDDIT_*` credentials is retired (`retired()`):
+    no request, reported as retired, never as an outage;
+    `REDDIT_PUBLIC_FALLBACK=1` restores the keyless path (TR-028)
   - `telegram.py`: Telegram delivery
   - `tenant_profile.py`: declarative profile loader/validator/env-resolver
   - `persona.py`: render `soul.md` and `identity.md` from a profile's
@@ -244,14 +247,15 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET/POST/PATCH/DELETE /sched` and `/sched/{id}`, `POST /sched/{id}/run`
   (returns `{status: ok|delivery_failed|error, schedule_id, last_status}`)
 - `POST /scan/reddit`, `POST /scan/github`, `POST /scan/web`: a scan whose
-  upstream failed returns 502 with the reason, never an empty 200
+  upstream failed returns 502 with the reason, never an empty 200; a
+  retired Reddit returns 503 with the reason
 
 **Research orchestrator**
 - `POST /research`: multi-source research across up to 5 channels
   (`discourse` Reddit, `code` GitHub, `discourse_web` OpenRouter
   `:online` web search, `academic` arXiv and Semantic Scholar, `triz`
   cross-domain); a request without `channels` runs `discourse`, `code`
-  and `discourse_web`. Dedup, ranking, triangulation, and confidence
+  and `discourse_web` (`discourse` left out while Reddit is retired). Dedup, ranking, triangulation, and confidence
   flags. Persists a session and returns `session_id`. Partial channel
   failures land in `errors`; when every channel fails it returns 502.
 - `GET /research/sessions`: list recent sessions, newest first

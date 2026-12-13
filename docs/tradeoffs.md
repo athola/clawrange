@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-022 | execute | accepted | Income ledger: local append-only store, `/ledger` entry, weekly review gated in code (no LLM draft without new entries) |
 | TR-021 | execute | accepted | Z.AI replaced by `claude-sub`: tmux-driven `claude` CLI on the subscription, tools stay with OpenClaw |
 | TR-020 | specify | accepted | Homelab watch is pull-only: polls HA, Kuma and the scanner census; never logs in to the router |
@@ -132,6 +133,50 @@ the plan.
   chat race, which spent a subscription turn on most races the free tier
   won. A usage-limit 429 opens its breaker at once, so while the limit
   lasts requests skip it with no wasted attempt.
+
+## TR-028: Reddit without approved credentials is retired
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the marketing scanners and
+  the research `discourse` channel reading Reddit, facing Reddit's
+  2025-2026 lockdown (self-service API keys closed in November 2025, new
+  script apps needing manual approval, `reddit.com/prefs/apps` refusing
+  this account with "max clients reached", RSS and keyless access being
+  shut down through March 2027), we decided that **without all four
+  `REDDIT_*` credentials the Reddit source is retired**:
+  `reddit_search.retired()` short-circuits every search to `[]` with no
+  request, and every caller says "retired" (rundown status, hot pulse
+  `last_status`, a 503 from `/scan/reddit`, a skipped queued scan, no
+  `discourse` in the default research fan-out). This achieves reports
+  that stop raising a daily outage and asking for a key that can no
+  longer be created, accepting that Reddit evidence now comes only
+  indirectly, from `discourse_web` web search.
+- **Constraints kept**: an outage is still never read as an empty result.
+  Credentials, if Reddit approves a Data API request, switch the OAuth
+  path back on unchanged. `REDDIT_PUBLIC_FALLBACK=1` restores the
+  keyless JSON and Atom feed path while Reddit still answers it.
+- **Options weighed**:
+  - Keep the keyless fallback as the default. Rejected: it already fails
+    with 403/429 most runs and Reddit is removing it.
+  - A Devvit app as a bridge. Its `reddit.searchPosts()` does search all
+    of Reddit, but the Devvit FAQ sends external scripts and integrations
+    to the Data API, its rules approve only Gemini and ChatGPT as LLMs
+    and require benefit "through Reddit", and deletions must be
+    propagated to external systems. Rejected as a terms risk to the
+    operator's account.
+  - Delete the Reddit code. Rejected: an approved key would need it back,
+    and the OAuth path is tested.
+  - Return `[]` silently with no status. Rejected: it reads as a quiet day.
+- **Negative consequences**: digests lose their Reddit picks, popularity
+  tiers and emerging-subreddit discovery. Keyless tests now need the
+  opt-in flag, which `conftest.py` sets for the whole suite.
+- **Evidence**: `retired()`, `RETIRED_REASON` and `RedditRetired` in
+  `workflows/reddit_search.py`; callers in `generators.py`, `research.py`,
+  `research_router.py`, `app.py`, `chat_commands.py`, `deal_sources.py`
+  and `rundown.reddit_status`; `workflows/tests/test_reddit_retired.py`.
+  Devvit sources: `docs/guides/faq.mdx`, `docs/devvit_rules.md` and
+  `docs/capabilities/server/reddit-api.mdx` in `reddit/devvit-docs`.
 
 ## TR-022: Income ledger: append-only, local, and review gating in code
 
