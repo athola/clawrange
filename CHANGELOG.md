@@ -16,6 +16,13 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   Set `CLAUDE_BRIDGE_TOKEN` in `.env` (and drop `ZAI_API_KEY`), run the
   bridge, then restart the stack. The `!zai`/`!glm` hints no longer
   route; use `!sub`.
+- **Reddit without credentials is retired.** With no `REDDIT_*`
+  credentials nothing calls Reddit any more: reports show it as
+  retired, not as an outage, `morning_scan` queues GitHub tasks only,
+  `/research` drops `discourse` from its defaults and `POST /scan/reddit`
+  returns 503. Reddit stopped issuing self-service keys and is ending
+  keyless access. Set `REDDIT_PUBLIC_FALLBACK=1` to keep the old keyless
+  path while it lasts.
 
 ## [0.2.0] - 2026-11-21
 

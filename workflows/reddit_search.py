@@ -1,12 +1,18 @@
-"""Reddit search adapter — asyncpraw with a public-JSON fallback.
+"""Reddit search adapter — asyncpraw, else retired.
 
-Preferred path: Reddit's official API via asyncpraw (script-app OAuth
-flow). When credentials are missing, falls back to Reddit's
-unauthenticated read-only JSON endpoint so the morning_digest still
-fires before the operator wires script-app credentials. When Reddit
-refuses that too (HTTP 403 for keyless JSON from many hosts), each
-subreddit's Atom feed is read once per run and topics are matched
-locally; feeds carry no score or comment counts.
+The one path that still works is Reddit's official API via asyncpraw
+(script-app OAuth flow), which needs credentials Reddit now approves by
+hand. Without them the source is retired: Reddit closed self-service
+API keys in late 2025 and is ending RSS and keyless access, so every
+search returns nothing without touching the network, `health.mode`
+reads "retired", and callers report the source as retired rather than
+as an outage.
+
+REDDIT_PUBLIC_FALLBACK=1 brings back the old keyless path while it
+lasts: Reddit's read-only JSON endpoint and, when that is refused
+(HTTP 403 from many hosts), each subreddit's Atom feed read once per
+run with topics matched locally; feeds carry no score or comment
+counts.
 """
 
 import asyncio
@@ -41,7 +47,7 @@ def _get_credentials() -> dict[str, str]:
     }
 
 
-async def is_configured() -> bool:
+def has_credentials() -> bool:
     creds = _get_credentials()
     return bool(
         creds["client_id"]
@@ -49,6 +55,33 @@ async def is_configured() -> bool:
         and creds["username"]
         and creds["password"]
     )
+
+
+async def is_configured() -> bool:
+    return has_credentials()
+
+
+RETIRED_REASON = (
+    "Reddit source retired: no approved API credentials, and Reddit no "
+    "longer serves keyless clients (set REDDIT_PUBLIC_FALLBACK=1 to try "
+    "the old public feeds anyway)"
+)
+
+
+def retired() -> bool:
+    """True when Reddit must not be called: no OAuth credentials and the
+    keyless fallback not opted into."""
+    if has_credentials():
+        return False
+    flag = os.getenv("REDDIT_PUBLIC_FALLBACK", "").strip().lower()
+    return flag not in ("1", "true", "yes", "on")
+
+
+class RedditRetired(UpstreamError):
+    """Raised by callers that must say why Reddit gave them nothing."""
+
+    def __init__(self) -> None:
+        super().__init__(RETIRED_REASON)
 
 
 # ─── Source health ──────────────────────────────────────────────────
@@ -346,13 +379,19 @@ async def search_subreddits(
 
     Returns deduplicated results sorted by score descending. Uses the
     OAuth script-app flow when REDDIT_CLIENT_ID/SECRET/USERNAME/PASSWORD
-    are all set; otherwise falls back to Reddit's public JSON endpoint.
+    are all set. Without them it returns [] at once with `health.mode`
+    "retired" (see `retired()`), unless REDDIT_PUBLIC_FALLBACK opts back
+    into Reddit's public JSON endpoint.
 
     A subreddit that fails is logged and tallied in `health`; the call
     still returns what the others found. Raises UpstreamError when no
     subreddit could be searched at all, so an outage never reads as a
     quiet day. Zero matches from a successful search is a plain [].
     """
+    if retired():
+        if health is not None:
+            health.mode = "retired"
+        return []
     if not await is_configured():
         logger.info("Reddit OAuth not configured — using public JSON fallback")
         return await _public_search(
@@ -462,6 +501,10 @@ async def search_all(
     tripped. In feed mode it returns [] by design (counted as skipped):
     there is no feed for all of Reddit.
     """
+    if retired():
+        if health is not None:
+            health.mode = "retired"
+        return []
     user_agent = os.getenv("REDDIT_USER_AGENT", "clawrange-marketing-bot/0.1")
     time_filter = _parse_since(since)
     cutoff = _cutoff(since)
@@ -534,6 +577,10 @@ async def _public_search(
     anonymous rate limit (~30 req/min), so the OAuth path is preferred
     when the operator wires REDDIT_CLIENT_ID/SECRET/USERNAME/PASSWORD.
     """
+    if retired():
+        if health is not None:
+            health.mode = "retired"
+        return []
     user_agent = os.getenv("REDDIT_USER_AGENT", "clawrange-marketing-bot/0.1")
     time_filter = _parse_since(since)
     cutoff = _cutoff(since)

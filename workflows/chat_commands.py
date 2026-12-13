@@ -412,6 +412,8 @@ async def _handle_scan_command(subcmd: str, args: str, *, brain_db) -> str:
             brain_db, subreddits, project_slug
         )
 
+        if reddit_search.retired():
+            return reddit_search.RETIRED_REASON
         try:
             results: list = await reddit_search.search_subreddits(
                 topic, subreddits, since=since, limit_per_sub=10

@@ -624,6 +624,8 @@ async def scan_reddit(body: dict[str, Any], brain_db: Brain):
 
     subreddits = tenant_profile.resolve_subreddits(brain_db, subreddits, project_slug)
 
+    if reddit_search.retired():
+        raise HTTPException(status_code=503, detail=reddit_search.RETIRED_REASON)
     try:
         results = await reddit_search.search_subreddits(
             topic,

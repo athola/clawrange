@@ -18,6 +18,10 @@ os.environ["BRAIN_DB_PATH"] = os.path.join(_tmpdir, "test_brain.db")
 os.environ.setdefault(
     "HEARTBEAT_SEEN_PATH", os.path.join(_tmpdir, "heartbeat_seen.json")
 )
+# Without credentials Reddit is retired (reddit_search.retired()). Most
+# Reddit tests exercise the keyless path, so they run with it opted in;
+# test_reddit_retired.py drops the flag to test the retired default.
+os.environ.setdefault("REDDIT_PUBLIC_FALLBACK", "1")
 
 
 import pytest  # noqa: E402

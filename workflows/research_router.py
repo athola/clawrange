@@ -156,6 +156,10 @@ async def _try_marketing_scan(description: str, brain_db) -> str | None:
             subreddits = project_list(project, "subreddits")
             search_terms = project_list(project, "search_terms")
 
+            if reddit_search.retired():
+                return (
+                    f"Reddit scan for {slug}: skipped. {reddit_search.RETIRED_REASON}."
+                )
             query = (
                 " OR ".join(search_terms[:3]) if search_terms else " ".join(topics[:3])
             )

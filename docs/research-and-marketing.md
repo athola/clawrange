@@ -299,10 +299,28 @@ Override at runtime with `kwargs` on the schedule:
 
 #### Reddit API access: script-app setup
 
-Without credentials the digest falls back to Reddit's unauthenticated
-JSON endpoint, which Reddit now answers with 403/429 for most requests.
-In practice Reddit evidence needs a script app. Until one is configured,
-the rundown lists this under **Setup needed** every morning.
+Without credentials Reddit is **retired**. Reddit stopped issuing
+self-service API keys in late 2025 (new script apps need its approval,
+and reddit.com/prefs/apps may refuse with "max clients reached"), and
+it is ending RSS and keyless access during 2026-2027. So with no
+`REDDIT_*` credentials nothing calls Reddit:
+
+- the digest and hot pulse show `Reddit ✓ retired (no API access)` and
+  record `reddit retired`, never an outage;
+- `morning_scan` queues GitHub tasks only;
+- `/research` leaves `discourse` out of its default channels, and asking
+  for it explicitly returns the retirement reason in `errors`;
+  `/healthz/research` gives the same reason;
+- `POST /scan/reddit` returns 503 and `/scan reddit` replies with the
+  reason; the deal rundown skips its Reddit sources.
+
+`discourse_web` still finds Reddit threads through web search.
+`REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
+feed path for as long as Reddit answers it. Devvit is no substitute:
+its FAQ sends external scripts and integrations to the Data API, and
+its rules allow only Gemini and ChatGPT as LLMs.
+
+If Reddit approves a Data API request, the steps below still apply.
 
 **Step 1: Create the script app**
 

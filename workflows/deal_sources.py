@@ -224,6 +224,9 @@ async def fetch_reddit(
     health = SearchHealth()
     if await reddit_search.is_configured():
         return await _reddit_oauth_new(subreddits, health), reddit_status(health)
+    if reddit_search.retired():
+        health.mode = "retired"
+        return [], reddit_status(health)
 
     health.mode = "rss"
     out: list[Listing] = []

@@ -37,6 +37,7 @@ from typing import Any, Literal
 import httpx
 
 import llm_proxy
+import reddit_search
 import tenant_profile
 from errors import UpstreamError
 from github_search import search_repos
@@ -238,19 +239,17 @@ def channel_health() -> dict[str, dict[str, Any]]:
     report: dict[str, dict[str, Any]] = {}
 
     # discourse / Reddit
-    reddit_configured = bool(
-        os.getenv("REDDIT_CLIENT_ID")
-        and os.getenv("REDDIT_CLIENT_SECRET")
-        and os.getenv("REDDIT_USERNAME")
-        and os.getenv("REDDIT_PASSWORD")
-    )
+    reddit_configured = reddit_search.has_credentials()
     report["discourse"] = {
         "source": "reddit",
         "configured": reddit_configured,
     }
-    if not reddit_configured:
+    if reddit_search.retired():
+        report["discourse"]["reason"] = reddit_search.RETIRED_REASON
+    elif not reddit_configured:
         report["discourse"]["reason"] = (
-            "REDDIT_CLIENT_ID/SECRET/USERNAME/PASSWORD not set"
+            "REDDIT_CLIENT_ID/SECRET/USERNAME/PASSWORD not set; "
+            "using the keyless fallback (REDDIT_PUBLIC_FALLBACK)"
         )
 
     # code / GitHub
@@ -289,6 +288,8 @@ def channel_health() -> dict[str, dict[str, Any]]:
 
 async def _fetch_reddit(topic: str, **kwargs: Any) -> list[Finding]:
     """Wrap reddit_search.search_subreddits and emit Findings."""
+    if reddit_search.retired():
+        raise reddit_search.RedditRetired()
 
     subreddits = kwargs.get("subreddits") or tenant_profile.default_subreddits()
     posts = await search_subreddits(
@@ -571,7 +572,13 @@ async def orchestrate_research(
     if not topic or not topic.strip():
         raise ValueError("topic is required")
 
-    selected = channels or list(_DEFAULT_CHANNELS)
+    selected = channels or [
+        c
+        for c in _DEFAULT_CHANNELS
+        # A retired Reddit is left out of the default fan-out, not
+        # reported as a failed channel on every request.
+        if not (c == "discourse" and reddit_search.retired())
+    ]
     selected = ["discourse_web" if c == "web" else c for c in selected]
 
     mod = sys.modules[__name__]
