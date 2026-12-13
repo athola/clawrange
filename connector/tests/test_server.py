@@ -547,3 +547,78 @@ def test_brain_list_pages_leaves_bodies_out(monkeypatch):
             "updated_at": "2026-12-12",
         }
     ]
+
+
+# ── Defence in depth: the tool gate holds on its own (review I1) ─────
+
+
+def _token_for(login):
+    from fastmcp.server.auth import AccessToken
+
+    return AccessToken(
+        token="t",
+        client_id=server.HOSTED_CLIENT_ID,
+        scopes=["read:user"],
+        expires_at=2**33,
+        claims={"login": login},
+    )
+
+
+def _mcp_rpc(client, method, params=None, session=None, rid=2):
+    headers = {**MCP_HEADERS, "authorization": "Bearer t"}
+    if session:
+        headers["mcp-session-id"] = session
+    body = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if rid is not None:
+        body["id"] = rid
+    r = client.post("/mcp", json=body, headers=headers)
+    assert r.status_code in (200, 202), r.text
+    data = [ln[5:] for ln in r.text.splitlines() if ln.startswith("data:")]
+    import json
+
+    return r, (json.loads(data[-1]) if data else (r.json() if r.content else None))
+
+
+def _tool_names(http_client):
+    r, _ = _mcp_rpc(http_client, "initialize", INIT["params"], rid=1)
+    session = r.headers.get("mcp-session-id")
+    _mcp_rpc(http_client, "notifications/initialized", session=session, rid=None)
+    _, listed = _mcp_rpc(http_client, "tools/list", session=session)
+    return session, [t["name"] for t in listed["result"]["tools"]]
+
+
+@pytest.mark.parametrize(
+    ("login", "sees_tools"), [("owner", True), ("stranger", False)]
+)
+def test_tools_need_an_allowed_login_even_with_a_valid_token(
+    monkeypatch, http_client, login, sees_tools
+):
+    """If the token layer ever let a stranger through, the tools stay shut.
+
+    The token check is patched to accept anyone, so only the tool gate
+    (``AuthMiddleware(owner_only)``) stands between a stranger and the tools.
+    """
+
+    async def any_token(self, token):
+        return _token_for(login)
+
+    monkeypatch.setattr(server.ClaudeGitHubProvider, "load_access_token", any_token)
+    session, names = _tool_names(http_client)
+    assert bool(names) is sees_tools
+    if not sees_tools:
+        _, called = _mcp_rpc(
+            http_client,
+            "tools/call",
+            {"name": "task_list", "arguments": {}},
+            session=session,
+            rid=3,
+        )
+        assert "error" in called or called["result"].get("isError")
+
+
+def test_sign_in_asks_github_only_to_read_the_profile(monkeypatch, provider):
+    """GitHub's default "user" scope can edit the profile; read:user cannot."""
+    assert provider.required_scopes == ["read:user"]
+    for client_id in server.CLIENTS:
+        client = asyncio.run(provider.get_client(client_id))
+        assert client.scope == "read:user"

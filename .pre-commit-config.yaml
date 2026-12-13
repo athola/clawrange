@@ -79,6 +79,15 @@ repos:
         # Full async+sync suite (~80s), gated at pre-push — not commit —
         # to keep commits fast. Requires `pre-commit install
         # --hook-type pre-push` to fire on push.
+      - id: connector-test
+        name: connector tests (pinned fastmcp, auth over HTTP)
+        # Separate from pytest: the connector pins its own fastmcp, which
+        # the workflows environment does not install.
+        entry: make connector-test
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push]
 
   # Docker compose validation
   - repo: https://github.com/IamTheFij/docker-pre-commit
