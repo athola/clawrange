@@ -122,12 +122,13 @@ async def morning_scan_generator(
         topic_str = ", ".join(topics[:3]) if topics else slug
         sub_str = ", ".join(subreddits[:5]) if subreddits else "project defaults"
 
-        desc = (
-            f"Scan reddit for {slug}: search '{topic_str}' across {sub_str}. "
-            f"Surface posts where commenting would be relevant."
-        )
-        brain_db.create_task(desc, priority=3, source="schedule")
-        logger.info("morning_scan: enqueued reddit task for %s", slug)
+        if not reddit_search.retired():
+            desc = (
+                f"Scan reddit for {slug}: search '{topic_str}' across {sub_str}. "
+                f"Surface posts where commenting would be relevant."
+            )
+            brain_db.create_task(desc, priority=3, source="schedule")
+            logger.info("morning_scan: enqueued reddit task for %s", slug)
 
         term_str = ", ".join(search_terms[:3]) if search_terms else topic_str
         desc2 = (
@@ -1056,7 +1057,12 @@ async def hot_pulse_generator(
 
     n_picks = sum(len(v) for v in by_project.values())
     outage = health.requests > 0 and health.ok == 0
-    health_note = health.summary() if health.requests else "no reddit requests"
+    if health.requests:
+        health_note = health.summary()
+    elif health.mode == "retired":
+        health_note = "reddit retired"
+    else:
+        health_note = "no reddit requests"
 
     # Update the schedule's last_run/last_status so the operator can
     # see the cron is firing even on silent cycles. APScheduler-driven

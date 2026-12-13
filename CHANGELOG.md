@@ -25,6 +25,13 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 - **Upgrade before adding `todo_lists`** to `config/homelab/ha-local.yaml`.
   An older build does not know the key and drops the whole file, your
   `ignore_entities` and `actions` included.
+- **Reddit without credentials is retired.** With no `REDDIT_*`
+  credentials nothing calls Reddit any more: reports show it as
+  retired, not as an outage, `morning_scan` queues GitHub tasks only,
+  `/research` drops `discourse` from its defaults and `POST /scan/reddit`
+  returns 503. Reddit stopped issuing self-service keys and is ending
+  keyless access. Set `REDDIT_PUBLIC_FALLBACK=1` to keep the old keyless
+  path while it lasts.
 
 ### Added
 

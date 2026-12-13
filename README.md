@@ -26,7 +26,8 @@ port 11434 if you run one; the stack does not start it.
 - [OpenRouter API key](https://openrouter.ai/settings/keys) with $10+ balance
 - Optional: a logged-in `claude` CLI and tmux for the `claude-sub`
   tier (`make claude-bridge`), Telegram bot token, Reddit
-  script-app credentials, GitHub PAT: see `.env.example`
+  script-app credentials (Reddit now approves these by hand; without
+  them the Reddit source is retired), GitHub PAT: see `.env.example`
 
 ## Quick Start
 

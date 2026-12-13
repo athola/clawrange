@@ -189,6 +189,7 @@ services:
       - REDDIT_USER_AGENT=${REDDIT_USER_AGENT:-clawrange-marketing-bot/0.1}
       # Empty -> the scanner's built-in agent for the keyless Atom fallback.
       - REDDIT_FEED_USER_AGENT=${REDDIT_FEED_USER_AGENT:-}
+      - REDDIT_PUBLIC_FALLBACK=${REDDIT_PUBLIC_FALLBACK:-}
       - GITHUB_PAT=${GITHUB_PAT:-}
       # Paper sleeves: Tiingo EOD prices for the ETF sleeve (optional; unset
       # means that sleeve reports "not configured" and crypto still runs).

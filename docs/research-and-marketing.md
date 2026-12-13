@@ -43,7 +43,7 @@ ranked, deduplicated, citation-bearing findings.
 
 | Channel | Source | Notes |
 |---------|--------|-------|
-| `discourse` | Reddit subreddits | Default subs come from the active profile (`reddit.default_subreddits`, else the tracked projects' subreddits). Override with `subreddits`. |
+| `discourse` | Reddit subreddits | Default subs come from the active profile (`reddit.default_subreddits`, else the tracked projects' subreddits). Override with `subreddits`. Left out of the default channels while Reddit is retired (no credentials); requested explicitly it reports the reason in `errors`. |
 | `code` | GitHub repos | Default `min_stars=50`. |
 | `discourse_web` (or `web`) | OpenRouter `:online` web search through the proxy's search tier | Returns one synthesized summary finding per call. Needs `OPENROUTER_API_KEY` and a balance above the floor. |
 | `academic` | arXiv and Semantic Scholar | Public, no API key. Fans out both in parallel. If one source fails the other's findings are returned; the channel fails only when both do. |
@@ -102,7 +102,7 @@ query, and dumps the top 3 findings with confidence flags.
       "confidence": "medium"
     }
   ],
-  "errors": {"discourse": "reddit creds not configured"},
+  "errors": {"code": "GitHub repo search failed: ..."},
   "total": 12,
   "session_id": "a1b2c3d4e5f6"
 }
@@ -237,7 +237,7 @@ workflows service (the default `starter` profile seeds none):
 
 | Name | Cron suggestion | What it does |
 |------|-----------------|--------------|
-| `morning_scan` | `0 8 * * *` | Reddit and GitHub scan tasks per project (queue-only) |
+| `morning_scan` | `0 8 * * *` | Reddit and GitHub scan tasks per project (queue-only; GitHub only while Reddit is retired) |
 | `morning_digest` | `0 8 * * *` (auto-seeded) | Daily outreach rundown: Reddit, Hacker News, GitHub issues and web search, with an LLM read and action items, always delivered to Telegram |
 | `weekly_traffic` | `0 8 * * 1` | Stargazer / clone deltas per repo |
 | `awesome_lists_watch` | `0 10 * * 3` | PR-target reminders for awesome-lists |
@@ -299,10 +299,28 @@ Override at runtime with `kwargs` on the schedule:
 
 #### Reddit API access: script-app setup
 
-Without credentials the digest falls back to Reddit's unauthenticated
-JSON endpoint, which Reddit now answers with 403/429 for most requests.
-In practice Reddit evidence needs a script app. Until one is configured,
-the rundown lists this under **Setup needed** every morning.
+Without credentials Reddit is **retired**. Reddit stopped issuing
+self-service API keys in late 2025 (new script apps need its approval,
+and reddit.com/prefs/apps may refuse with "max clients reached"), and
+it is ending RSS and keyless access during 2026-2027. So with no
+`REDDIT_*` credentials nothing calls Reddit:
+
+- the digest and hot pulse show `Reddit ✓ retired (no API access)` and
+  record `reddit retired`, never an outage;
+- `morning_scan` queues GitHub tasks only;
+- `/research` leaves `discourse` out of its default channels, and asking
+  for it explicitly returns the retirement reason in `errors`;
+  `/healthz/research` gives the same reason;
+- `POST /scan/reddit` returns 503 and `/scan reddit` replies with the
+  reason; the deal rundown skips its Reddit sources.
+
+`discourse_web` still finds Reddit threads through web search.
+`REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
+feed path for as long as Reddit answers it. Devvit is no substitute:
+its FAQ sends external scripts and integrations to the Data API, and
+its rules allow only Gemini and ChatGPT as LLMs.
+
+If Reddit approves a Data API request, the steps below still apply.
 
 **Step 1: Create the script app**
 
