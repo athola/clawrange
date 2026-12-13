@@ -73,22 +73,7 @@ contract MockVault {
     }
 }
 
-/// Stands in for the unwritten profit policy so the rest of the contract can be
-/// tested. It enforces no floor and no NotProfitable error: never ship it.
-contract NoFloorFlashArb is FlashArb {
-    constructor(address vault_) FlashArb(vault_) {}
-
-    function _checkProfit(uint256 before, uint256 afterBal, uint256 fee, uint256)
-        internal
-        pure
-        override
-        returns (uint256)
-    {
-        return afterBal - before - fee;
-    }
-}
-
-/// Offline tests for everything but the profit policy: no RPC, no fork.
+/// Offline tests of the deployed contract, profit policy included: no RPC, no fork.
 contract FlashArbMockTest is Test {
     uint256 internal constant AMOUNT = 10_000;
     uint256 internal constant FEE = 7;
@@ -98,12 +83,12 @@ contract FlashArbMockTest is Test {
     MockVault internal vault = new MockVault();
     MockRouter internal buy = new MockRouter(11_000); // +10%
     MockRouter internal sell = new MockRouter(10_000);
-    NoFloorFlashArb internal arb;
+    FlashArb internal arb;
     address internal owner = makeAddr("owner");
 
     function setUp() public {
         vm.prank(owner);
-        arb = new NoFloorFlashArb(address(vault));
+        arb = new FlashArb(address(vault));
         loan.mint(address(vault), 1_000_000);
         loan.mint(address(sell), 1_000_000);
         mid.mint(address(buy), 1_000_000);
@@ -129,6 +114,37 @@ contract FlashArbMockTest is Test {
         FlashArb.Params memory p = _params();
         (p.buyMinOut, p.sellMinOut) = (11_000, 11_000);
         vm.prank(owner);
+        arb.execute(p);
+    }
+
+    /// The swaps leave 1_000 over the loan and owe FEE, so the profit is
+    /// 1_000 - FEE. A floor of exactly that passes; one more reverts with the
+    /// balance and the requirement, so execute() must pass the caller's floor
+    /// and the real fee to the policy.
+    function test_ProfitAtExactlyTheFloorPasses() public {
+        FlashArb.Params memory p = _params();
+        p.minProfit = 1_000 - FEE;
+        vm.prank(owner);
+        assertEq(arb.execute(p), 1_000 - FEE);
+    }
+
+    function test_RevertWhen_ProfitBelowTheFloor() public {
+        FlashArb.Params memory p = _params();
+        p.minProfit = 1_000 - FEE + 1;
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(FlashArb.NotProfitable.selector, 11_000, AMOUNT + 1_001));
+        arb.execute(p);
+        assertEq(loan.balanceOf(owner), 0, "nothing swept on a revert");
+    }
+
+    /// A trade that loses money reverts as NotProfitable, never as a Panic.
+    function test_RevertWhen_TradeLoses() public {
+        MockRouter flat = new MockRouter(10_000);
+        mid.mint(address(flat), 1_000_000);
+        FlashArb.Params memory p = _params();
+        p.buyRouter = address(flat);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(FlashArb.NotProfitable.selector, AMOUNT, AMOUNT + FEE));
         arb.execute(p);
     }
 

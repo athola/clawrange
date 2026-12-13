@@ -156,8 +156,8 @@ Tailscale and Caddy gateway.
   `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
   with the proxy token and exposes no deletes, homelab actions, persona
   approvals or schedule edits. See `docs/claude-connector.md`
-- `flasharb/`: Foundry project for a flash-loan arbitrage contract. Do not
-  deploy: unaudited, and the mainnet-fork tests need `MAINNET_RPC_URL`. `flasharb/lib` is
+- `flasharb/`: Foundry project for a flash-loan arbitrage contract. Internal
+  review only: read `flasharb/AUDIT.md` before deploying. `flasharb/lib` is
   git submodules
 - `scripts/`: Bash scripts for lifecycle and testing. `grant.sh` copies one
   file into `data/openclaw-grants`, the only host files OpenClaw can read

@@ -2,9 +2,11 @@
 
 Owner-only, atomic two-leg arbitrage funded by a Balancer V2 flash loan.
 
-**Do not deploy yet.** The contract is complete and its unit tests pass,
-but it is unaudited and the mainnet-fork tests (the only ones that trade
-against real pools) have not been run. The profit policy, `_checkProfit` in
+**Read [AUDIT.md](AUDIT.md) before deploying.** The contract is complete,
+its unit tests pass, and its fork tests passed against current mainnet
+state, but it has had an internal review only, and the deployment steps
+there (gas in the profit floor, a private relay, a small first trade) are
+on you. The profit policy, `_checkProfit` in
 `src/FlashArb.sol`, lands a trade only when the balance after both swaps
 covers the starting balance, the loan fee and `minProfit`; otherwise it
 reverts with `NotProfitable`. `test/FlashArbProfit.t.sol` specifies it.
