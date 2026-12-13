@@ -21,6 +21,7 @@ review a new public route would get in workflows/auth.py.
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections import deque
 from typing import Annotated, Any, Literal
@@ -92,8 +93,14 @@ def owner_only(ctx: AuthContext) -> bool:
 
 
 def _claude_document(client_id: str) -> bool:
-    """Whether a URL client id is a document on one of Claude's own hosts."""
-    host = urlsplit(client_id).hostname or ""
+    """Whether a URL client id is a document on one of Claude's own hosts.
+
+    Only plain URLs count: parsers disagree about tabs, newlines and
+    backslashes, and urlsplit drops the first two before it splits.
+    """
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._~/-]*", client_id):
+        return False
+    host = (urlsplit(client_id).hostname or "").lower()
     return any(host == h or host.endswith(f".{h}") for h in CLIENT_DOCUMENT_HOSTS)
 
 
@@ -133,8 +140,11 @@ class ClaudeGitHubProvider(GitHubProvider):
                 allowed_redirect_uri_patterns=patterns,
                 client_name=name,
             )
-        # A URL client id makes this server fetch that URL.
-        if "://" in client_id and not _claude_document(client_id):
+        # A URL client id makes this server fetch that URL. Everything else
+        # this server issues or knows (its own ids, GitHub's) is a plain word.
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", client_id) and not _claude_document(
+            client_id
+        ):
             return None
         return await super().get_client(client_id)
 

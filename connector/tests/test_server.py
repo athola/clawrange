@@ -499,6 +499,13 @@ def test_owner_gets_a_token_that_dies_with_the_allowlist(monkeypatch, provider):
         ("https://claude.ai.evil.example/client", False),
         ("https://evilclaude.ai/client", False),
         ("https://claude.ai@evil.example/client", False),
+        # urlsplit drops tabs and newlines, so these parse as ordinary URLs.
+        ("https:\n//evil.example/client", False),
+        ("https:/\t/evil.example/client", False),
+        ("https://evil.example\\\\@claude.ai/client", False),
+        ("https://claude.ai\\\\.evil.example/client", False),
+        ("HTTPS://evil.example/client", False),
+        ("http://claude.ai/client", False),
     ],
 )
 def test_only_claude_client_documents_are_fetched(monkeypatch, provider, url, fetched):
