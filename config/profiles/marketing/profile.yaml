@@ -142,7 +142,7 @@ assistant:
     After the morning standup:
     1. Run a /research session on whichever topic feels live (one of:
        "claude code plugins this week", "AI agent frameworks shipping",
-       "trade skill knowledge capture tooling").
+       "syncing skills and MCP servers across coding agents").
     2. Trigger the `content_idea` generator so each tracked project
        gets one fresh draft prompt.
     3. Surface the top 3 ideas in the standup reply with a one-line
@@ -284,9 +284,9 @@ seeds:
     - LocalLLaMA
     - SideProject
     search_terms:
-    - sync claude code skills
-    - skills across coding agents
-    - mcp server for skills
+    - agent skills
+    - skills sync
+    - mcp skills
     posture: 'Lead with: one set of skills, commands and MCP servers kept in step across coding
       agents, from the CLI or over MCP. Answer the setup question first; mention skrills only when
       the thread is about sharing or syncing agent configuration.'
@@ -413,9 +413,9 @@ seeds:
       - 'Syncing skills, commands and MCP servers across coding agents (Claude Code,
         Codex, Gemini CLI and others), and driving such a tool over MCP from chat
         assistants: existing tools, gaps and positioning (skrills)'
-      - 'Claude Code plugin and skill discovery in 2025: marketplaces, awesome-lists,
+      - 'Claude Code plugin and skill discovery: marketplaces, awesome-lists,
         and developer-workflow gaps (claude-night-market)'
-      - 'AI-assisted resume and job-application tooling in 2025: differentiation and
+      - 'AI-assisted resume and job-application tooling: differentiation and
         unmet needs (simple-resume)'
 
 # Curated lists the awesome_lists_watch generator checks for every tracked

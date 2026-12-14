@@ -36,9 +36,9 @@
         "SideProject"
       ],
       "search_terms": [
-        "sync claude code skills",
-        "skills across coding agents",
-        "mcp server for skills"
+        "agent skills",
+        "skills sync",
+        "mcp skills"
       ],
       "posture": "Lead with: one set of skills, commands and MCP servers kept in step across coding agents, from the CLI or over MCP. Answer the setup question first; mention skrills only when the thread is about sharing or syncing agent configuration."
     },
@@ -187,8 +187,8 @@
       "kwargs": {
         "topics": [
           "Syncing skills, commands and MCP servers across coding agents (Claude Code, Codex, Gemini CLI and others), and driving such a tool over MCP from chat assistants: existing tools, gaps and positioning (skrills)",
-          "Claude Code plugin and skill discovery in 2025: marketplaces, awesome-lists, and developer-workflow gaps (claude-night-market)",
-          "AI-assisted resume and job-application tooling in 2025: differentiation and unmet needs (simple-resume)"
+          "Claude Code plugin and skill discovery: marketplaces, awesome-lists, and developer-workflow gaps (claude-night-market)",
+          "AI-assisted resume and job-application tooling: differentiation and unmet needs (simple-resume)"
         ]
       }
     }
