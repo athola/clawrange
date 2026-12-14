@@ -165,13 +165,15 @@ class TestCallers:
 
 
 class TestResearch:
-    def test_health_names_the_retirement(self, retired):
+    def test_health_names_the_retirement(self, retired, monkeypatch):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         report = research.channel_health()["discourse"]
         assert report["configured"] is False
         assert "retired" in report["reason"]
 
     @pytest.mark.asyncio
     async def test_default_fan_out_leaves_reddit_out(self, retired, monkeypatch):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         called = []
 
         async def fake(name):
@@ -191,6 +193,7 @@ class TestResearch:
         assert not result.get("errors")
 
     @pytest.mark.asyncio
-    async def test_asking_for_reddit_reports_why(self, retired):
+    async def test_asking_for_reddit_reports_why(self, retired, monkeypatch):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         with pytest.raises(reddit_search.RedditRetired, match="retired"):
             await research._fetch_reddit("t")

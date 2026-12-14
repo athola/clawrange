@@ -726,8 +726,9 @@ class ResearchRequest(BaseModel):
 async def run_research(body: ResearchRequest, brain_db: Brain):
     """Run a multi-source research session and return ranked findings.
 
-    Channels default to discourse (Reddit), code (GitHub), and
-    discourse_web (the proxy's web-search tier). Findings are deduplicated by URL,
+    Channels default to discourse (Reddit, through web search while it is
+    retired), code (GitHub), and discourse_web (the proxy's web-search
+    tier). Findings are deduplicated by URL,
     ranked with authority and recency bonuses, and tagged with a
     confidence flag based on cross-channel triangulation.
 

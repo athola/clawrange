@@ -43,7 +43,7 @@ ranked, deduplicated, citation-bearing findings.
 
 | Channel | Source | Notes |
 |---------|--------|-------|
-| `discourse` | Reddit subreddits | Default subs come from the active profile (`reddit.default_subreddits`, else the tracked projects' subreddits). Override with `subreddits`. Left out of the default channels while Reddit is retired (no credentials); requested explicitly it reports the reason in `errors`. |
+| `discourse` | Reddit subreddits | Default subs come from the active profile (`reddit.default_subreddits`, else the tracked projects' subreddits). Override with `subreddits`. While Reddit is retired (no credentials) it reads Reddit threads through a site-limited web search instead (source `reddit-web`, about $0.006 a call, engagement unknown), over all of Reddit unless `subreddits` is given. Without `OPENROUTER_API_KEY` too it is left out of the default channels, and requested explicitly it reports the reason in `errors`. |
 | `code` | GitHub repos | Default `min_stars=50`. |
 | `discourse_web` (or `web`) | OpenRouter `:online` web search through the proxy's search tier | Returns one synthesized summary finding per call. Needs `OPENROUTER_API_KEY` and a balance above the floor. |
 | `academic` | arXiv and Semantic Scholar | Public, no API key. Fans out both in parallel. If one source fails the other's findings are returned; the channel fails only when both do. |
@@ -309,9 +309,10 @@ it is ending RSS and keyless access during 2026-2027. So with no
   `reddit retired`, never an outage;
 - the hot pulse reads Reddit through web search instead (below);
 - `morning_scan` queues GitHub tasks only;
-- `/research` leaves `discourse` out of its default channels, and asking
-  for it explicitly returns the retirement reason in `errors`;
-  `/healthz/research` gives the same reason;
+- `/research` reads Reddit threads for `discourse` through web search
+  (below); without `OPENROUTER_API_KEY` it leaves `discourse` out of its
+  default channels, and asking for it explicitly returns the retirement
+  reason in `errors`. `/healthz/research` says which;
 - `POST /scan/reddit` returns 503 and `/scan reddit` replies with the
   reason; the deal rundown skips its Reddit sources.
 
@@ -334,8 +335,13 @@ stopped the searches. Without an OpenRouter key the pulse keeps
 Expect a pick or two a day: most search results are older threads.
 
 `discourse_web` uses the plain `:online` search. It finds web pages but
-cited no Reddit page when probed on 2026-12-13, so do not count on it
-for Reddit threads. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
+cited no Reddit page when probed on 2026-12-13, so Reddit threads for
+research come from `discourse` instead: the same site-limited search
+the pulse uses, run once per request over all of Reddit (probed on
+2026-12-14: 9 or 10 threads a topic, from topical subreddits the
+profile's list lacks). It keeps old threads, since they are still
+evidence, and reads or writes none of the pulse's marks; it shares the
+`site-search` breaker. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
 feed path for as long as Reddit answers it. Devvit is no substitute:
 its FAQ sends external scripts and integrations to the Data API, and
 its rules allow only Gemini and ChatGPT as LLMs.

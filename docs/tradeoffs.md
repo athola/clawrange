@@ -128,9 +128,18 @@ is not built.
   results are old threads the window drops: in the probe 4 of 13 threads
   were within 30 days of the newest. Expect a pick or two a day, not a
   steady stream.
-- **Follow-up, not done here**: `discourse_web` searches the web but cited
-  no Reddit page in those probes, while TR-028 counted on it for Reddit
-  evidence. Giving it the same site-limited search is a separate change.
+- **Research**: `discourse_web` searches the web but cited no Reddit page
+  in those probes, while TR-028 counted on it for Reddit evidence. So
+  while Reddit is retired the research `discourse` channel runs the same
+  site-limited search (`research._fetch_reddit_web`), not `discourse_web`:
+  a failed Reddit search then lands in `errors` under its own channel
+  while the `:online` summary still returns. It searches all of Reddit
+  unless the request names subreddits (probed 2026-12-14: the profile's
+  three subreddits pulled every topic toward them, while all of Reddit
+  found r/mcp, r/sqlite and r/skilledtrades threads), keeps old threads
+  and touches no pulse mark. Its findings are stored with the session
+  and reach the LLM, unlike the pulse's snippets; each is capped at 300
+  characters.
 - **Evidence**: `workflows/reddit_web.py`, `llm_proxy.search_citations`,
   `generators._collect_web_pulse_candidates`,
   `workflows/tests/test_reddit_web.py`.
@@ -152,7 +161,8 @@ is not built.
   `discourse` in the default research fan-out). This achieves reports
   that stop raising a daily outage and asking for a key that can no
   longer be created, accepting that Reddit evidence now comes only
-  indirectly, from `discourse_web` web search.
+  indirectly, from web search (since TR-029, a site-limited search in the
+  `discourse` channel).
 - **Constraints kept**: an outage is still never read as an empty result.
   Credentials, if Reddit approves a Data API request, switch the OAuth
   path back on unchanged. `REDDIT_PUBLIC_FALLBACK=1` restores the

@@ -9,7 +9,8 @@ triangulation bonus all mirror the tome plugin so future
 cross-pollination is cheap.
 
 Channels (the default request runs the first three):
-- discourse: Reddit subreddits
+- discourse: Reddit subreddits; while Reddit is retired, Reddit threads a
+  site-limited web search cites (TR-029)
 - code: GitHub repos
 - discourse_web (alias 'web'): web search via the proxy's OpenRouter
   `:online` tier
@@ -38,6 +39,7 @@ import httpx
 
 import llm_proxy
 import reddit_search
+import reddit_web
 import tenant_profile
 from errors import UpstreamError
 from github_search import search_repos
@@ -244,7 +246,14 @@ def channel_health() -> dict[str, dict[str, Any]]:
         "source": "reddit",
         "configured": reddit_configured,
     }
-    if reddit_search.retired():
+    if reddit_search.retired() and reddit_web.configured():
+        report["discourse"] = {
+            "source": "reddit-web-search",
+            "configured": True,
+            "reason": "Reddit is retired; threads come from a site-limited "
+            "web search (TR-029)",
+        }
+    elif reddit_search.retired():
         report["discourse"]["reason"] = reddit_search.RETIRED_REASON
     elif not reddit_configured:
         report["discourse"]["reason"] = (
@@ -287,9 +296,12 @@ def channel_health() -> dict[str, dict[str, Any]]:
 
 
 async def _fetch_reddit(topic: str, **kwargs: Any) -> list[Finding]:
-    """Wrap reddit_search.search_subreddits and emit Findings."""
+    """Reddit findings: the Reddit API while it is usable, and while it is
+    retired the threads a site-limited web search cites (TR-029)."""
     if reddit_search.retired():
-        raise reddit_search.RedditRetired()
+        if not reddit_web.configured():
+            raise reddit_search.RedditRetired()
+        return await _fetch_reddit_web(topic, **kwargs)
 
     subreddits = kwargs.get("subreddits") or tenant_profile.default_subreddits()
     posts = await search_subreddits(
@@ -309,6 +321,32 @@ async def _fetch_reddit(topic: str, **kwargs: Any) -> list[Finding]:
             metadata={"score": getattr(p, "score", 0)},
         )
         for p in posts
+    ]
+
+
+async def _fetch_reddit_web(topic: str, **kwargs: Any) -> list[Finding]:
+    """Reddit threads a site-limited web search cites for `topic`.
+
+    All of Reddit unless the request names `subreddits`: research topics
+    reach past the profile's subreddits, and the search finds topical ones
+    (r/sqlite for a sqlite question) that a fixed list would miss. There is
+    no freshness window, as an old thread is still evidence, and no pulse
+    mark is read or written. Engagement is unknown, so no score is given.
+    """
+    result = await reddit_web.search(
+        topic, kwargs.get("subreddits") or [], kwargs.get("limit", 10)
+    )
+    return [
+        Finding(
+            source="reddit-web",
+            channel="discourse",
+            title=p.title,
+            url=p.url,
+            relevance=0.5,
+            summary=(p.snippet or "")[:300],
+            metadata={"subreddit": p.subreddit, "engagement_known": False},
+        )
+        for p in result.posts
     ]
 
 
@@ -549,7 +587,8 @@ async def orchestrate_research(
     """Run a multi-source research session and return ranked findings.
 
     Channels (default: discourse, code, discourse_web):
-    - 'discourse'      -> Reddit subreddits via `_fetch_reddit`
+    - 'discourse'      -> Reddit subreddits via `_fetch_reddit` (web search
+      while Reddit is retired)
     - 'code'           -> GitHub repos via `_fetch_github`
     - 'discourse_web'  -> web search summary (OpenRouter `:online`) via
       `_fetch_web` (also accepted as the shorthand 'web')
@@ -575,9 +614,11 @@ async def orchestrate_research(
     selected = channels or [
         c
         for c in _DEFAULT_CHANNELS
-        # A retired Reddit is left out of the default fan-out, not
-        # reported as a failed channel on every request.
-        if not (c == "discourse" and reddit_search.retired())
+        # A retired Reddit with no web search is left out of the default
+        # fan-out, not reported as a failed channel on every request.
+        if not (
+            c == "discourse" and reddit_search.retired() and not reddit_web.configured()
+        )
     ]
     selected = ["discourse_web" if c == "web" else c for c in selected]
 
