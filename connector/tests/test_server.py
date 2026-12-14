@@ -678,4 +678,66 @@ def test_probe_keeps_every_feature_when_workflows_is_unreachable(monkeypatch):
         raise server.httpx.ConnectError("refused")
 
     monkeypatch.setattr(server.httpx, "get", down)
-    assert server.probe_features() == set(server.PROFILE_FEATURES)
+    assert server.probe_features(wait=0) == set(server.PROFILE_FEATURES)
+
+
+def test_probe_waits_for_workflows_to_come_up(monkeypatch):
+    """After a reboot Docker starts both containers at once (review F3)."""
+    tries = []
+    now = [0.0]
+
+    def flaky(url, timeout):
+        tries.append(url)
+        if len(tries) <= 2:  # first round: both routes refuse
+            raise server.httpx.ConnectError("refused")
+        return SimpleNamespace(status_code=404 if url.endswith("/crm") else 200)
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(server.httpx, "get", flaky)
+    found = server.probe_features(wait=30, sleep=sleep, clock=lambda: now[0])
+    assert found == {"homelab"}
+    assert 0 < now[0] < 30
+
+
+def test_probe_gives_up_after_its_wait(monkeypatch):
+    now = [0.0]
+
+    def down(url, timeout):
+        raise server.httpx.ConnectError("refused")
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(server.httpx, "get", down)
+    found = server.probe_features(wait=5, sleep=sleep, clock=lambda: now[0])
+    assert found == set(server.PROFILE_FEATURES)
+    assert 5 <= now[0] < 7
+
+
+def test_instructions_name_only_the_tools_on_offer():
+    """Claude must not offer CRM help the connector cannot give (review F5)."""
+
+    def instructions(features):
+        return server.create_server(None, features=features).instructions
+
+    assert "CRM" not in instructions(set()) and "homelab" not in instructions(set())
+    assert "CRM" in instructions({"crm"}) and "homelab" in instructions({"homelab"})
+
+
+def test_main_serves_only_the_probed_tools_and_says_so(monkeypatch, capfd):
+    """main() must pass the probe result on, and log it (review F2, F4)."""
+    served = []
+    monkeypatch.setattr(server, "probe_features", lambda: {"homelab"})
+    monkeypatch.setattr(server, "build_auth", lambda: None)
+    monkeypatch.setattr(server.FastMCP, "run", lambda self, **kw: served.append(self))
+    server.main()
+
+    async def names():
+        async with Client(served[0]) as c:
+            return {t.name for t in await c.list_tools()}
+
+    tools = asyncio.run(names())
+    assert "homelab_status" in tools and "crm_query" not in tools
+    assert "profile tools on: homelab" in capfd.readouterr().err
