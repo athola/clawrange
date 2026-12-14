@@ -20,6 +20,7 @@ review a new public route would get in workflows/auth.py.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import time
@@ -39,6 +40,7 @@ from mcp.server.auth.provider import RegistrationError, TokenError
 from pydantic import AnyUrl, Field
 from starlette.middleware import Middleware
 
+logger = logging.getLogger("clawrange.connector")
 WORKFLOWS_URL = os.environ.get("WORKFLOWS_URL", "http://workflows:5678").rstrip("/")
 PROXY_AUTH_TOKEN = os.environ.get("PROXY_AUTH_TOKEN", "")
 
@@ -355,7 +357,35 @@ def _shorten_result(task: dict[str, Any]) -> dict[str, Any]:
     return {**task, "result": f"{preview}… [shortened, use task_get]"}
 
 
-def create_server(auth: GitHubProvider | None = None) -> FastMCP:
+# Tools whose workflows routes exist only when the profile defines the
+# matching block. Each maps to the public health route that is mounted with it.
+PROFILE_FEATURES = {"crm": "/healthz/crm", "homelab": "/healthz/homelab"}
+
+
+def probe_features() -> set[str]:
+    """The profile features workflows serves, checked once at startup.
+
+    A feature is left out only when its health route is missing (404): any
+    other answer means the route is mounted. When workflows cannot be
+    reached every feature is kept, since a tool that errors says why, while
+    a hidden one stays hidden until the next restart.
+    """
+    found = set()
+    for feature, path in PROFILE_FEATURES.items():
+        try:
+            if httpx.get(f"{WORKFLOWS_URL}{path}", timeout=5.0).status_code != 404:
+                found.add(feature)
+        except httpx.HTTPError as exc:
+            logger.warning("connector: could not probe %s (%s); keeping it", path, exc)
+            found.add(feature)
+    return found
+
+
+def create_server(
+    auth: GitHubProvider | None = None, features: set[str] | None = None
+) -> FastMCP:
+    """``features`` names the profile-gated tools to offer; None offers all."""
+    enabled = set(PROFILE_FEATURES) if features is None else features
     mcp = FastMCP(
         name="ClawRange",
         instructions=(
@@ -516,21 +546,29 @@ def create_server(auth: GitHubProvider | None = None) -> FastMCP:
             "schedules": await _call("GET", "/sched"),
         }
 
-    @mcp.tool(annotations=READ)
-    async def homelab_status() -> Any:
-        """Live homelab summary (Home Assistant, Uptime Kuma, router census)."""
-        return await _call("GET", "/homelab/status")
+    if "homelab" in enabled:
 
-    @mcp.tool(annotations=READ)
-    async def crm_query(prompt: str) -> Any:
-        """Ask the CRM a question in plain words (lead-crm profile only)."""
-        return await _call("POST", "/crm/query", json={"prompt": prompt})
+        @mcp.tool(annotations=READ)
+        async def homelab_status() -> Any:
+            """Live homelab summary (Home Assistant, Uptime Kuma, router census)."""
+            return await _call("GET", "/homelab/status")
+
+    if "crm" in enabled:
+
+        @mcp.tool(annotations=READ)
+        async def crm_query(prompt: str) -> Any:
+            """Ask the CRM a question in plain words."""
+            return await _call("POST", "/crm/query", json={"prompt": prompt})
 
     return mcp
 
 
 def main() -> None:
-    mcp = create_server(build_auth())
+    features = probe_features()
+    logger.info(
+        "connector: profile tools on: %s", ", ".join(sorted(features)) or "none"
+    )
+    mcp = create_server(build_auth(), features=features)
     mcp.run(
         transport="http",
         host=os.environ.get("CONNECTOR_HOST", "0.0.0.0"),

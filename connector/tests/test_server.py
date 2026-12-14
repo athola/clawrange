@@ -622,3 +622,60 @@ def test_sign_in_asks_github_only_to_read_the_profile(monkeypatch, provider):
     for client_id in server.CLIENTS:
         client = asyncio.run(provider.get_client(client_id))
         assert client.scope == "read:user"
+
+
+# ── Profile-gated tools ───────────────────────────────────────────
+
+
+def _tool_list(features):
+    async def run():
+        async with Client(server.create_server(None, features=features)) as c:
+            return {t.name for t in await c.list_tools()}
+
+    return asyncio.run(run())
+
+
+def test_profile_gated_tools_are_left_out_when_the_profile_lacks_them():
+    names = _tool_list(set())
+    assert "crm_query" not in names and "homelab_status" not in names
+    assert "brain_search" in names and "stack_status" in names
+
+
+def test_profile_gated_tools_appear_when_enabled():
+    names = _tool_list({"crm", "homelab"})
+    assert {"crm_query", "homelab_status"} <= names
+
+
+@pytest.mark.parametrize(
+    ("codes", "expected"),
+    [
+        ({"crm": 404, "homelab": 200}, {"homelab"}),
+        ({"crm": 200, "homelab": 404}, {"crm"}),
+        # 503 is a mounted route reporting trouble: keep the tool.
+        ({"crm": 503, "homelab": 404}, {"crm"}),
+        ({"crm": 404, "homelab": 404}, set()),
+    ],
+)
+def test_probe_keeps_a_feature_unless_its_route_is_missing(
+    monkeypatch, codes, expected
+):
+    seen = []
+
+    def fake_get(url, timeout):
+        seen.append(url)
+        feature = url.rsplit("/", 1)[1]
+        return SimpleNamespace(status_code=codes[feature])
+
+    monkeypatch.setattr(server.httpx, "get", fake_get)
+    assert server.probe_features() == expected
+    assert all(u.startswith(server.WORKFLOWS_URL + "/healthz/") for u in seen)
+
+
+def test_probe_keeps_every_feature_when_workflows_is_unreachable(monkeypatch):
+    """Hiding a tool until the next restart is worse than one that errors."""
+
+    def down(url, timeout):
+        raise server.httpx.ConnectError("refused")
+
+    monkeypatch.setattr(server.httpx, "get", down)
+    assert server.probe_features() == set(server.PROFILE_FEATURES)

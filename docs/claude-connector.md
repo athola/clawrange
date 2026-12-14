@@ -24,8 +24,13 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `research_run` | `POST /research` | write, reaches the web |
 | `research_sessions` | `GET /research/sessions[/{id}]` | read |
 | `stack_status` | `/healthz`, `/tier`, `/sched` | read |
-| `homelab_status` | `GET /homelab/status` | read |
-| `crm_query` | `POST /crm/query` | read |
+| `homelab_status` | `GET /homelab/status` (profile has `homelab`) | read |
+| `crm_query` | `POST /crm/query` (profile has `crm`) | read |
+
+`homelab_status` and `crm_query` are offered only when the active profile
+turns them on. At startup the connector asks workflows for `/healthz/homelab`
+and `/healthz/crm` and leaves out a tool whose route is missing. After you
+change profiles, restart the connector (`make connector-start`).
 
 `task_list` returns the 20 newest pending tasks unless asked for another status
 or limit (up to 100), and shortens long results. `task_get` has the full text.
