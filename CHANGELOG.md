@@ -74,6 +74,12 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- `PATCH /sched/{id}` applies every field it is sent. A body with
+  `paused` used to drop `cron` and `kwargs` and still answer 200, so
+  `{"cron": "*/30 * * * *", "paused": false}` resumed the old cron. Now
+  the edit is applied first and the pause or resume last, a bad edit
+  (an empty `cron` included) fails with 400 before anything changes, and
+  an unknown id is 404.
 - The Claude connector no longer offers `crm_query` or `homelab_status`
   when the active profile does not turn them on, so Claude no longer
   picks a tool that can only fail.

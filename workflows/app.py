@@ -540,46 +540,44 @@ async def create_schedule(
 async def update_schedule(
     schedule_id: str, body: SchedulePatch, brain_db: Brain, scheduler: LiveScheduler
 ):
-    if body.paused is not None:
-        if body.paused:
-            return await pause_schedule(
-                scheduler,
-                brain_db,
-                schedule_id,
-            )
-        else:
-            return await resume_schedule(
-                scheduler,
-                brain_db,
-                schedule_id,
-            )
+    """Apply every field in the body: cron and kwargs first, then paused.
+
+    A bad edit fails with 400 before anything changes, so a request that
+    also asks to resume cannot leave the old schedule running.
+    """
+    existing = brain_db.get_schedule(schedule_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    result: dict[str, Any] | None = existing
 
     if body.cron is not None or body.kwargs is not None:
-        existing = brain_db.get_schedule(schedule_id)
-        if not existing:
-            raise HTTPException(status_code=404, detail="Schedule not found")
-        new_kwargs = (
+        cron = body.cron if body.cron is not None else existing["cron"]
+        kwargs = (
             body.kwargs
             if body.kwargs is not None
             else json.loads(existing.get("kwargs") or "{}")
         )
         try:
-            validate_schedule(
-                existing["kind"], body.cron or existing["cron"], new_kwargs
-            )
+            validate_schedule(existing["kind"], cron, kwargs)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return await add_schedule(
+        # add_schedule keeps the stored paused state, so the order holds.
+        result = await add_schedule(
             scheduler,
             brain_db,
             schedule_id,
             existing["name"],
             existing["kind"],
-            body.cron or existing["cron"],
-            new_kwargs,
+            cron,
+            kwargs,
         )
 
-    return brain_db.get_schedule(schedule_id)
+    if body.paused is True:
+        result = await pause_schedule(scheduler, brain_db, schedule_id)
+    elif body.paused is False:
+        result = await resume_schedule(scheduler, brain_db, schedule_id)
+
+    return result
 
 
 @router.delete("/sched/{schedule_id}")

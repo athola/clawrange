@@ -277,6 +277,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET/POST/DELETE /projects` and `/projects/{slug}`
 - `GET/POST/PATCH/DELETE /sched` and `/sched/{id}`, `POST /sched/{id}/run`
   (returns `{status: ok|delivery_failed|error, schedule_id, last_status}`)
+- `PATCH /sched/{id}` takes `cron`, `kwargs` (an object) and `paused`, alone
+  or together: the edit is applied first, the pause or resume last. A bad
+  edit is 400 and changes nothing; an unknown id is 404
 - `POST /scan/reddit`, `POST /scan/github`, `POST /scan/web`: a scan whose
   upstream failed returns 502 with the reason, never an empty 200; a
   retired Reddit returns 503 with the reason

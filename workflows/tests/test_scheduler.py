@@ -1,5 +1,6 @@
 """Scheduler: cron translation, pause/resume lifecycle, validation, catch-up."""
 
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -111,6 +112,43 @@ class TestRoutes:
         assert r.status_code == 400
         assert brain_db.get_schedule("p1")["cron"] == "0 9 * * *"
 
+    def test_patch_applies_cron_and_resume_together(self, client, brain_db):
+        brain_db.upsert_schedule("p2", "p", "morning_scan", "*/5 * * * *")
+        brain_db.set_schedule_paused("p2", True)
+        r = client.patch("/sched/p2", json={"cron": "*/30 * * * *", "paused": False})
+        assert r.status_code == 200
+        row = brain_db.get_schedule("p2")
+        assert (row["cron"], row["paused"]) == ("*/30 * * * *", 0)
+        assert (r.json()["cron"], r.json()["paused"]) == ("*/30 * * * *", 0)
+
+    def test_patch_applies_kwargs_and_pause_together(self, client, brain_db):
+        brain_db.upsert_schedule("p3", "p", "morning_scan", "0 9 * * *")
+        kwargs = {"project_slugs": ["skrills"]}
+        r = client.patch("/sched/p3", json={"kwargs": kwargs, "paused": True})
+        assert r.status_code == 200
+        row = brain_db.get_schedule("p3")
+        assert (json.loads(row["kwargs"]), row["paused"]) == (kwargs, 1)
+
+    def test_patch_with_bad_cron_does_not_resume(self, client, brain_db):
+        brain_db.upsert_schedule("p4", "p", "morning_scan", "0 9 * * *")
+        brain_db.set_schedule_paused("p4", True)
+        r = client.patch("/sched/p4", json={"cron": "bad", "paused": False})
+        assert r.status_code == 400
+        row = brain_db.get_schedule("p4")
+        assert (row["cron"], row["paused"]) == ("0 9 * * *", 1)
+
+    def test_patch_with_empty_cron_does_not_resume(self, client, brain_db):
+        brain_db.upsert_schedule("p5", "p", "morning_scan", "0 9 * * *")
+        brain_db.set_schedule_paused("p5", True)
+        r = client.patch("/sched/p5", json={"cron": "", "paused": False})
+        assert r.status_code == 400
+        row = brain_db.get_schedule("p5")
+        assert (row["cron"], row["paused"]) == ("0 9 * * *", 1)
+
+    def test_patch_unknown_schedule_is_404(self, client):
+        for body in ({"paused": True}, {"paused": False}, {"cron": "0 9 * * *"}):
+            assert client.patch("/sched/nope", json=body).status_code == 404
+
     def test_create_ok(self, client):
         r = client.post(
             "/sched",
@@ -154,6 +192,28 @@ class TestPauseResume:
             job = s.get_job("marketing_s2")
             assert job is None or job.next_run_time is None
             assert db.get_schedule("s2")["paused"] == 1
+        finally:
+            s.shutdown(wait=False)
+
+    async def test_patch_route_moves_the_live_job(self, db):
+        """One PATCH changes the job APScheduler runs, not only the row."""
+        from app import SchedulePatch, update_schedule
+
+        db.upsert_schedule("s3", "S", "morning_scan", "*/5 * * * *")
+        db.set_schedule_paused("s3", True)
+        s = await self._sched()
+        try:
+            patch = SchedulePatch(cron="*/30 * * * *", paused=False)
+            await update_schedule("s3", patch, db, s)
+            job = s.get_job("marketing_s3")
+            assert job is not None and job.next_run_time is not None
+            assert str(job.trigger.fields[6]) == "*/30"  # minute
+
+            patch = SchedulePatch(cron="0 9 * * *", paused=True)
+            await update_schedule("s3", patch, db, s)
+            job = s.get_job("marketing_s3")
+            assert job is not None and job.next_run_time is None
+            assert str(job.trigger.fields[5]) == "9"  # hour
         finally:
             s.shutdown(wait=False)
 
