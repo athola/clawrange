@@ -76,19 +76,31 @@ is not built.
     charged; Anthropic's native search refuses reddit.com (HTTP 400).
     Parallel returned ten Reddit threads per search for about $0.006.
   - **Freshness:** search results carry no post time, so freshness comes
-    from the post id, a base-36 counter. A thread is kept when its id is
-    within `web_max_age_days` (default 14, capped at the 14-day scan
-    cache) of the newest id any run has seen, kept in
-    `source_marks.reddit_web_newest_id`. The rate (about 1.47M ids a day,
-    from ids and page ages) only sets the window width, never where it
-    ends.
+    from the post id, a base-36 counter that grows about 1.47M a day
+    (measured from ids and page ages). A mark, an id and the time it was
+    the newest seen (`source_marks.reddit_web_newest_id`, seeded with a
+    known 2026-12-13 id), plus the days since times that rate, estimates
+    today's newest id. A thread is kept when its id is within
+    `web_max_age_days` (default 10) below that estimate. The cap of 10
+    stays 4 days short of the 14-day seen-cache prune, so a rate error
+    cannot deliver a thread twice.
   - **Cadence:** every 2 hours. Quiet hours skip three runs, so 9 runs ×
-    5 projects is about 45 searches, roughly $0.27 a day. The balance
-    floor and the search breaker still hold every call.
-  - **A bad id:** a new high id moves the mark only when a second thread
-    is within 2 days below it, and ids longer than 8 characters are not
-    threads, so one bad search result cannot make every real thread look
-    old.
+    5 projects is about 45 searches, roughly $0.27 a day. The paid
+    searches run at most once per `web_min_interval_minutes` (60) however
+    often the schedule is fired, and a balance-floor hold reads `held`,
+    not an outage. Site searches have their own breaker
+    (`site-search`), so a plugin fault does not stop the research
+    channel's `:online` search, and a reply that cites no page counts
+    against it.
+  - **Bad and old ids:** the mark only rises, to an id that another
+    thread backs up within 2 days, and never above a ceiling of 1.5
+    times the days since the mark plus 2 days. Ids longer than 8
+    characters are not threads. An earlier version took the newest
+    backed-up id with no ceiling or clock: on a first run whose newest
+    thread had no close neighbour it took a 700-day-old pair as the mark
+    and delivered both threads as fresh. With the clock an old pair can
+    never be the mark, and crafted ids move it at most the slack per
+    run.
 - **Constraints kept**: an outage is never read as an empty result. A
   search that fails or cites no page counts as failed; when every search
   in a run fails, the status says `web search outage`. Without an

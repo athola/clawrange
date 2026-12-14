@@ -50,9 +50,11 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 - **Reddit picks again, through web search.** While Reddit is retired
   the hot pulse asks the proxy's search tier for threads in the scanned
-  subreddits, keeps the ones posted in the last 14 days (judged from the
-  post id) that match a project's terms, and reports a failed search as
-  an outage. See TR-029.
+  subreddits, keeps the ones posted in the last 10 days (judged from the
+  post id against the clock) that match a project's terms, reports a
+  failed search as an outage and a balance-floor hold as held, and runs
+  its paid searches at most once an hour however often it is fired. See
+  TR-029.
 - **Homelab: the house's own "needs attention" list.** Set
   `attention_entity` in `config/homelab/ha-local.yaml` to an HA sensor
   whose `items` attribute lists `{text, level}` items. `/home` and the

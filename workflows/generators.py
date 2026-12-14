@@ -421,7 +421,7 @@ def _matched_keywords(
 def _comment_angle(post: RedditPost) -> str:
     """One-line 'why we should comment' framing based on engagement."""
     if not post.engagement_known:
-        return "engagement unknown (feed fallback) — open it to judge"
+        return "engagement unknown — open it to judge"
     return rundown.engagement_angle(post.comments)
 
 
@@ -943,24 +943,25 @@ async def hot_pulse_generator(
     quiet_hours_end: int = 5,
     quiet_hours_tz: str | None = None,
     schedule_id: str = "hot_pulse",
-    web_max_age_days: int = 14,
+    web_max_age_days: int = 10,
     web_max_results: int = 10,
+    web_min_interval_minutes: int = 60,
     **kwargs,
 ) -> None:
     """Reddit pulse for brand-new comment candidates.
 
     While Reddit is retired (TR-028) the pulse reads Reddit through web
     search instead (TR-029, `_collect_web_pulse_candidates`): one paid
-    search per project, threads kept when their post id is within
-    `web_max_age_days` of the newest id seen, and `window` unused. The
-    gates, relevance floor, dedup and delivery below are the same.
+    search per project, at most once per `web_min_interval_minutes`
+    however often it is fired, threads kept when their post id is within
+    `web_max_age_days` (at most 10) of today's estimated newest id, and
+    `window` unused. The gates, relevance floor, dedup and delivery below
+    are the same.
 
-    Scheduled `*/5 * * * *` for cron heartbeat, but Telegram delivery
-    is throttled to once per `min_delivery_interval_minutes` (default
-    15min). On throttled fires the function skips Reddit + Telegram
-    entirely, just updates the schedule's last_run/last_status so the
-    operator can verify the cron is alive. Cuts Reddit API load by 3x
-    and reduces chat noise to one message per 15min.
+    Telegram delivery is throttled to once per
+    `min_delivery_interval_minutes` (default 15min). A throttled fire
+    skips the search and Telegram and only updates the schedule's
+    last_run/last_status, so the operator can see the schedule is alive.
 
     Per project, searches the union of that project's subreddits +
     the AI-coding extras for posts created in the last `window`
@@ -1031,10 +1032,10 @@ async def hot_pulse_generator(
         logger.info("hot_pulse: exiting quiet hours, resuming normal delivery")
         _HOT_PULSE_IN_QUIET_HOURS = False
 
-    # Delivery throttle: the cron fires every 5min for heartbeat, but
-    # Telegram delivery is gated to once per min_delivery_interval_minutes.
-    # On throttled fires we skip Reddit + Telegram and just update
-    # schedule status so the operator sees the cron is still alive.
+    # Delivery throttle: Telegram delivery is gated to once per
+    # min_delivery_interval_minutes. On throttled fires we skip the scan
+    # and Telegram and just update the schedule status, so the operator
+    # sees the schedule is still alive.
     if _LAST_HOT_PULSE_DELIVERY_AT is not None:
         elapsed_min = (now - _LAST_HOT_PULSE_DELIVERY_AT).total_seconds() / 60.0
         if elapsed_min < min_delivery_interval_minutes:
@@ -1056,6 +1057,8 @@ async def hot_pulse_generator(
         return
     projects, scan_subreddits, project_sub_sets = plan
 
+    held = False
+    window_label = window
     if reddit_search.retired() and not reddit_web.configured():
         best_for_post, outage, source = {}, False, "reddit"
         health_note = "reddit retired; web search not configured"
@@ -1067,11 +1070,13 @@ async def hot_pulse_generator(
             min_relevance,
             web_max_age_days,
             web_max_results,
+            web_min_interval_minutes,
         )
         best_for_post = web.candidates
         outage, source, health_note = web.failed_all, "web search", web.note
+        held = web.held
         days = min(web_max_age_days, reddit_web.MAX_AGE_DAYS_CAP)
-        window = f"{days}d, via web search"
+        window_label = f"{days}d, via web search"
     else:
         # One health spans the fire so an outage is visible in the status
         # row instead of reading as a quiet "0 picks" cycle.
@@ -1096,30 +1101,30 @@ async def hot_pulse_generator(
     # fires bypass run_schedule_now (which is what normally writes
     # those fields), so without this the schedule looks stale and the
     # operator can't distinguish "scheduler dead" from "no fresh hits".
-    _record_status(
-        brain_db,
-        schedule_id,
-        f"{source} outage, 0 picks ({health_note})"
-        if outage
-        else f"ok ({n_picks} picks; {health_note})",
-    )
+    if held:
+        status = f"{source} held, 0 picks ({health_note})"
+    elif outage:
+        status = f"{source} outage, 0 picks ({health_note})"
+    else:
+        status = f"ok ({n_picks} picks; {health_note})"
+    _record_status(brain_db, schedule_id, status)
 
     if not any(by_project.values()):
         # Quiet pulse — no Telegram noise. Logged at WARNING level
         # (rather than INFO) so it's visible without changing the
         # default root logger config; this is the operator's only
-        # visible signal that the */5 cron actually fired on cycles
-        # that produced no picks.
+        # visible signal that the schedule actually fired on cycles that
+        # produced no picks.
         logger.warning(
             "hot_pulse: heartbeat — no fresh comment-worthy posts in "
             "last %s (scanned %d subs across %d projects)",
-            window,
+            window_label,
             len(scan_subreddits),
             len(projects),
         )
         return
 
-    pulse = _render_pulse(projects, by_project_by_category, window)
+    pulse = _render_pulse(projects, by_project_by_category, window_label)
     # Split at the 4096-char limit: an oversized message is rejected
     # whole by Telegram and every pick in it would be lost.
     sent, total = await telegram.notify_long(pulse)
@@ -1212,6 +1217,7 @@ class _WebPulse:
     candidates: dict[str, tuple[dict, RedditPost, float, str]]
     note: str
     failed_all: bool
+    held: bool = False
 
 
 async def _collect_web_pulse_candidates(
@@ -1221,6 +1227,7 @@ async def _collect_web_pulse_candidates(
     min_relevance: float,
     max_age_days: int,
     max_results: int,
+    min_interval_minutes: int = 60,
 ) -> _WebPulse:
     """The pulse's candidates from web search, while Reddit is retired.
 
@@ -1231,6 +1238,25 @@ async def _collect_web_pulse_candidates(
     out, and each thread goes to its best-matching project. A search that
     fails is counted, and when every search failed the run is an outage.
     """
+    now = reddit_web.utcnow()
+    last = brain_db.get_mark(reddit_web.LAST_SEARCH_MARK)
+    if last and min_interval_minutes > 0:
+        try:
+            since = (now - datetime.fromisoformat(last)).total_seconds() / 60
+        except (ValueError, TypeError):
+            since = None
+        if since is not None and 0 <= since < min_interval_minutes:
+            note = (
+                f"last web search {since:.0f}m ago, "
+                f"min interval {min_interval_minutes}m"
+            )
+            return _WebPulse({}, note, failed_all=False, held=True)
+    if not await llm_proxy.search_allowed():
+        note = f"held by the balance floor (balance {llm_proxy.describe_balance()})"
+        return _WebPulse({}, note, failed_all=False, held=True)
+    # Stamped before the searches: a failed search is billed too.
+    brain_db.set_mark(reddit_web.LAST_SEARCH_MARK, now.isoformat())
+
     found: list[tuple[dict, str, RedditPost]] = []
     failures: list[str] = []
     cited = 0
@@ -1240,27 +1266,27 @@ async def _collect_web_pulse_candidates(
         query = ", ".join((terms or topics or [project["slug"]])[:3])
         try:
             result = await reddit_web.search(query, scan_subreddits, max_results)
-        except Exception as exc:  # one project's failure must not end the run
+        except UpstreamError as exc:
             logger.warning(
                 "hot_pulse: web search failed for %s: %s", project["slug"], exc
             )
-            failures.append(
-                str(exc) if isinstance(exc, UpstreamError) else type(exc).__name__
-            )
+            failures.append(str(exc))
+            continue
+        except Exception as exc:  # one project's failure must not end the run
+            logger.exception("hot_pulse: web search crashed for %s", project["slug"])
+            failures.append(type(exc).__name__)
             continue
         cited += result.cited
         found.extend((project, query, post) for post in result.posts)
 
-    newest = reddit_web.newest(
-        brain_db.get_mark(reddit_web.NEWEST_MARK), [post for _, _, post in found]
-    )
-    if newest:
-        brain_db.set_mark(reddit_web.NEWEST_MARK, newest)
-    fresh_ids = (
-        {p.id for p in reddit_web.fresh([p for _, _, p in found], newest, max_age_days)}
-        if newest
-        else set()
-    )
+    stored = reddit_web.load_mark(brain_db.get_mark(reddit_web.NEWEST_MARK))
+    mark = reddit_web.advance(stored, [post for _, _, post in found], now)
+    if mark != stored:
+        brain_db.set_mark(reddit_web.NEWEST_MARK, mark.dump())
+    fresh_ids = {
+        p.id
+        for p in reddit_web.fresh([p for _, _, p in found], mark, now, max_age_days)
+    }
 
     best_for_post: dict[str, tuple[dict, RedditPost, float, str]] = {}
     for project, query, post in found:

@@ -5,10 +5,12 @@ pulse asks the proxy's search tier for pages under reddit.com instead
 (TR-029). Nothing here calls Reddit: the search provider indexed the pages.
 
 A search result has no score, comment count or post time, so freshness
-comes from the post id. Reddit ids are base-36 counters that only grow:
-a post is kept when its id is within a window below the newest id any run
-has returned. IDS_PER_DAY only sets how wide that window is, so a wrong
-rate changes the window, never where it ends.
+comes from the post id. Reddit ids are base-36 counters that only grow, at
+about IDS_PER_DAY a day. A stored mark (an id and when it was the newest
+seen) gives an estimate of today's newest id: the mark plus the days since
+times the rate. A post is fresh when its id is within the window below that
+estimate. The mark only rises, never by more than the clock allows, so
+neither old threads nor crafted ids can move the window far.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import llm_proxy
 from errors import UpstreamError
@@ -26,17 +29,26 @@ from reddit_search import RedditPost
 IDS_PER_DAY = 1_470_000
 
 # The scan cache forgets seen posts after 14 days
-# (brain_db.SCAN_CACHE_MAX_AGE_DAYS), so a wider window would let a
-# delivered thread come back once its seen mark is pruned.
-MAX_AGE_DAYS_CAP = 14
+# (scheduler.SCAN_CACHE_MAX_AGE_DAYS). The window stays 4 days short of
+# that, so a rate error or index lag cannot bring a delivered thread back
+# once its seen row is pruned.
+MAX_AGE_DAYS_CAP = 10
 
-# brain_db.source_marks name for the newest post id seen.
+# brain_db.source_marks names: the newest post id seen (`<id> <iso time>`)
+# and when the pulse last paid for its searches (an iso time).
 NEWEST_MARK = "reddit_web_newest_id"
+LAST_SEARCH_MARK = "reddit_web_last_search"
 
 # A new high post id moves the mark only with a second thread this close
-# below it, so one bad id in a search result cannot make every real
-# thread look old.
+# below it, so one bad id in a search result cannot move it alone.
 CORROBORATE_DAYS = 2
+
+# How far above the mark a post id may be: RISE_MARGIN times the ids of
+# the days since the mark, plus RISE_SLACK_DAYS. Covers a rate error and
+# index lag; above it an id is not believed, so crafted ids can push the
+# mark at most that far per run.
+RISE_MARGIN = 1.5
+RISE_SLACK_DAYS = 2
 
 # Cited page text kept as the post snippet: enough for keyword matching.
 SNIPPET_CHARS = 2000
@@ -54,6 +66,48 @@ class WebSearchResult:
 
     posts: list[RedditPost]
     cited: int
+
+
+@dataclass(frozen=True)
+class Mark:
+    """A post id and the time it was the newest the pulse had seen."""
+
+    id: str
+    at: datetime
+
+    def dump(self) -> str:
+        return f"{self.id} {self.at.isoformat()}"
+
+    @classmethod
+    def parse(cls, value: str | None) -> Mark | None:
+        """The mark stored as `dump()` wrote it, or None for anything else."""
+        try:
+            post_id, at = (value or "").split(" ", 1)
+            id_value(post_id)
+            when = datetime.fromisoformat(at)
+        except ValueError:
+            return None
+        if when.tzinfo is None:
+            return None
+        return cls(post_id.lower(), when)
+
+
+# A known post id and the day it was new (2026-12-13), the mark until a run
+# stores one, so a first run measures freshness against the clock and not
+# against whatever the search happened to return.
+SEED_MARK = Mark("1yhd92g", datetime(2026, 12, 13, tzinfo=UTC))
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def load_mark(value: str | None) -> Mark:
+    """The stored mark, or SEED_MARK when none is stored or it is older."""
+    mark = Mark.parse(value)
+    if mark is None or id_value(mark.id) < id_value(SEED_MARK.id):
+        return SEED_MARK
+    return mark
 
 
 def configured() -> bool:
@@ -104,32 +158,52 @@ def posts_from_citations(citations: list[dict]) -> list[RedditPost]:
     return list(posts.values())
 
 
+def _elapsed_days(mark: Mark, now: datetime) -> float:
+    return max((now - mark.at).total_seconds() / 86400, 0.0)
+
+
+def estimated_newest(mark: Mark, now: datetime) -> int:
+    """Today's newest post id as the mark and the clock put it."""
+    return id_value(mark.id) + int(_elapsed_days(mark, now) * IDS_PER_DAY)
+
+
+def ceiling(mark: Mark, now: datetime) -> int:
+    """The highest post id believed at `now`; any id above it is bogus."""
+    days = _elapsed_days(mark, now) * RISE_MARGIN + RISE_SLACK_DAYS
+    return id_value(mark.id) + int(days * IDS_PER_DAY)
+
+
 def fresh(
-    posts: list[RedditPost], newest_id: str, max_age_days: int
+    posts: list[RedditPost], mark: Mark, now: datetime, max_age_days: int
 ) -> list[RedditPost]:
-    """Posts whose id is within `max_age_days` of ids below `newest_id`."""
-    days = min(max_age_days, MAX_AGE_DAYS_CAP)
-    floor = id_value(newest_id) - days * IDS_PER_DAY
-    return [p for p in posts if id_value(p.id) >= floor]
+    """Posts within `max_age_days` below today's estimated newest id.
 
-
-def newest(current: str | None, posts: list[RedditPost]) -> str | None:
-    """The stored mark, moved up to the newest corroborated id in `posts`.
-
-    An id above the mark counts only when another thread's id is within
-    CORROBORATE_DAYS below it. Without a stored mark and with no
-    corroborated id the result is None, and nothing is judged fresh.
+    An id above the ceiling is not a real post yet, so it is not fresh.
     """
-    by_value = {id_value(p.id): p.id for p in posts}
+    days = min(max_age_days, MAX_AGE_DAYS_CAP)
+    floor = estimated_newest(mark, now) - days * IDS_PER_DAY
+    top = ceiling(mark, now)
+    return [p for p in posts if floor <= id_value(p.id) <= top]
+
+
+def advance(mark: Mark, posts: list[RedditPost], now: datetime) -> Mark:
+    """The mark, moved up to the newest believable, corroborated id in `posts`.
+
+    An id moves the mark when it is above the mark, at or under the
+    ceiling, and another thread's id is within CORROBORATE_DAYS below it.
+    Otherwise the mark stays as it was, time included.
+    """
+    top = ceiling(mark, now)
+    by_value = {id_value(p.id): p.id for p in posts if id_value(p.id) <= top}
     values = sorted(by_value, reverse=True)
-    floor = id_value(current) if current else -1
+    floor = id_value(mark.id)
     span = CORROBORATE_DAYS * IDS_PER_DAY
     for high, below in zip(values, values[1:], strict=False):
         if high <= floor:
             break
         if high - below <= span:
-            return by_value[high]
-    return current
+            return Mark(by_value[high], now)
+    return mark
 
 
 def site_filters(subreddits: list[str]) -> list[str]:
@@ -151,7 +225,7 @@ async def search(
         f"Reddit threads: {query}", site_filters(subreddits), max_results
     )
     if citations is None:
-        cause = llm_proxy.describe_last_failure() or "no answer"
+        cause = llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER) or "no answer"
         raise UpstreamError(f"web search failed ({cause})")
     if not citations:
         raise UpstreamError("web search cited no pages")

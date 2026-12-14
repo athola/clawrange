@@ -320,13 +320,17 @@ it is ending RSS and keyless access during 2026-2027. So with no
 project (about $0.006 each) for Reddit threads in the scanned
 subreddits, through the proxy's search tier with the Parallel engine.
 A thread is kept when its post id is within `web_max_age_days` (default
-14) of the newest id seen, and when it clears the usual keyword
-relevance; picks show `engagement unknown`. The seeded schedule runs
-every 2 hours, about 45 searches a day. Statuses read
-`ok (N picks; web search: P pages, T threads, F fresh)`, or
-`web search outage, 0 picks (...)` when every search failed. Without an
-OpenRouter key the pulse keeps `reddit retired; web search not
-configured`. Kwargs: `web_max_age_days`, `web_max_results` (default 10).
+10, at most 10) of today's estimated newest id, and when it clears the
+usual keyword relevance; picks show `engagement unknown`. The seeded
+schedule runs every 2 hours, about 45 searches a day, and the searches
+run at most once per `web_min_interval_minutes` (default 60) however
+often the schedule is fired. Statuses read
+`ok (N picks; web search: P pages, T threads, F fresh)`,
+`web search outage, 0 picks (...)` when every search failed, or
+`web search held, 0 picks (...)` when the balance floor or the interval
+stopped the searches. Without an OpenRouter key the pulse keeps
+`reddit retired; web search not configured`. Kwargs: `web_max_age_days`,
+`web_max_results` (default 10, held to 1-20), `web_min_interval_minutes`.
 Expect a pick or two a day: most search results are older threads.
 
 `discourse_web` uses the plain `:online` search. It finds web pages but

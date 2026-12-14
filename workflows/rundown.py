@@ -343,7 +343,14 @@ def _escape_md(text: str) -> str:
 
 
 def _clean_title(title: str) -> str:
-    title = re.sub(r"[\[\]*_`]", "", title).strip()
+    """A title safe inside a Markdown link: no markup, URLs or line breaks.
+
+    Titles come from feeds and search results. A bare URL or a newline in
+    one would turn into a link or a broken line if the message is resent
+    as plain text.
+    """
+    title = re.sub(r"[\[\]*_`]", "", _URL_RE.sub("", title))
+    title = " ".join(title.split())
     return title if len(title) <= 90 else title[:87] + "..."
 
 
