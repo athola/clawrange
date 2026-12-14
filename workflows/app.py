@@ -551,7 +551,7 @@ async def update_schedule(
     result: dict[str, Any] | None = existing
 
     if body.cron is not None or body.kwargs is not None:
-        cron = body.cron or existing["cron"]
+        cron = body.cron if body.cron is not None else existing["cron"]
         kwargs = (
             body.kwargs
             if body.kwargs is not None
