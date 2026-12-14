@@ -103,7 +103,8 @@ Tailscale and Caddy gateway.
   - `reddit_web.py`: Reddit threads through the proxy's site-limited web
     search (`llm_proxy.search_citations`, Parallel engine). The hot pulse
     uses it while Reddit is retired; freshness comes from post ids
-    measured against the newest id seen (TR-029)
+    measured against a clock estimate of today's newest id, from a stored
+    mark that only rises (TR-029)
   - `telegram.py`: Telegram delivery
   - `tenant_profile.py`: declarative profile loader/validator/env-resolver
   - `persona.py`: render `soul.md` and `identity.md` from a profile's

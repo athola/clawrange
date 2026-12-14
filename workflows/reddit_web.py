@@ -50,6 +50,11 @@ CORROBORATE_DAYS = 2
 RISE_MARGIN = 1.5
 RISE_SLACK_DAYS = 2
 
+# The estimate counts this share of IDS_PER_DAY per elapsed day. The mark
+# only rises to ids above the estimate, so a slow estimate is corrected by
+# the next newer thread while a fast one never would be: lean slow.
+ESTIMATE_LEAN = 0.8
+
 # Cited page text kept as the post snippet: enough for keyword matching.
 SNIPPET_CHARS = 2000
 
@@ -92,10 +97,11 @@ class Mark:
         return cls(post_id.lower(), when)
 
 
-# A known post id and the day it was new (2026-12-13), the mark until a run
-# stores one, so a first run measures freshness against the clock and not
-# against whatever the search happened to return.
-SEED_MARK = Mark("1yhd92g", datetime(2026, 12, 13, tzinfo=UTC))
+# A post id seen as the newest on 2026-12-13, the mark until a run stores
+# one, so a first run measures freshness against the clock and not against
+# whatever the search happened to return. Its time is the end of that day:
+# a late time makes the estimate slow, which the first newer thread fixes.
+SEED_MARK = Mark("1yhd92g", datetime(2026, 12, 14, tzinfo=UTC))
 
 
 def utcnow() -> datetime:
@@ -163,8 +169,9 @@ def _elapsed_days(mark: Mark, now: datetime) -> float:
 
 
 def estimated_newest(mark: Mark, now: datetime) -> int:
-    """Today's newest post id as the mark and the clock put it."""
-    return id_value(mark.id) + int(_elapsed_days(mark, now) * IDS_PER_DAY)
+    """Today's newest post id as the mark and the clock put it, leaning slow."""
+    days = _elapsed_days(mark, now) * ESTIMATE_LEAN
+    return id_value(mark.id) + int(days * IDS_PER_DAY)
 
 
 def ceiling(mark: Mark, now: datetime) -> int:
@@ -189,14 +196,17 @@ def fresh(
 def advance(mark: Mark, posts: list[RedditPost], now: datetime) -> Mark:
     """The mark, moved up to the newest believable, corroborated id in `posts`.
 
-    An id moves the mark when it is above the mark, at or under the
-    ceiling, and another thread's id is within CORROBORATE_DAYS below it.
-    Otherwise the mark stays as it was, time included.
+    An id moves the mark when it is above today's estimate, at or under
+    the ceiling, and another thread's id is within CORROBORATE_DAYS below
+    it. Otherwise the mark stays as it was, time included. Comparing with
+    the estimate, not the stored id, means a move never lowers it: search
+    results lag, and a days-old pair stamped "newest now" would pull the
+    window back and drop today's threads above the ceiling.
     """
     top = ceiling(mark, now)
     by_value = {id_value(p.id): p.id for p in posts if id_value(p.id) <= top}
     values = sorted(by_value, reverse=True)
-    floor = id_value(mark.id)
+    floor = estimated_newest(mark, now)
     span = CORROBORATE_DAYS * IDS_PER_DAY
     for high, below in zip(values, values[1:], strict=False):
         if high <= floor:
@@ -204,6 +214,11 @@ def advance(mark: Mark, posts: list[RedditPost], now: datetime) -> Mark:
         if high - below <= span:
             return Mark(by_value[high], now)
     return mark
+
+
+def days_below_estimate(post_id: str, mark: Mark, now: datetime) -> float:
+    """How many days below today's estimate this id is; negative is above."""
+    return (estimated_newest(mark, now) - id_value(post_id)) / IDS_PER_DAY
 
 
 def site_filters(subreddits: list[str]) -> list[str]:

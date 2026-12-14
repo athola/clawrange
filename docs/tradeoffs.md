@@ -92,15 +92,22 @@ is not built.
     (`site-search`), so a plugin fault does not stop the research
     channel's `:online` search, and a reply that cites no page counts
     against it.
-  - **Bad and old ids:** the mark only rises, to an id that another
-    thread backs up within 2 days, and never above a ceiling of 1.5
-    times the days since the mark plus 2 days. Ids longer than 8
-    characters are not threads. An earlier version took the newest
-    backed-up id with no ceiling or clock: on a first run whose newest
-    thread had no close neighbour it took a 700-day-old pair as the mark
-    and delivered both threads as fresh. With the clock an old pair can
-    never be the mark, and crafted ids move it at most the slack per
-    run.
+  - **Bad and old ids:** the mark only rises, to an id above today's
+    estimate that another thread backs up within 2 days, and never above
+    a ceiling of 1.5 times the days since the mark plus 2 days. Ids
+    longer than 8 characters are not threads. Two earlier versions got
+    this wrong. The first took the newest backed-up id with no clock: on
+    a first run whose newest thread had no close neighbour, it took a
+    700-day-old pair as the mark and delivered both threads as fresh. The
+    second compared candidates with the stored id, not the estimate:
+    search results lag, so a days-old pair stamped "newest now" pulled
+    the estimate back and dropped today's thread above the ceiling.
+  - **A fast estimate:** the estimate counts 0.8 of the rate per day,
+    and the seed's time is the end of its day. A slow estimate is fixed
+    by the next newer thread; a fast one never would be. The status
+    shows how far the newest thread is below the estimate
+    (`newest 1.3d`): a value that stays high run after run means the
+    estimate is running fast.
 - **Constraints kept**: an outage is never read as an empty result. A
   search that fails or cites no page counts as failed; when every search
   in a run fails, the status says `web search outage`. Without an

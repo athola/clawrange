@@ -1232,11 +1232,13 @@ async def _collect_web_pulse_candidates(
     """The pulse's candidates from web search, while Reddit is retired.
 
     One search per project over its first three search terms (or topics),
-    limited to the scanned subreddits. The newest post id across every
-    result moves the stored mark first; then threads older than
-    `max_age_days` below it, seen ones and ones under `min_relevance` drop
-    out, and each thread goes to its best-matching project. A search that
-    fails is counted, and when every search failed the run is an outage.
+    limited to the scanned subreddits, at most once per
+    `min_interval_minutes` and never while the balance floor holds (both
+    read as held). The stored mark moves up first (reddit_web.advance);
+    then threads more than `max_age_days` below today's estimated newest
+    id, seen ones and ones under `min_relevance` drop out, and each thread
+    goes to its best-matching project. A search that fails is counted, and
+    when every search failed the run is an outage.
     """
     now = reddit_web.utcnow()
     last = brain_db.get_mark(reddit_web.LAST_SEARCH_MARK)
@@ -1304,6 +1306,12 @@ async def _collect_web_pulse_candidates(
 
     threads = len({post.id for _, _, post in found})
     note = f"web search: {cited} pages, {threads} threads, {len(fresh_ids)} fresh"
+    if found:
+        # The newest thread's age against the estimate: a value that stays
+        # well above zero run after run means the estimate runs fast.
+        top = max((p for _, _, p in found), key=lambda p: reddit_web.id_value(p.id))
+        age = reddit_web.days_below_estimate(top.id, mark, now)
+        note += f", newest {age:.1f}d"
     if failures:
         note += f"; {len(failures)}/{len(projects)} searches failed: {failures[0]}"
     return _WebPulse(best_for_post, note, failed_all=len(failures) == len(projects))

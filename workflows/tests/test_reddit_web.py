@@ -38,7 +38,7 @@ def _days_after(post_id: str, days: float) -> str:
 # The tests' clock: half a day after the seed, with NEW_ID the newest post
 # then. Every other id is derived from these.
 NOW = SEED.at + timedelta(hours=12)
-NEW_ID = _days_after(SEED.id, 0.4)
+NEW_ID = _days_after(SEED.id, 0.45)
 
 
 def _posts(*ids: str):
@@ -169,6 +169,21 @@ class TestFreshness:
         ahead = _days_after(NEW_ID, 30)
         moved = reddit_web.advance(mark, _posts(ahead, _days_before(ahead, 1)), later)
         assert moved == reddit_web.Mark(ahead, later)
+
+    def test_a_lagging_pair_never_moves_the_estimate_back(self):
+        # Search results lag: the backed-up pair is days old while today's
+        # thread stands alone. Taking the pair as "newest now" would pull
+        # the estimate back, drop today's thread above the ceiling and push
+        # the floor onto the seen-cache prune.
+        mark = reddit_web.Mark(_days_before(NEW_ID, 6), NOW - timedelta(days=6))
+        old = _days_before(NEW_ID, 13)
+        posts = _posts(NEW_ID, _days_before(NEW_ID, 4), _days_before(NEW_ID, 4.5), old)
+        moved = reddit_web.advance(mark, posts, NOW)
+        assert reddit_web.estimated_newest(moved, NOW) >= reddit_web.estimated_newest(
+            mark, NOW
+        )
+        kept = {p.id for p in reddit_web.fresh(posts, moved, NOW, 10)}
+        assert NEW_ID in kept and old not in kept
 
     def test_first_run_old_pair_cannot_become_the_mark(self):
         # B1: the newest thread has no neighbour within two days, but two
@@ -595,6 +610,29 @@ class TestWebPulse:
         assert web_pulse == []
         assert _stored_mark(brain_db) == high
         assert "0 fresh" in _status(brain_db)
+
+    @pytest.mark.asyncio
+    async def test_a_lagging_pair_keeps_todays_thread(
+        self, web_pulse, brain_db, monkeypatch, clock
+    ):
+        # Ten days on, so the stored mark is above the seed and is used.
+        clock.advance(days=10)
+        today = _days_after(NEW_ID, 10)
+        start = reddit_web.Mark(_days_before(today, 6), clock.now - timedelta(days=6))
+        brain_db.set_mark(reddit_web.NEWEST_MARK, start.dump())
+        _search_returns(
+            monkeypatch,
+            [
+                _cite(today, "skills sync today"),
+                _cite(_days_before(today, 4), "skills sync"),
+                _cite(_days_before(today, 4.5), "skills sync"),
+            ],
+        )
+        await _pulse(brain_db, monkeypatch)
+        assert f"/comments/{today}/" in "\n".join(web_pulse)
+        assert _stored_mark(brain_db) == start
+        # Today's thread is 1.2 days above the slow-leaning estimate.
+        assert ", newest -1.2d" in _status(brain_db)
 
     @pytest.mark.asyncio
     async def test_a_corroborated_new_high_moves_the_stored_mark(
