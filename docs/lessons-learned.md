@@ -15,6 +15,7 @@ so the team replicates what worked and avoids what did not.
 |----|--------|-------|------|
 | LL-001 | open | Stripping chat history missed the proxy's own log line | 2026-11-29 |
 | LL-002 | open | A store on a shared connection took its own lock | 2026-11-29 |
+| LL-003 | open | A guard that fixed one bad input caused the next bug | 2026-12-13 |
 
 ## Lessons
 
@@ -77,6 +78,55 @@ BrainDB.conn was exposed as a bare connection, so a caller could not tell that u
 ### Recommendation / action item
 
 Anything that uses BrainDB.conn takes BrainDB.lock (both properties document this). New stores on the brain connection get a 'waits for the brain lock' test.
+
+## LL-003: A guard that fixed one bad input caused the next bug
+
+- Status: open
+- Date: 2026-12-13
+- Phase: review
+- Category: testing
+- Owner: -
+- Links: PR #61; commits df0e2a0, 5a699a1, f1efe2f; TR-029
+<!-- key: 3e235362fbd8 -->
+
+### What happened
+
+The hot pulse judges a Reddit thread's age from its post id against a
+stored "newest id" mark. Review asked that one bogus far-ahead id not
+freeze the mark, so df0e2a0 made a new high id count only when a second
+thread sat within 2 days below it. The next review reproduced the cost:
+on a first run whose real newest thread had no close neighbour, the mark
+landed on a 700-day-old pair and both threads went out as fresh. The fix
+for that (5a699a1, a mark anchored to the clock) compared candidates with
+the stored id; before the push, review found that a days-old pair, which
+lagging search results return all the time, pulled the estimate back and
+dropped today's thread. f1efe2f compares with the estimate instead.
+
+### What went well / where we got lucky
+
+Each regression was caught in review before merge, and the second before
+push. Writing the reviewer's scenario as a failing test first showed the
+bug in one run. Mutation checks (break each guard, see a test fail)
+found six guards with no test at all.
+
+### What did not work
+
+Each guard was tested only against the input it was written for. The
+tests used a newest id that really was "now" and a stored mark that was
+current, so neither an empty, old nor lagging state was ever exercised.
+
+### Root cause
+
+A guard that changes which value becomes the reference changes behaviour
+for every input, not just the bad one. The tests were shaped around the
+attack, not around the states the reference can be in.
+
+### Recommendation / action item
+
+- Action: before keeping a guard on stored reference state, test it with
+  that state empty, old and current, and with results that lag behind
+  the truth; assert the invariant (here: an advance never lowers the
+  estimate), not only the attack case. Owner: -. Due: -. Status: open.
 
 ## Archive
 
