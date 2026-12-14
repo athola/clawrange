@@ -116,6 +116,8 @@ class TestGenerators:
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
+        # Without a search key there is no web search to fall back on.
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: False)
         notify = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify)

@@ -10,6 +10,12 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Upgrading
 
+- **The hot pulse reads Reddit through web search while Reddit is
+  retired**, one paid search per project per run (about $0.006 each).
+  The marketing profile now seeds it every 2 hours, but an existing
+  `hot_pulse` row keeps its old cron: send
+  `PATCH /sched/hot_pulse {"cron": "0 */2 * * *"}`. Without
+  `OPENROUTER_API_KEY` nothing changes.
 - **The Z.AI GLM tier is gone.** `zai-direct` is replaced by
   `claude-sub`, served by the host bridge `scripts/claude_bridge.py`
   (`make claude-bridge`) through your logged-in `claude` CLI in tmux.
@@ -42,6 +48,11 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Added
 
+- **Reddit picks again, through web search.** While Reddit is retired
+  the hot pulse asks the proxy's search tier for threads in the scanned
+  subreddits, keeps the ones posted in the last 14 days (judged from the
+  post id) that match a project's terms, and reports a failed search as
+  an outage. See TR-029.
 - **Homelab: the house's own "needs attention" list.** Set
   `attention_entity` in `config/homelab/ha-local.yaml` to an HA sensor
   whose `items` attribute lists `{text, level}` items. `/home` and the

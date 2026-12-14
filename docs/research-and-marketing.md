@@ -305,8 +305,9 @@ and reddit.com/prefs/apps may refuse with "max clients reached"), and
 it is ending RSS and keyless access during 2026-2027. So with no
 `REDDIT_*` credentials nothing calls Reddit:
 
-- the digest and hot pulse show `Reddit ✓ retired (no API access)` and
-  record `reddit retired`, never an outage;
+- the digest shows `Reddit ✓ retired (no API access)` and records
+  `reddit retired`, never an outage;
+- the hot pulse reads Reddit through web search instead (below);
 - `morning_scan` queues GitHub tasks only;
 - `/research` leaves `discourse` out of its default channels, and asking
   for it explicitly returns the retirement reason in `errors`;
@@ -314,8 +315,23 @@ it is ending RSS and keyless access during 2026-2027. So with no
 - `POST /scan/reddit` returns 503 and `/scan reddit` replies with the
   reason; the deal rundown skips its Reddit sources.
 
-`discourse_web` still finds Reddit threads through web search.
-`REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
+**Hot pulse through web search.** While Reddit is retired and
+`OPENROUTER_API_KEY` is set, `hot_pulse` runs one paid search per
+project (about $0.006 each) for Reddit threads in the scanned
+subreddits, through the proxy's search tier with the Parallel engine.
+A thread is kept when its post id is within `web_max_age_days` (default
+14) of the newest id seen, and when it clears the usual keyword
+relevance; picks show `engagement unknown`. The seeded schedule runs
+every 2 hours, about 45 searches a day. Statuses read
+`ok (N picks; web search: P pages, T threads, F fresh)`, or
+`web search outage, 0 picks (...)` when every search failed. Without an
+OpenRouter key the pulse keeps `reddit retired; web search not
+configured`. Kwargs: `web_max_age_days`, `web_max_results` (default 10).
+Expect a pick or two a day: most search results are older threads.
+
+`discourse_web` uses the plain `:online` search, which found no Reddit
+pages when probed on 2026-12-13; treat it as no Reddit source until
+that is checked again. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
 feed path for as long as Reddit answers it. Devvit is no substitute:
 its FAQ sends external scripts and integrations to the Data API, and
 its rules allow only Gemini and ChatGPT as LLMs.

@@ -100,6 +100,10 @@ Tailscale and Caddy gateway.
     without all four `REDDIT_*` credentials is retired (`retired()`):
     no request, reported as retired, never as an outage;
     `REDDIT_PUBLIC_FALLBACK=1` restores the keyless path (TR-028)
+  - `reddit_web.py`: Reddit threads through the proxy's site-limited web
+    search (`llm_proxy.search_citations`, Parallel engine). The hot pulse
+    uses it while Reddit is retired; freshness comes from post ids
+    measured against the newest id seen (TR-029)
   - `telegram.py`: Telegram delivery
   - `tenant_profile.py`: declarative profile loader/validator/env-resolver
   - `persona.py`: render `soul.md` and `identity.md` from a profile's

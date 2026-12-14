@@ -15,6 +15,7 @@ import os
 import re
 import statistics
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -25,12 +26,14 @@ import github_search
 import llm_proxy
 import persona_learning as pl
 import reddit_search
+import reddit_web
 import rundown
 import telegram
 import tenant_profile
 from brain_db import project_list
 from connectors import run_connector
 from crm import get_adapter
+from errors import UpstreamError
 from homelab import report as homelab_report
 from homelab import service as homelab_service
 from homelab import sources as homelab_sources
@@ -940,9 +943,17 @@ async def hot_pulse_generator(
     quiet_hours_end: int = 5,
     quiet_hours_tz: str | None = None,
     schedule_id: str = "hot_pulse",
+    web_max_age_days: int = 14,
+    web_max_results: int = 10,
     **kwargs,
 ) -> None:
     """Reddit pulse for brand-new comment candidates.
+
+    While Reddit is retired (TR-028) the pulse reads Reddit through web
+    search instead (TR-029, `_collect_web_pulse_candidates`): one paid
+    search per project, threads kept when their post id is within
+    `web_max_age_days` of the newest id seen, and `window` unused. The
+    gates, relevance floor, dedup and delivery below are the same.
 
     Scheduled `*/5 * * * *` for cron heartbeat, but Telegram delivery
     is throttled to once per `min_delivery_interval_minutes` (default
@@ -1045,24 +1056,40 @@ async def hot_pulse_generator(
         return
     projects, scan_subreddits, project_sub_sets = plan
 
-    # One health spans the fire so an outage is visible in the status row
-    # instead of reading as a quiet "0 picks" cycle.
-    health = reddit_search.SearchHealth()
-    best_for_post = await _collect_pulse_candidates(
-        brain_db, projects, scan_subreddits, health, window, min_relevance
-    )
+    if reddit_search.retired() and not reddit_web.configured():
+        best_for_post, outage, source = {}, False, "reddit"
+        health_note = "reddit retired; web search not configured"
+    elif reddit_search.retired():
+        web = await _collect_web_pulse_candidates(
+            brain_db,
+            projects,
+            scan_subreddits,
+            min_relevance,
+            web_max_age_days,
+            web_max_results,
+        )
+        best_for_post = web.candidates
+        outage, source, health_note = web.failed_all, "web search", web.note
+        days = min(web_max_age_days, reddit_web.MAX_AGE_DAYS_CAP)
+        window = f"{days}d, via web search"
+    else:
+        # One health spans the fire so an outage is visible in the status
+        # row instead of reading as a quiet "0 picks" cycle.
+        health = reddit_search.SearchHealth()
+        best_for_post = await _collect_pulse_candidates(
+            brain_db, projects, scan_subreddits, health, window, min_relevance
+        )
+        outage, source = health.requests > 0 and health.ok == 0, "reddit"
+        if health.requests:
+            health_note = health.summary()
+        elif health.mode == "retired":
+            health_note = "reddit retired"
+        else:
+            health_note = "no reddit requests"
     by_project, by_project_by_category = _cap_pulse_picks(
         best_for_post, max_per_project
     )
-
     n_picks = sum(len(v) for v in by_project.values())
-    outage = health.requests > 0 and health.ok == 0
-    if health.requests:
-        health_note = health.summary()
-    elif health.mode == "retired":
-        health_note = "reddit retired"
-    else:
-        health_note = "no reddit requests"
 
     # Update the schedule's last_run/last_status so the operator can
     # see the cron is firing even on silent cycles. APScheduler-driven
@@ -1072,7 +1099,7 @@ async def hot_pulse_generator(
     _record_status(
         brain_db,
         schedule_id,
-        f"reddit outage, 0 picks ({health_note})"
+        f"{source} outage, 0 picks ({health_note})"
         if outage
         else f"ok ({n_picks} picks; {health_note})",
     )
@@ -1176,6 +1203,82 @@ async def _collect_pulse_candidates(
                 if prior is None or rel > prior[2]:
                     best_for_post[post.id] = (project, post, rel, query)
     return best_for_post
+
+
+@dataclass
+class _WebPulse:
+    """What the web-search pulse found: routed candidates and a status note."""
+
+    candidates: dict[str, tuple[dict, RedditPost, float, str]]
+    note: str
+    failed_all: bool
+
+
+async def _collect_web_pulse_candidates(
+    brain_db,
+    projects: list[dict],
+    scan_subreddits: list[str],
+    min_relevance: float,
+    max_age_days: int,
+    max_results: int,
+) -> _WebPulse:
+    """The pulse's candidates from web search, while Reddit is retired.
+
+    One search per project over its first three search terms (or topics),
+    limited to the scanned subreddits. The newest post id across every
+    result moves the stored mark first; then threads older than
+    `max_age_days` below it, seen ones and ones under `min_relevance` drop
+    out, and each thread goes to its best-matching project. A search that
+    fails is counted, and when every search failed the run is an outage.
+    """
+    found: list[tuple[dict, str, RedditPost]] = []
+    failures: list[str] = []
+    cited = 0
+    for project in projects:
+        terms = project_list(project, "search_terms")
+        topics = project_list(project, "topics")
+        query = ", ".join((terms or topics or [project["slug"]])[:3])
+        try:
+            result = await reddit_web.search(query, scan_subreddits, max_results)
+        except UpstreamError as exc:
+            logger.warning(
+                "hot_pulse: web search failed for %s: %s", project["slug"], exc
+            )
+            failures.append(str(exc))
+            continue
+        cited += result.cited
+        found.extend((project, query, post) for post in result.posts)
+
+    newest = reddit_web.newest(
+        brain_db.get_mark(reddit_web.NEWEST_MARK), [post for _, _, post in found]
+    )
+    if newest:
+        brain_db.set_mark(reddit_web.NEWEST_MARK, newest)
+    fresh_ids = (
+        {p.id for p in reddit_web.fresh([p for _, _, p in found], newest, max_age_days)}
+        if newest
+        else set()
+    )
+
+    best_for_post: dict[str, tuple[dict, RedditPost, float, str]] = {}
+    for project, query, post in found:
+        slug = project["slug"]
+        if post.id not in fresh_ids or brain_db.is_seen("reddit_pulse", post.id, slug):
+            continue
+        rel = _score_relevance(
+            post, project_list(project, "topics"), project_list(project, "search_terms")
+        )
+        if rel < min_relevance:
+            continue
+        prior = best_for_post.get(post.id)
+        if prior is None or rel > prior[2]:
+            best_for_post[post.id] = (project, post, rel, query)
+
+    threads = len({post.id for _, _, post in found})
+    note = f"web search: {cited} pages, {threads} threads, {len(fresh_ids)} fresh"
+    if failures:
+        note += f"; {len(failures)}/{len(projects)} searches failed: {failures[0]}"
+    return _WebPulse(best_for_post, note, failed_all=len(failures) == len(projects))
 
 
 def _cap_pulse_picks(

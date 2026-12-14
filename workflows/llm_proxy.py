@@ -1025,10 +1025,17 @@ async def _background_attempt(
     timeout: float,
     citations: bool = False,
     reasoning: dict | None = None,
+    plugins: list[dict] | None = None,
+    annotations_out: list[dict] | None = None,
 ) -> str | None:
     """One background provider call: send, parse, log and update the breaker.
 
-    `reasoning` is OpenRouter's reasoning control, sent as given when set.
+    `reasoning` is OpenRouter's reasoning control, sent as given when set;
+    `plugins` is sent as OpenRouter's `plugins` list when set.
+
+    With `annotations_out`, each `url_citation` on the reply is appended to
+    it and an empty reply text is a success: the caller wants the cited
+    pages, not the prose.
 
     Returns the reply text, or None after logging why (tier, HTTP status and
     the first 200 chars of the body). Every failure counts against the
@@ -1038,6 +1045,8 @@ async def _background_attempt(
     body = _prompt_body(prompt, max_tokens)
     if reasoning is not None:
         body["reasoning"] = reasoning
+    if plugins is not None:
+        body["plugins"] = plugins
     try:
         resp = await asyncio.wait_for(
             _call_provider(provider, models, body, api_key, deadline=timeout),
@@ -1076,6 +1085,12 @@ async def _background_attempt(
         msg = choice["message"]
         finish = choice.get("finish_reason") or ""
         text = (msg.get("content") or "").strip()
+        if annotations_out is not None:
+            annotations_out.extend(
+                a["url_citation"]
+                for a in msg.get("annotations") or []
+                if a.get("type") == "url_citation" and a.get("url_citation")
+            )
         if citations:
             refs = _extract_openrouter_citations(msg.get("annotations") or [])
             if refs:
@@ -1090,7 +1105,7 @@ async def _background_attempt(
         _record_failure(tier_name)
         _note_failure(tier_name, "malformed reply")
         return None
-    if not text:
+    if not text and annotations_out is None:
         logger.warning(
             "background LLM: %s: empty reply: %s", tier_name, resp.text[:200]
         )
@@ -1123,25 +1138,21 @@ async def search_allowed() -> bool:
     return remaining is not None and remaining > OPENROUTER_BALANCE_FLOOR
 
 
-async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
-    """Route web-search tasks to the dedicated search tier (OpenRouter :online).
+async def _search_budget() -> float | None:
+    """Seconds left for one search-tier attempt, or None when a gate holds.
 
-    The model name carries the `:online` suffix, which tells OpenRouter to run
-    Exa-powered web search before generation and attach url_citation
-    annotations to the response. We extract those citations and append them
-    to the answer text so Telegram messages include real source links.
-
-    `:online` models are paid, so this obeys the same balance floor as
-    !paid (an unknown balance denies) and has its own breaker (SEARCH_TIER).
+    The gates: the search tier is configured, its key is set, the balance
+    floor allows paid search (an unknown balance denies) and its breaker is
+    closed. Each refusal is noted for describe_last_failure().
     """
     search_cfg = CONFIG.get("search")
     if not search_cfg:
+        _last_call_failures[SEARCH_TIER] = "no search tier configured"
         return None
 
     # The balance lookup and the attempt share one LLM_CALL_DEADLINE.
     deadline_at = time.monotonic() + LLM_CALL_DEADLINE
-    provider = search_cfg["provider"]
-    env_key = CONFIG["providers"][provider]["env_key"]
+    env_key = CONFIG["providers"][search_cfg["provider"]]["env_key"]
     if not os.getenv(env_key, ""):
         logger.info("background search: skip: %s is not set", env_key)
         _last_call_failures[SEARCH_TIER] = f"{env_key} not set"
@@ -1159,6 +1170,7 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
     budget = deadline_at - time.monotonic()
     if budget <= 0:
         logger.warning("background search: deadline reached before the attempt")
+        _last_call_failures[SEARCH_TIER] = "deadline reached before the attempt"
         return None
     if _circuit_open(SEARCH_TIER):
         logger.info("background search: skip: breaker open")
@@ -1167,9 +1179,27 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
             f"{cause} (breaker open)" if cause else "breaker open"
         )
         return None
+    return budget
+
+
+async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
+    """Route web-search tasks to the dedicated search tier (OpenRouter :online).
+
+    The model name carries the `:online` suffix, which tells OpenRouter to run
+    Exa-powered web search before generation and attach url_citation
+    annotations to the response. We extract those citations and append them
+    to the answer text so Telegram messages include real source links.
+
+    `:online` models are paid, so this obeys the same balance floor as
+    !paid (an unknown balance denies) and has its own breaker (SEARCH_TIER).
+    """
+    budget = await _search_budget()
+    if budget is None:
+        return None
+    search_cfg = CONFIG["search"]
     return await _background_attempt(
         SEARCH_TIER,
-        provider,
+        search_cfg["provider"],
         search_cfg["models"],
         prompt,
         max_tokens,
@@ -1177,6 +1207,56 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
         citations=True,
         reasoning=search_cfg.get("reasoning"),
     )
+
+
+# The search engine for site-limited searches. Exa returns no Reddit
+# pages and Anthropic's native search refuses reddit.com (probed
+# 2026-12-13); Parallel takes path filters such as reddit.com/r/<sub>.
+SITE_SEARCH_ENGINE = "parallel"
+
+
+async def search_citations(
+    query: str, include_domains: list[str], max_results: int = 10
+) -> list[dict] | None:
+    """Pages a web search finds for `query`, limited to `include_domains`.
+
+    Runs on the search tier with its gates and breaker. Returns the
+    `url_citation` dicts (`url`, `title`, `content`) the search attached,
+    or None when the tier could not run or failed (describe_last_failure()
+    says why). The model is told to answer in one word: the citations are
+    the result, and a short reply keeps a call near the search price.
+    """
+    _last_call_failures.clear()
+    budget = await _search_budget()
+    if budget is None:
+        return None
+    search_cfg = CONFIG["search"]
+    found: list[dict] = []
+    reply = await _background_attempt(
+        SEARCH_TIER,
+        search_cfg["provider"],
+        search_cfg["models"],
+        f"{query}\n\nReply with OK.",
+        20,
+        budget,
+        reasoning=search_cfg.get("reasoning"),
+        plugins=[
+            {
+                "id": "web",
+                "engine": SITE_SEARCH_ENGINE,
+                "max_results": max_results,
+                "include_domains": include_domains,
+            }
+        ],
+        annotations_out=found,
+    )
+    if reply is None:
+        return None
+    return [
+        c
+        for c in found
+        if c.get("url") and not _is_persona_citation(c["url"], c.get("title", ""))
+    ]
 
 
 def _blocked_citation_patterns() -> list[re.Pattern[str]]:

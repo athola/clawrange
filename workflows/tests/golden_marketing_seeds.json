@@ -136,9 +136,9 @@
     },
     {
       "id": "hot_pulse",
-      "name": "5-min Reddit hot-pulse for fresh comment candidates",
+      "name": "Reddit pulse for fresh comment candidates (web search while Reddit is retired)",
       "kind": "hot_pulse",
-      "cron": "*/5 * * * *",
+      "cron": "0 */2 * * *",
       "kwargs": {}
     },
     {
