@@ -111,6 +111,34 @@ class TestRoutes:
         assert r.status_code == 400
         assert brain_db.get_schedule("p1")["cron"] == "0 9 * * *"
 
+    def test_patch_applies_cron_and_resume_together(self, client, brain_db):
+        brain_db.upsert_schedule("p2", "p", "morning_scan", "*/5 * * * *")
+        brain_db.set_schedule_paused("p2", True)
+        r = client.patch("/sched/p2", json={"cron": "*/30 * * * *", "paused": False})
+        assert r.status_code == 200
+        row = brain_db.get_schedule("p2")
+        assert (row["cron"], row["paused"]) == ("*/30 * * * *", 0)
+        assert (r.json()["cron"], r.json()["paused"]) == ("*/30 * * * *", 0)
+
+    def test_patch_applies_kwargs_and_pause_together(self, client, brain_db):
+        brain_db.upsert_schedule("p3", "p", "morning_scan", "0 9 * * *")
+        r = client.patch("/sched/p3", json={"kwargs": {"x": 1}, "paused": True})
+        assert r.status_code == 200
+        row = brain_db.get_schedule("p3")
+        assert (row["kwargs"], row["paused"]) == ('{"x": 1}', 1)
+
+    def test_patch_with_bad_cron_does_not_resume(self, client, brain_db):
+        brain_db.upsert_schedule("p4", "p", "morning_scan", "0 9 * * *")
+        brain_db.set_schedule_paused("p4", True)
+        r = client.patch("/sched/p4", json={"cron": "bad", "paused": False})
+        assert r.status_code == 400
+        row = brain_db.get_schedule("p4")
+        assert (row["cron"], row["paused"]) == ("0 9 * * *", 1)
+
+    def test_patch_unknown_schedule_is_404(self, client):
+        for body in ({"paused": True}, {"paused": False}, {"cron": "0 9 * * *"}):
+            assert client.patch("/sched/nope", json=body).status_code == 404
+
     def test_create_ok(self, client):
         r = client.post(
             "/sched",
