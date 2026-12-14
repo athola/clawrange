@@ -104,12 +104,13 @@ assistant:
     The operator's products and surfaces (example open-source projects,
     replace with your own):
     - `claude-night-market`: curated Claude Code plugin marketplace
-    - `skrills`: chrome extension for trade-skill capture
+    - `skrills`: syncs skills, commands, agents and MCP servers across
+      coding agents; driven from its CLI or over MCP
     - `simple-resume`: YAML-driven resume → PDF/HTML
     - `personal-brand`: the operator's AI-systems engineer voice
 
     Subreddits to track: ClaudeAI, LocalLLaMA, MachineLearning,
-    ExperiencedDevs, SideProject, Construction (for skrills),
+    ExperiencedDevs, SideProject,
     resumes (for simple-resume).
 
     Posture (apply to every draft):
@@ -275,18 +276,20 @@ seeds:
     owner: athola
     repo: skrills
     topics:
-    - chrome-extension
-    - trades
-    - knowledge-capture
+    - agent-skills
+    - mcp
+    - claude-code
     subreddits:
-    - Construction
-    - ITCareerQuestions
+    - ClaudeAI
+    - LocalLLaMA
     - SideProject
     search_terms:
-    - trade skill capture
-    - field knowledge chrome extension
-    posture: 'Lead with: capture trade-skill knowledge from the field. Comment on the workflow first,
-      mention skrills only when the thread is explicitly about capture or onboarding.'
+    - sync claude code skills
+    - skills across coding agents
+    - mcp server for skills
+    posture: 'Lead with: one set of skills, commands and MCP servers kept in step across coding
+      agents, from the CLI or over MCP. Answer the setup question first; mention skrills only when
+      the thread is about sharing or syncing agent configuration.'
   - slug: simple-resume
     owner: athola
     repo: simple-resume
@@ -407,8 +410,9 @@ seeds:
     cron: 0 6 * * *
     kwargs:
       topics:
-      - 'trade-skill knowledge capture tooling and platforms shipping in 2025: market
-        gaps and positioning for a field-capture Chrome extension (skrills)'
+      - 'Syncing skills, commands and MCP servers across coding agents (Claude Code,
+        Codex, Gemini CLI and others), and driving such a tool over MCP from chat
+        assistants: existing tools, gaps and positioning (skrills)'
       - 'Claude Code plugin and skill discovery in 2025: marketplaces, awesome-lists,
         and developer-workflow gaps (claude-night-market)'
       - 'AI-assisted resume and job-application tooling in 2025: differentiation and

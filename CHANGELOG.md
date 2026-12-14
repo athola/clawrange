@@ -57,6 +57,14 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   It has had an internal review only: read `flasharb/AUDIT.md` before
   deploying.
 
+### Changed
+
+- The marketing profile describes `skrills` as what it is: a tool that
+  syncs skills, commands, agents and MCP servers across coding agents,
+  driven from its CLI or over MCP. It was listed as a trade-skill Chrome
+  extension. Its topics, search terms and research-pulse topic follow,
+  and the Construction subreddit is dropped.
+
 ### Fixed
 
 - The Claude connector no longer offers `crm_query` or `homelab_status`
