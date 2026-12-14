@@ -85,6 +85,10 @@ is not built.
   - **Cadence:** every 2 hours. Quiet hours skip three runs, so 9 runs ×
     5 projects is about 45 searches, roughly $0.27 a day. The balance
     floor and the search breaker still hold every call.
+  - **A bad id:** a new high id moves the mark only when a second thread
+    is within 2 days below it, and ids longer than 8 characters are not
+    threads, so one bad search result cannot make every real thread look
+    old.
 - **Constraints kept**: an outage is never read as an empty result. A
   search that fails or cites no page counts as failed; when every search
   in a run fails, the status says `web search outage`. Without an
@@ -95,7 +99,8 @@ is not built.
   - Keep the 5-minute pulse on web search. Rejected: a search index rarely
     holds a 15-minute-old thread, and 240 paid searches a day buy little.
   - The `:online` model suffix (what `discourse_web` uses). Rejected: in
-    the same probe it cited no pages, at a price that shows no search ran.
+    two research-shaped probes it cited 14 pages, none on Reddit, even
+    when asked for Reddit, at about $0.024 a call against $0.006.
   - Dates parsed from the page text. Rejected: they are relative to the
     crawl ("5mo ago") and two of five pages had none.
   - Third-party Reddit archives. Not taken: a further dependency with its
@@ -104,8 +109,9 @@ is not built.
   results are old threads the window drops: in the probe 4 of 13 threads
   were within 30 days of the newest. Expect a pick or two a day, not a
   steady stream.
-- **Follow-up, not done here**: `discourse_web` likely finds no Reddit
-  pages either. TR-028 assumed it did. It needs the same check.
+- **Follow-up, not done here**: `discourse_web` searches the web but cited
+  no Reddit page in those probes, while TR-028 counted on it for Reddit
+  evidence. Giving it the same site-limited search is a separate change.
 - **Evidence**: `workflows/reddit_web.py`, `llm_proxy.search_citations`,
   `generators._collect_web_pulse_candidates`,
   `workflows/tests/test_reddit_web.py`.

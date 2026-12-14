@@ -33,11 +33,16 @@ MAX_AGE_DAYS_CAP = 14
 # brain_db.source_marks name for the newest post id seen.
 NEWEST_MARK = "reddit_web_newest_id"
 
+# A new high post id moves the mark only with a second thread this close
+# below it, so one bad id in a search result cannot make every real
+# thread look old.
+CORROBORATE_DAYS = 2
+
 # Cited page text kept as the post snippet: enough for keyword matching.
 SNIPPET_CHARS = 2000
 
 _THREAD_RE = re.compile(
-    r"^https?://(?:www\.|old\.)?reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]+)",
+    r"^https?://(?:www\.|old\.)?reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{5,8})(?:[/?#]|$)",
     re.IGNORECASE,
 )
 _TITLE_SUFFIX_RE = re.compile(r"\s*:\s*r/[A-Za-z0-9_]+\s*$")
@@ -109,9 +114,22 @@ def fresh(
 
 
 def newest(current: str | None, posts: list[RedditPost]) -> str | None:
-    """The higher of the stored mark and the newest id among `posts`."""
-    ids = [p.id for p in posts] + ([current] if current else [])
-    return max(ids, key=id_value) if ids else None
+    """The stored mark, moved up to the newest corroborated id in `posts`.
+
+    An id above the mark counts only when another thread's id is within
+    CORROBORATE_DAYS below it. Without a stored mark and with no
+    corroborated id the result is None, and nothing is judged fresh.
+    """
+    by_value = {id_value(p.id): p.id for p in posts}
+    values = sorted(by_value, reverse=True)
+    floor = id_value(current) if current else -1
+    span = CORROBORATE_DAYS * IDS_PER_DAY
+    for high, below in zip(values, values[1:], strict=False):
+        if high <= floor:
+            break
+        if high - below <= span:
+            return by_value[high]
+    return current
 
 
 def site_filters(subreddits: list[str]) -> list[str]:

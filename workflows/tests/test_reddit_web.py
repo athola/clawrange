@@ -71,30 +71,52 @@ class TestPostFromCitation:
         assert reddit_web.post_from_citation({"url": url}) is None
 
     def test_title_drops_the_subreddit_suffix_and_engagement_is_unknown(self):
-        post = reddit_web.post_from_citation(_cite("abc", "Skills vs. MCP"))
+        post = reddit_web.post_from_citation(_cite("1abcdef", "Skills vs. MCP"))
         assert post.title == "Skills vs. MCP"
         assert post.engagement_known is False
 
     def test_snippet_is_the_cited_text_capped(self):
         text = "x" * (reddit_web.SNIPPET_CHARS + 50)
-        post = reddit_web.post_from_citation(_cite("abc", content=text))
+        post = reddit_web.post_from_citation(_cite("1abcdef", content=text))
         assert post.snippet == "x" * reddit_web.SNIPPET_CHARS
 
     def test_one_post_per_id(self):
         posts = reddit_web.posts_from_citations(
-            [_cite("abc", "first"), _cite("abc", "second"), _cite("abd")]
+            [_cite("1abcdef", "first"), _cite("1abcdef", "second"), _cite("1abcdeg")]
         )
-        assert [(p.id, p.title) for p in posts] == [("abc", "first"), ("abd", "t")]
+        got = [(p.id, p.title) for p in posts]
+        assert got == [("1abcdef", "first"), ("1abcdeg", "t")]
 
 
 class TestFreshness:
     def test_newest_compares_ids_as_numbers(self):
         # "zzzzzz" sorts after "1000000" as text but is the smaller id.
-        posts = reddit_web.posts_from_citations([_cite("zzzzzz"), _cite("1000000")])
-        assert reddit_web.newest(None, posts) == "1000000"
+        low, high = "zzzzzz", _b36(int("zzzzzz", 36) + 1000)
+        assert len(low) < len(high)
+        posts = reddit_web.posts_from_citations([_cite(low), _cite(high)])
+        assert reddit_web.newest(None, posts) == high
+
+    def test_one_far_ahead_id_cannot_move_the_mark(self):
+        # A single bad id would make every real thread look old.
+        bogus = _b36(int(NEW_ID, 36) + 400 * reddit_web.IDS_PER_DAY)
+        posts = reddit_web.posts_from_citations([_cite(bogus), _cite(NEW_ID)])
+        assert reddit_web.newest(NEW_ID, posts) == NEW_ID
+        assert reddit_web.newest(None, posts) is None
+
+    def test_a_new_high_backed_by_a_second_thread_moves_the_mark(self):
+        ahead = _b36(int(NEW_ID, 36) + 3 * reddit_web.IDS_PER_DAY)
+        near = _days_before(ahead, 1)
+        posts = reddit_web.posts_from_citations([_cite(ahead), _cite(near)])
+        assert reddit_web.newest(NEW_ID, posts) == ahead
+
+    def test_overlong_ids_are_not_threads(self):
+        url = "https://www.reddit.com/r/x/comments/zzzzzzzzzzzz/"
+        assert reddit_web.post_from_citation({"url": url}) is None
 
     def test_newest_keeps_a_higher_stored_mark(self):
-        posts = reddit_web.posts_from_citations([_cite(_days_before(NEW_ID, 3))])
+        posts = reddit_web.posts_from_citations(
+            [_cite(_days_before(NEW_ID, 3)), _cite(_days_before(NEW_ID, 4))]
+        )
         assert reddit_web.newest(NEW_ID, posts) == NEW_ID
         assert reddit_web.newest(None, []) is None
 
@@ -127,12 +149,12 @@ class TestSearch:
 
         async def fake(query, domains, max_results):
             calls.append((query, domains, max_results))
-            return [_cite("abc"), {"url": "https://example.com/x"}]
+            return [_cite("1abcdef"), {"url": "https://example.com/x"}]
 
         monkeypatch.setattr(llm_proxy, "search_citations", fake)
         result = await reddit_web.search("skills sync", ["ClaudeAI"], 5)
         assert calls == [("Reddit threads: skills sync", ["reddit.com/r/ClaudeAI"], 5)]
-        assert [p.id for p in result.posts] == ["abc"]
+        assert [p.id for p in result.posts] == ["1abcdef"]
         assert result.cited == 2
 
     @pytest.mark.asyncio
@@ -181,10 +203,10 @@ def _reply(content: str, citations: list[dict]) -> httpx.Response:
 class TestSearchCitations:
     @pytest.mark.asyncio
     async def test_sends_the_site_search_plugin_and_returns_citations(self, _cb):
-        call = AsyncMock(return_value=_reply("OK", [_cite("abc")]))
+        call = AsyncMock(return_value=_reply("OK", [_cite("1abcdef")]))
         with patch("llm_proxy._call_provider", call):
             found = await llm_proxy.search_citations("q", ["reddit.com/r/A"], 7)
-        assert found == [_cite("abc")]
+        assert found == [_cite("1abcdef")]
         body = call.call_args[0][2]
         assert body["plugins"] == [
             {
@@ -197,13 +219,13 @@ class TestSearchCitations:
 
     @pytest.mark.asyncio
     async def test_empty_reply_text_with_citations_is_a_success(self, _cb):
-        call = AsyncMock(return_value=_reply("", [_cite("abc")]))
+        call = AsyncMock(return_value=_reply("", [_cite("1abcdef")]))
         with (
             patch("llm_proxy._call_provider", call),
             patch("llm_proxy._record_failure") as failed,
         ):
             found = await llm_proxy.search_citations("q", ["reddit.com"])
-        assert found == [_cite("abc")]
+        assert found == [_cite("1abcdef")]
         failed.assert_not_called()
 
     @pytest.mark.asyncio
@@ -334,6 +356,7 @@ class TestWebPulse:
         self, web_pulse, brain_db, monkeypatch
     ):
         brain_db.upsert_project("other", "o", "r", topics=["x"], subreddits=["a"])
+        brain_db.set_mark(reddit_web.NEWEST_MARK, NEW_ID)
 
         async def fake(query, *a, **kw):
             # skrills' search works; the other project's fails.
@@ -344,6 +367,16 @@ class TestWebPulse:
         status = _status(brain_db)
         assert status.startswith("ok (1 picks")
         assert "1/2 searches failed" in status
+
+    @pytest.mark.asyncio
+    async def test_an_unexpected_error_still_writes_the_status(
+        self, web_pulse, brain_db, monkeypatch
+    ):
+        monkeypatch.setattr(
+            llm_proxy, "search_citations", AsyncMock(side_effect=KeyError("plugins"))
+        )
+        await generators.hot_pulse_generator(brain_db)
+        assert _status(brain_db).startswith("web search outage, 0 picks")
 
     @pytest.mark.asyncio
     async def test_no_search_key_keeps_the_retired_status(

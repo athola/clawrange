@@ -329,9 +329,9 @@ OpenRouter key the pulse keeps `reddit retired; web search not
 configured`. Kwargs: `web_max_age_days`, `web_max_results` (default 10).
 Expect a pick or two a day: most search results are older threads.
 
-`discourse_web` uses the plain `:online` search, which found no Reddit
-pages when probed on 2026-12-13; treat it as no Reddit source until
-that is checked again. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
+`discourse_web` uses the plain `:online` search. It finds web pages but
+cited no Reddit page when probed on 2026-12-13, so do not count on it
+for Reddit threads. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
 feed path for as long as Reddit answers it. Devvit is no substitute:
 its FAQ sends external scripts and integrations to the Data API, and
 its rules allow only Gemini and ChatGPT as LLMs.

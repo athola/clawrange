@@ -1240,11 +1240,13 @@ async def _collect_web_pulse_candidates(
         query = ", ".join((terms or topics or [project["slug"]])[:3])
         try:
             result = await reddit_web.search(query, scan_subreddits, max_results)
-        except UpstreamError as exc:
+        except Exception as exc:  # one project's failure must not end the run
             logger.warning(
                 "hot_pulse: web search failed for %s: %s", project["slug"], exc
             )
-            failures.append(str(exc))
+            failures.append(
+                str(exc) if isinstance(exc, UpstreamError) else type(exc).__name__
+            )
             continue
         cited += result.cited
         found.extend((project, query, post) for post in result.posts)
