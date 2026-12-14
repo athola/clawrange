@@ -365,7 +365,9 @@ connector-start: ## Start the Claude connector (remote MCP server); run `make st
 		|| { echo "workflows is not running: start the stack first (make start)"; exit 1; }
 	@mkdir -p data/connector
 	@# --no-deps: never recreate workflows from this file's view of its config.
-	@$(CONNECTOR_COMPOSE) up -d --build --no-deps connector
+	@# --force-recreate: the tool list is probed at start, so a profile change
+	@# needs a real restart; `up -d` alone leaves an unchanged container running.
+	@$(CONNECTOR_COMPOSE) up -d --build --force-recreate --no-deps connector
 
 connector-stop: ## Stop the Claude connector only
 	@$(CONNECTOR_COMPOSE) stop connector

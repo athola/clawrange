@@ -169,3 +169,10 @@ def test_stop_prod_also_removes_the_connector():
     rm = next(i for i, ln in enumerate(lines) if "rm -f msp-connector" in ln)
     down = next(i for i, ln in enumerate(lines) if "compose" in ln and " down" in ln)
     assert rm < down
+
+
+def test_connector_start_restarts_a_running_connector():
+    """`up -d` leaves an unchanged container running, so a profile change
+    would keep a stale tool list (review F1 on #58)."""
+    out = _dry_run("connector-start", [])
+    assert "--force-recreate" in out and "--no-deps connector" in out

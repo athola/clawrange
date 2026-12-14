@@ -59,6 +59,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- The Claude connector no longer offers `crm_query` or `homelab_status`
+  when the active profile does not turn them on, so Claude no longer
+  picks a tool that can only fail.
 - A message with a `/ledger` line in it no longer reaches the LLM or the
   logs when other text follows (#57).
 - A `/ledger` line followed by a list pasted with a line break other than
