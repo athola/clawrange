@@ -26,20 +26,21 @@
       "owner": "athola",
       "repo": "skrills",
       "topics": [
-        "chrome-extension",
-        "trades",
-        "knowledge-capture"
+        "agent-skills",
+        "mcp",
+        "claude-code"
       ],
       "subreddits": [
-        "Construction",
-        "ITCareerQuestions",
+        "ClaudeAI",
+        "LocalLLaMA",
         "SideProject"
       ],
       "search_terms": [
-        "trade skill capture",
-        "field knowledge chrome extension"
+        "agent skills",
+        "skills sync",
+        "mcp skills"
       ],
-      "posture": "Lead with: capture trade-skill knowledge from the field. Comment on the workflow first, mention skrills only when the thread is explicitly about capture or onboarding."
+      "posture": "Lead with: one set of skills, commands and MCP servers kept in step across coding agents, from the CLI or over MCP. Answer the setup question first; mention skrills only when the thread is about sharing or syncing agent configuration."
     },
     {
       "slug": "simple-resume",
@@ -185,9 +186,9 @@
       "cron": "0 6 * * *",
       "kwargs": {
         "topics": [
-          "trade-skill knowledge capture tooling and platforms shipping in 2025: market gaps and positioning for a field-capture Chrome extension (skrills)",
-          "Claude Code plugin and skill discovery in 2025: marketplaces, awesome-lists, and developer-workflow gaps (claude-night-market)",
-          "AI-assisted resume and job-application tooling in 2025: differentiation and unmet needs (simple-resume)"
+          "Syncing skills, commands and MCP servers across coding agents (Claude Code, Codex, Gemini CLI and others), and driving such a tool over MCP from chat assistants: existing tools, gaps and positioning (skrills)",
+          "Claude Code plugin and skill discovery: marketplaces, awesome-lists, and developer-workflow gaps (claude-night-market)",
+          "AI-assisted resume and job-application tooling: differentiation and unmet needs (simple-resume)"
         ]
       }
     }

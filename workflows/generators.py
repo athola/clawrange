@@ -561,7 +561,7 @@ async def morning_digest_generator(
       tell them apart from strict picks.
 
     The adaptive threshold makes the bonus tier fair across busy and
-    quiet subs: r/Construction's "popular" bar is far lower than
+    quiet subs: r/resumes' "popular" bar is far lower than
     r/ClaudeCode's, but each gets the same relative treatment.
 
     Filters posts already surfaced for that project via scan_cache.
@@ -714,8 +714,8 @@ async def _collect_digest_candidates(
                 if rel <= 0 and not sub_affinity:
                     continue
                 # Routing priority: rel dominates, sub-affinity is a small
-                # tiebreak so e.g. an r/Construction post lands at the
-                # project subscribed to r/Construction, not at another one
+                # tiebreak so e.g. an r/resumes post lands at the
+                # project subscribed to r/resumes, not at another one
                 # with the same rel == 0.
                 priority = rel + (0.1 if sub_affinity else 0)
                 prior = best_for_post.get(post.id)

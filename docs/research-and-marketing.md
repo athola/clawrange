@@ -228,7 +228,7 @@ workflows service (the default `starter` profile seeds none):
 | Slug | Purpose | Key subreddits |
 |------|---------|----------------|
 | `claude-night-market` | Plugin marketplace for Claude Code | ClaudeAI, LocalLLaMA, SideProject |
-| `skrills` | Trade-skill capture chrome extension | Construction, ITCareerQuestions, SideProject |
+| `skrills` | Syncs skills, commands and MCP servers across coding agents (CLI or MCP) | ClaudeAI, LocalLLaMA, SideProject |
 | `simple-resume` | YAML → PDF/HTML resume generator | resumes, cscareerquestions, SideProject |
 | `clawrange` | This stack, personal AI ops gateway | ClaudeAI, claudecode, vibecoding, opensourceai, codex, sideprojects, LocalLLaMA, selfhosted |
 | `personal-brand` | The operator's AI-systems engineer voice | ClaudeAI, LocalLLaMA, MachineLearning, ExperiencedDevs |

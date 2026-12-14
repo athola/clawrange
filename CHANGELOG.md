@@ -32,6 +32,13 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   returns 503. Reddit stopped issuing self-service keys and is ending
   keyless access. Set `REDDIT_PUBLIC_FALLBACK=1` to keep the old keyless
   path while it lasts.
+- **Existing brains keep the old `skrills` entries.** Profile seeds only
+  add missing rows, so the new `skrills` project and research-pulse
+  topics reach only a fresh brain. On an existing install, send the
+  `skrills` entry from `config/profiles/marketing/profile.yaml` to
+  `POST /projects`, set the new `topics` with
+  `PATCH /sched/daily-research-pulse` (`kwargs`), then run
+  `make persona PROFILE=marketing` to re-render `soul.md`.
 
 ### Added
 
@@ -56,6 +63,14 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   when the proceeds repay the loan, its fee and the caller's `minProfit`.
   It has had an internal review only: read `flasharb/AUDIT.md` before
   deploying.
+
+### Changed
+
+- The marketing profile describes `skrills` as what it is: a tool that
+  syncs skills, commands, agents and MCP servers across coding agents,
+  driven from its CLI or over MCP. It was listed as a trade-skill Chrome
+  extension. Its topics, search terms and research-pulse topic follow,
+  and the Construction subreddit is dropped.
 
 ### Fixed
 
