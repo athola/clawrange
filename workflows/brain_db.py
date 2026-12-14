@@ -410,6 +410,14 @@ class BrainDB:
                 PRIMARY KEY(kind, external_id, project_slug)
             );
 
+            -- One value per name, for state a source keeps between runs
+            -- (the newest Reddit post id the web search has returned).
+            CREATE TABLE IF NOT EXISTS source_marks (
+                name       TEXT PRIMARY KEY,
+                value      TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS subreddit_stats (
                 subreddit       TEXT NOT NULL,
                 project_slug    TEXT NOT NULL,
@@ -1605,6 +1613,21 @@ class BrainDB:
                 (kind, external_id, project_slug),
             ).fetchone()
         return row is not None
+
+    def get_mark(self, name: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM source_marks WHERE name=?", (name,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def set_mark(self, name: str, value: str) -> None:
+        self._conn.execute(
+            """INSERT INTO source_marks (name, value, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET value=excluded.value,
+               updated_at=excluded.updated_at""",
+            (name, value, utcnow_iso()),
+        )
+        self._conn.commit()
 
     def prune_scan_cache(self, max_age_days: int = 14) -> int:
         cutoff = datetime.now(UTC) - timedelta(days=max_age_days)

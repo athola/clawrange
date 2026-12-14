@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
 | TR-026 | execute | accepted | Claude connector: one public MCP container, GitHub OAuth plus a login allowlist, no destructive tools |
@@ -54,6 +55,85 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
+
+## TR-029: The hot pulse reads Reddit through web search while it is retired
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the hot pulse finding
+  nothing since Reddit was retired (TR-028), facing a scanner that cannot
+  call Reddit at all, we decided that **while Reddit is retired the pulse
+  asks the proxy's search tier for pages under reddit.com**
+  (`llm_proxy.search_citations`, `reddit_web.py`). There is one search per
+  project, limited to the scanned subreddits with path filters
+  (`reddit.com/r/<sub>`), and the cited pages become posts. This achieves
+  comment candidates again without a request to Reddit, accepting paid
+  searches, no engagement counts and freshness measured in days, not
+  minutes.
+- **How it works**:
+  - **Engine:** Parallel, through OpenRouter's web plugin. Probed
+    2026-12-13: Exa returned no Reddit pages, filtered or not, and still
+    charged; Anthropic's native search refuses reddit.com (HTTP 400).
+    Parallel returned ten Reddit threads per search for about $0.006.
+  - **Freshness:** search results carry no post time, so freshness comes
+    from the post id, a base-36 counter that grows about 1.47M a day
+    (measured from ids and page ages). A mark, an id and the time it was
+    the newest seen (`source_marks.reddit_web_newest_id`, seeded with a
+    known 2026-12-13 id), plus the days since times that rate, estimates
+    today's newest id. A thread is kept when its id is within
+    `web_max_age_days` (default 10) below that estimate. The cap of 10
+    stays 4 days short of the 14-day seen-cache prune, so a rate error
+    cannot deliver a thread twice.
+  - **Cadence:** every 2 hours. Quiet hours skip three runs, so 9 runs ×
+    5 projects is about 45 searches, roughly $0.27 a day. The paid
+    searches run at most once per `web_min_interval_minutes` (60) however
+    often the schedule is fired, and a balance-floor hold reads `held`,
+    not an outage. Site searches have their own breaker
+    (`site-search`), so a plugin fault does not stop the research
+    channel's `:online` search, and a reply that cites no page counts
+    against it.
+  - **Bad and old ids:** the mark only rises, to an id above today's
+    estimate that another thread backs up within 2 days, and never above
+    a ceiling of 1.5 times the days since the mark plus 2 days. Ids
+    longer than 8 characters are not threads. Two earlier versions got
+    this wrong. The first took the newest backed-up id with no clock: on
+    a first run whose newest thread had no close neighbour, it took a
+    700-day-old pair as the mark and delivered both threads as fresh. The
+    second compared candidates with the stored id, not the estimate:
+    search results lag, so a days-old pair stamped "newest now" pulled
+    the estimate back and dropped today's thread above the ceiling.
+  - **A fast estimate:** the estimate counts 0.8 of the rate per day,
+    and the seed's time is the end of its day. A slow estimate is fixed
+    by the next newer thread; a fast one never would be. The status
+    shows how far the newest thread is below the estimate
+    (`newest 1.3d`): a value that stays high run after run means the
+    estimate is running fast.
+- **Constraints kept**: an outage is never read as an empty result. A
+  search that fails or cites no page counts as failed; when every search
+  in a run fails, the status says `web search outage`. Without an
+  OpenRouter key the status stays `reddit retired; web search not
+  configured`, not an outage. Credentials or `REDDIT_PUBLIC_FALLBACK=1`
+  switch the pulse back to Reddit itself.
+- **Options weighed**:
+  - Keep the 5-minute pulse on web search. Rejected: a search index rarely
+    holds a 15-minute-old thread, and 240 paid searches a day buy little.
+  - The `:online` model suffix (what `discourse_web` uses). Rejected: in
+    two research-shaped probes it cited 14 pages, none on Reddit, even
+    when asked for Reddit, at about $0.024 a call against $0.006.
+  - Dates parsed from the page text. Rejected: they are relative to the
+    crawl ("5mo ago") and two of five pages had none.
+  - Third-party Reddit archives. Not taken: a further dependency with its
+    own terms, where a search provider already indexes the pages.
+- **Negative consequences**: picks show `engagement unknown`, and most
+  results are old threads the window drops: in the probe 4 of 13 threads
+  were within 30 days of the newest. Expect a pick or two a day, not a
+  steady stream.
+- **Follow-up, not done here**: `discourse_web` searches the web but cited
+  no Reddit page in those probes, while TR-028 counted on it for Reddit
+  evidence. Giving it the same site-limited search is a separate change.
+- **Evidence**: `workflows/reddit_web.py`, `llm_proxy.search_citations`,
+  `generators._collect_web_pulse_candidates`,
+  `workflows/tests/test_reddit_web.py`.
 
 ## TR-028: Reddit without approved credentials is retired
 

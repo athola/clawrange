@@ -293,6 +293,10 @@ LLM_CALL_DEADLINE = 45
 BACKGROUND_ATTEMPT_TIMEOUT = 20
 # Breaker key for the background web-search tier (CONFIG["search"]).
 SEARCH_TIER = "search"
+# Breaker key for site-limited searches (search_citations) on the same
+# tier: a fault in the search plugin opens this one, not the research
+# channel's.
+SITE_SEARCH_TIER = "site-search"
 
 
 # ─── Rate Limit Detection ─────────────────────────────────────────
@@ -391,6 +395,11 @@ def _note_failure(tier_name: str, reason: str) -> None:
 def describe_last_failure() -> str:
     """'tier: cause; ...' for the last background call that got no answer."""
     return "; ".join(f"{t}: {r}" for t, r in _last_call_failures.items())
+
+
+def tier_failure(tier_name: str) -> str:
+    """Why this tier's last call got no answer, or '' after one that did."""
+    return _last_call_failures.get(tier_name, "")
 
 
 _RESET_HEADERS = ("x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset")
@@ -1025,10 +1034,17 @@ async def _background_attempt(
     timeout: float,
     citations: bool = False,
     reasoning: dict | None = None,
+    plugins: list[dict] | None = None,
+    annotations_out: list[dict] | None = None,
 ) -> str | None:
     """One background provider call: send, parse, log and update the breaker.
 
-    `reasoning` is OpenRouter's reasoning control, sent as given when set.
+    `reasoning` is OpenRouter's reasoning control, sent as given when set;
+    `plugins` is sent as OpenRouter's `plugins` list when set.
+
+    With `annotations_out`, each `url_citation` on the reply is appended to
+    it, and the reply is a success when it cited a page, whatever its text:
+    the caller wants the cited pages, not the prose.
 
     Returns the reply text, or None after logging why (tier, HTTP status and
     the first 200 chars of the body). Every failure counts against the
@@ -1038,6 +1054,8 @@ async def _background_attempt(
     body = _prompt_body(prompt, max_tokens)
     if reasoning is not None:
         body["reasoning"] = reasoning
+    if plugins is not None:
+        body["plugins"] = plugins
     try:
         resp = await asyncio.wait_for(
             _call_provider(provider, models, body, api_key, deadline=timeout),
@@ -1076,6 +1094,13 @@ async def _background_attempt(
         msg = choice["message"]
         finish = choice.get("finish_reason") or ""
         text = (msg.get("content") or "").strip()
+        cited_before = len(annotations_out) if annotations_out is not None else 0
+        if annotations_out is not None:
+            annotations_out.extend(
+                a["url_citation"]
+                for a in msg.get("annotations") or []
+                if a.get("type") == "url_citation" and a.get("url_citation")
+            )
         if citations:
             refs = _extract_openrouter_citations(msg.get("annotations") or [])
             if refs:
@@ -1090,7 +1115,14 @@ async def _background_attempt(
         _record_failure(tier_name)
         _note_failure(tier_name, "malformed reply")
         return None
-    if not text:
+    if annotations_out is not None and len(annotations_out) == cited_before:
+        logger.warning(
+            "background LLM: %s: reply cited no pages: %s", tier_name, resp.text[:200]
+        )
+        _record_failure(tier_name)
+        _note_failure(tier_name, "reply cited no pages")
+        return None
+    if not text and annotations_out is None:
         logger.warning(
             "background LLM: %s: empty reply: %s", tier_name, resp.text[:200]
         )
@@ -1123,6 +1155,51 @@ async def search_allowed() -> bool:
     return remaining is not None and remaining > OPENROUTER_BALANCE_FLOOR
 
 
+async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
+    """Seconds left for one search-tier attempt, or None when a gate holds.
+
+    The gates: the search tier is configured, its key is set, the balance
+    floor allows paid search (an unknown balance denies) and the breaker
+    `tier_name` is closed. Each refusal is noted under `tier_name` for
+    describe_last_failure().
+    """
+    search_cfg = CONFIG.get("search")
+    if not search_cfg:
+        _last_call_failures[tier_name] = "no search tier configured"
+        return None
+
+    # The balance lookup and the attempt share one LLM_CALL_DEADLINE.
+    deadline_at = time.monotonic() + LLM_CALL_DEADLINE
+    env_key = CONFIG["providers"][search_cfg["provider"]]["env_key"]
+    if not os.getenv(env_key, ""):
+        logger.info("background search: skip: %s is not set", env_key)
+        _last_call_failures[tier_name] = f"{env_key} not set"
+        return None
+    if not await search_allowed():
+        logger.warning(
+            "background search: skip: OpenRouter balance %s (floor $%.2f)",
+            describe_balance(),
+            OPENROUTER_BALANCE_FLOOR,
+        )
+        _last_call_failures[tier_name] = (
+            f"held by the balance floor (balance {describe_balance()})"
+        )
+        return None
+    budget = deadline_at - time.monotonic()
+    if budget <= 0:
+        logger.warning("background search: deadline reached before the attempt")
+        _last_call_failures[tier_name] = "deadline reached before the attempt"
+        return None
+    if _circuit_open(tier_name):
+        logger.info("background search: skip: %s breaker open", tier_name)
+        cause = _tier_failure_reason.get(tier_name)
+        _last_call_failures[tier_name] = (
+            f"{cause} (breaker open)" if cause else "breaker open"
+        )
+        return None
+    return budget
+
+
 async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
     """Route web-search tasks to the dedicated search tier (OpenRouter :online).
 
@@ -1134,42 +1211,13 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
     `:online` models are paid, so this obeys the same balance floor as
     !paid (an unknown balance denies) and has its own breaker (SEARCH_TIER).
     """
-    search_cfg = CONFIG.get("search")
-    if not search_cfg:
+    budget = await _search_budget()
+    if budget is None:
         return None
-
-    # The balance lookup and the attempt share one LLM_CALL_DEADLINE.
-    deadline_at = time.monotonic() + LLM_CALL_DEADLINE
-    provider = search_cfg["provider"]
-    env_key = CONFIG["providers"][provider]["env_key"]
-    if not os.getenv(env_key, ""):
-        logger.info("background search: skip: %s is not set", env_key)
-        _last_call_failures[SEARCH_TIER] = f"{env_key} not set"
-        return None
-    if not await search_allowed():
-        logger.warning(
-            "background search: skip: OpenRouter balance %s (floor $%.2f)",
-            describe_balance(),
-            OPENROUTER_BALANCE_FLOOR,
-        )
-        _last_call_failures[SEARCH_TIER] = (
-            f"held by the balance floor (balance {describe_balance()})"
-        )
-        return None
-    budget = deadline_at - time.monotonic()
-    if budget <= 0:
-        logger.warning("background search: deadline reached before the attempt")
-        return None
-    if _circuit_open(SEARCH_TIER):
-        logger.info("background search: skip: breaker open")
-        cause = _tier_failure_reason.get(SEARCH_TIER)
-        _last_call_failures[SEARCH_TIER] = (
-            f"{cause} (breaker open)" if cause else "breaker open"
-        )
-        return None
+    search_cfg = CONFIG["search"]
     return await _background_attempt(
         SEARCH_TIER,
-        provider,
+        search_cfg["provider"],
         search_cfg["models"],
         prompt,
         max_tokens,
@@ -1177,6 +1225,59 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
         citations=True,
         reasoning=search_cfg.get("reasoning"),
     )
+
+
+# The search engine for site-limited searches. Exa returns no Reddit
+# pages and Anthropic's native search refuses reddit.com (probed
+# 2026-12-13); Parallel takes path filters such as reddit.com/r/<sub>.
+SITE_SEARCH_ENGINE = "parallel"
+# Results per site-limited search; each one is billed.
+MAX_SITE_RESULTS = 20
+
+
+async def search_citations(
+    query: str, include_domains: list[str], max_results: int = 10
+) -> list[dict] | None:
+    """Pages a web search finds for `query`, limited to `include_domains`.
+
+    Runs on the search tier with its gates and breaker. Returns the
+    `url_citation` dicts (`url`, `title`, `content`) the search attached,
+    or None when the tier could not run, failed or cited no page
+    (tier_failure(SITE_SEARCH_TIER) says why). The model is told to answer
+    in one word: the citations are the result, and a short reply keeps a
+    call near the search price. `max_results` is held to 1-20.
+    """
+    _last_call_failures.pop(SITE_SEARCH_TIER, None)
+    budget = await _search_budget(SITE_SEARCH_TIER)
+    if budget is None:
+        return None
+    search_cfg = CONFIG["search"]
+    found: list[dict] = []
+    reply = await _background_attempt(
+        SITE_SEARCH_TIER,
+        search_cfg["provider"],
+        search_cfg["models"],
+        f"{query}\n\nReply with OK.",
+        20,
+        budget,
+        reasoning=search_cfg.get("reasoning"),
+        plugins=[
+            {
+                "id": "web",
+                "engine": SITE_SEARCH_ENGINE,
+                "max_results": max(1, min(max_results, MAX_SITE_RESULTS)),
+                "include_domains": include_domains,
+            }
+        ],
+        annotations_out=found,
+    )
+    if reply is None:
+        return None
+    return [
+        c
+        for c in found
+        if c.get("url") and not _is_persona_citation(c["url"], c.get("title", ""))
+    ]
 
 
 def _blocked_citation_patterns() -> list[re.Pattern[str]]:

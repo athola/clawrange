@@ -1733,8 +1733,9 @@ class TestHotPulseGenerator:
         assert "ao1" in msg
 
     def test_hot_pulse_schedule_registered_after_seed(self, brain_db):
-        """seed_from_profile must register a */5 * * * * schedule
-        for the hot_pulse generator (idempotently)."""
+        """seed_from_profile must register a 2-hourly schedule for the
+        hot_pulse generator (idempotently): each run is paid web search
+        while Reddit is retired."""
         from generators import seed_from_profile
         from tenant_profile import load_profile
 
@@ -1744,7 +1745,7 @@ class TestHotPulseGenerator:
         sched = brain_db.get_schedule("hot_pulse")
         assert sched is not None
         assert sched["kind"] == "hot_pulse"
-        assert sched["cron"].strip() == "*/5 * * * *"
+        assert sched["cron"].strip() == "0 */2 * * *"
 
     @pytest.mark.asyncio
     async def test_hot_pulse_throttles_within_delivery_interval(
