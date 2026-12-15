@@ -20,8 +20,12 @@ def list_alerts(
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
     source: Annotated[str | None, Query(max_length=64)] = None,
 ) -> dict:
-    """Alerts sent (or last retried) in the past ``hours``, newest first."""
-    alerts = request.app.state.brain_db.list_alerts(
-        hours=hours, limit=limit, source=source or None
-    )
-    return {"alerts": alerts, "returned": len(alerts), "hours": hours}
+    """Alerts sent (or last retried) in the past ``hours``, newest first.
+
+    ``total`` counts the whole window, so a reader can tell when ``limit``
+    left alerts out.
+    """
+    db = request.app.state.brain_db
+    alerts = db.list_alerts(hours=hours, limit=limit, source=source or None)
+    total = db.count_alerts(hours=hours, source=source or None)
+    return {"alerts": alerts, "returned": len(alerts), "total": total, "hours": hours}

@@ -81,10 +81,13 @@ is not built.
     balance guard, homelab, startup and `/tier/notify` name themselves.
   - A failed send retried with the same text (the watchdog's recovery
     notice, a buffered digest line) updates its row and counts the
-    attempts, so a Telegram outage leaves one alert, not dozens. Texts are
-    cut at 16,000 characters; a daily job drops rows older than 30 days.
-  - The connector shortens each text to 500 characters unless asked for
-    `full`, like `task_list`.
+    attempts. A text that changes between tries is a new row each time:
+    the watchdog's stall alert carries its minutes, so a long Telegram
+    outage adds one row per 5-minute pass. Texts are cut at 16,000
+    characters; a daily job drops rows older than 30 days.
+  - `GET /alerts` returns `total` for the whole window beside `returned`,
+    so a capped list says what it left out. The connector shortens each
+    text to 500 characters unless asked for `full`, like `task_list`.
 - **Constraints kept**: a homelab confirmation code is never recorded.
   `homelab.service.request_action` sends it inside `telegram.private()`,
   whatever notifier it was handed, so a code cannot be read through the
@@ -115,8 +118,12 @@ is not built.
   `alerts_recent`. Third-party reports say custom connectors work in Duet
   chats; whether Duet's background check-ins call them is not documented
   (Anthropic's custom-connector article did not list Duet as of
-  2026-12-12). A newly added tool may not show in claude.ai until the
-  connector is reconnected (reported in anthropics/claude-ai-mcp#476).
+  2026-12-12). A newly added tool may not show until the connector is
+  reconnected: a claude.ai connector kept its old tool list after a tool
+  was added ([claude-ai-mcp#137](https://github.com/anthropics/claude-ai-mcp/issues/137)),
+  and the mobile and desktop apps are reported to keep the list from when
+  the connector was first added
+  ([claude-code#38324](https://github.com/anthropics/claude-code/issues/38324)).
 - **Evidence**: `workflows/telegram.py`, `brain_db.record_alert`,
   `workflows/alerts_api.py`, `scheduler.run_generator`,
   `connector/server.py` (`alerts_recent`),

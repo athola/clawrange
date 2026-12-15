@@ -1664,8 +1664,9 @@ class BrainDB:
         """Record one message sent to Telegram; returns its row id.
 
         A retry of an undelivered message (same source and text, within
-        ALERT_RETRY_WINDOW) updates that row instead of adding one, so a
-        Telegram outage leaves one alert with an attempt count, not dozens.
+        ALERT_RETRY_WINDOW) updates that row and counts the attempt. A
+        message whose text changes between tries (the watchdog's stall
+        alert carries its minutes) is a new row each time.
         """
         text = text[: self.ALERT_TEXT_MAX]
         now = utcnow_iso()
@@ -1691,22 +1692,24 @@ class BrainDB:
         self._conn.commit()
         return int(cursor.lastrowid or 0)
 
+    @staticmethod
+    def _alert_window(hours: int, source: str | None) -> tuple[str, list[Any]]:
+        """WHERE clause and params for alerts in the past ``hours``."""
+        since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+        if source:
+            return "updated_at >= ? AND source = ?", [since, source]
+        return "updated_at >= ?", [since]
+
     def list_alerts(
         self, hours: int = 24, limit: int = 20, source: str | None = None
     ) -> list[dict[str, Any]]:
         """Alerts sent (or last retried) in the past ``hours``, newest first."""
-        since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
-        sql = (
+        where, params = self._alert_window(hours, source)
+        rows = self._conn.execute(
             "SELECT id, created_at, updated_at, source, text, delivered, attempts "
-            "FROM alerts WHERE updated_at >= ?"
-        )
-        params: list[Any] = [since]
-        if source:
-            sql += " AND source = ?"
-            params.append(source)
-        sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
-        params.append(limit)
-        rows = self._conn.execute(sql, params).fetchall()
+            f"FROM alerts WHERE {where} ORDER BY updated_at DESC, id DESC LIMIT ?",
+            [*params, limit],
+        ).fetchall()
         return [
             {
                 "id": r[0],
@@ -1719,6 +1722,14 @@ class BrainDB:
             }
             for r in rows
         ]
+
+    def count_alerts(self, hours: int = 24, source: str | None = None) -> int:
+        """How many alerts list_alerts would return with no limit."""
+        where, params = self._alert_window(hours, source)
+        row = self._conn.execute(
+            f"SELECT count(*) FROM alerts WHERE {where}", params
+        ).fetchone()
+        return int(row[0])
 
     def prune_alerts(self, max_age_days: int = 30) -> int:
         cutoff = datetime.now(UTC) - timedelta(days=max_age_days)

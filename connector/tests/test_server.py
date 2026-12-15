@@ -137,7 +137,12 @@ def _alerts(monkeypatch, args, alerts):
 
     async def fake_call(method, path, **kw):
         seen.append((method, path, kw.get("params")))
-        return {"alerts": alerts, "returned": len(alerts), "hours": 24}
+        return {
+            "alerts": alerts,
+            "returned": len(alerts),
+            "total": len(alerts) + 7,
+            "hours": 24,
+        }
 
     monkeypatch.setattr(server, "_call", fake_call)
 
@@ -157,6 +162,7 @@ def test_alerts_recent_reads_the_last_day_by_default(monkeypatch):
     call, out = _alerts(monkeypatch, {}, [_alert(1)])
     assert call == ("GET", "/alerts", {"hours": 24, "limit": 20, "source": None})
     assert out["alerts"][0]["text"] == "disk full"
+    assert (out["returned"], out["total"]) == (1, 8)
 
 
 def test_alerts_recent_passes_its_window_and_source(monkeypatch):

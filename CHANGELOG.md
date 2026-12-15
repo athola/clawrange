@@ -55,8 +55,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   connector's new read-only `alerts_recent` tool list them, so Claude
   Duet, the apps and Claude Code can answer "what did ClawRange alert me
   about today?". Homelab confirmation codes stay on Telegram only. Rows
-  older than 30 days are pruned daily. If claude.ai does not show the new
-  tool, reconnect the connector. See TR-030.
+  older than 30 days are pruned daily. The tool ships in the connector
+  image: run `make connector-start` (it rebuilds), then reconnect the
+  connector in Claude's settings if the tool does not show. See TR-030.
 - **Reddit picks again, through web search.** While Reddit is retired
   the hot pulse asks the proxy's search tier for threads in the scanned
   subreddits, keeps the ones posted in the last 10 days (judged from the

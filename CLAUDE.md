@@ -411,7 +411,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 **Alert log (TR-030)**
 - `GET /alerts?hours=24&limit=20&source=`: messages sent to Telegram,
   newest first, each with `source`, `delivered` and `attempts` (a failed
-  send retried with the same text keeps one row). Bearer only. Pruned
+  send retried with the same text keeps one row), plus `total` for the
+  window. Bearer only. Pruned
   after 30 days; homelab confirmation codes are never recorded.
 
 **Canary**

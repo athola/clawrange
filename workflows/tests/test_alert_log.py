@@ -151,6 +151,16 @@ def test_list_alerts_filters_by_source_and_limit(brain_db):
     ]
 
 
+def test_count_alerts_counts_the_whole_window(brain_db):
+    for i in range(5):
+        brain_db.record_alert("hot_pulse", f"pick {i}", True)
+    brain_db.record_alert("watchdog", "stalled", True)
+    old = brain_db.record_alert("watchdog", "last week", True)
+    _age(brain_db, old, "2000-01-01T00:00:00+00:00")
+    assert brain_db.count_alerts(hours=24) == 6
+    assert brain_db.count_alerts(hours=24, source="hot_pulse") == 5
+
+
 def test_list_alerts_keeps_to_the_window(brain_db):
     old = brain_db.record_alert("watchdog", "last week", True)
     _age(brain_db, old, "2000-01-01T00:00:00+00:00")
@@ -287,7 +297,8 @@ def test_get_alerts_returns_the_log(client, brain_db):
     brain_db.record_alert("watchdog", "stalled", False)
     brain_db.record_alert("hot_pulse", "pick", True)
     body = client.get("/alerts", params={"hours": 24, "limit": 1}).json()
-    assert body["returned"] == 1
+    # A capped list says how much it left out.
+    assert (body["returned"], body["total"]) == (1, 2)
     assert body["alerts"][0]["text"] == "pick"
     only = client.get("/alerts", params={"source": "watchdog"}).json()
     assert [a["delivered"] for a in only["alerts"]] == [False]
