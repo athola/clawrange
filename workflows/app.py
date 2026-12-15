@@ -8,13 +8,14 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 
 import auth
 import embeddings
 import github_search
 import llm_proxy
 import reddit_search
+import reddit_web
 import research
 import scheduler as scheduler_mod
 import telegram
@@ -720,10 +721,15 @@ async def scan_web(body: dict[str, Any]):
 # ─── Research Orchestrator ───────────────────────────────────────
 
 
+# Reddit's own rule for a subreddit name. Checked here because the names
+# go into a web search's site filter (reddit.com/r/<name>).
+SubredditName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_]{2,21}$")]
+
+
 class ResearchRequest(BaseModel):
     topic: str
     channels: list[research.ResearchChannel] | None = None
-    subreddits: list[str] | None = None
+    subreddits: list[SubredditName] | None = None
     limit: int = 10
     since: str = "30d"
     min_stars: int = 50
@@ -733,8 +739,9 @@ class ResearchRequest(BaseModel):
 async def run_research(body: ResearchRequest, brain_db: Brain):
     """Run a multi-source research session and return ranked findings.
 
-    Channels default to discourse (Reddit), code (GitHub), and
-    discourse_web (the proxy's web-search tier). Findings are deduplicated by URL,
+    Channels default to discourse (Reddit, through web search while it is
+    retired), code (GitHub), and discourse_web (the proxy's web-search
+    tier). Findings are deduplicated by URL,
     ranked with authority and recency bonuses, and tagged with a
     confidence flag based on cross-channel triangulation.
 
@@ -753,6 +760,8 @@ async def run_research(body: ResearchRequest, brain_db: Brain):
     }
     if body.subreddits:
         kwargs["subreddits"] = body.subreddits
+    # The pulse's newest-id mark dates web-search threads (TR-029).
+    kwargs["reddit_mark"] = brain_db.get_mark(reddit_web.NEWEST_MARK)
 
     try:
         result = await research.orchestrate_research(

@@ -58,6 +58,16 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   older than 30 days are pruned daily. The tool ships in the connector
   image: run `make connector-start` (it rebuilds), then reconnect the
   connector in Claude's settings if the tool does not show. See TR-030.
+
+- **Research finds Reddit threads again.** While Reddit is retired the
+  `discourse` channel runs a site-limited web search over Reddit (one
+  paid search per request, about $0.006) and returns the threads with
+  their URLs and an estimated age (most are months old; a thread under 30
+  days ranks higher, and `since` filters nothing on this path). It is
+  back in the default channels. A `subreddits` entry that is
+  not a Reddit name is refused with 422. Without `OPENROUTER_API_KEY` it
+  stays retired. See TR-029.
+
 - **Reddit picks again, through web search.** While Reddit is retired
   the hot pulse asks the proxy's search tier for threads in the scanned
   subreddits, keeps the ones posted in the last 10 days (judged from the

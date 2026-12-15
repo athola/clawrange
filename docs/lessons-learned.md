@@ -128,6 +128,54 @@ attack, not around the states the reference can be in.
   the truth; assert the invariant (here: an advance never lowers the
   estimate), not only the attack case. Owner: -. Due: -. Status: open.
 
+## LL-004: A filter that passed every test emptied the channel on real data
+
+- Status: open
+- Date: 2026-12-15
+- Phase: review
+- Category: testing
+- Owner: -
+- Links: PR #62; commit 65b0976; TR-029
+<!-- key: 3674a93824d1 -->
+
+### What happened
+
+Review of #62 found that research's Reddit web-search path ignored the
+request's `since`. The first fix dropped threads older than `since`,
+each thread's age estimated from its post id. The full suite and every
+break-and-restore check passed. A live probe before pushing showed that
+with the default `since=30d` the channel returned 0 of 10 threads, aged
+262 to 561 days. Across three topics, 2 of 29 threads were under 30
+days. The fix was changed to label each thread with its age and rank
+young ones higher, and `since` was left to drop nothing on this path.
+
+### What went well / where we got lucky
+
+The live probe ran before the push, for about $0.02, so the regression
+never reached the branch. The rejected option was already written up in
+the review, so the change of plan was small.
+
+### What did not work
+
+The test fixtures built thread ids just below "now" (0 and 3 days old),
+so a 30-day window always kept something. Real search results are
+ranked by relevance, not time, and are mostly old. No test used a
+realistic age mix, and the default request was never checked against it.
+
+### Root cause
+
+The tests encoded the reviewer's scenario (a one-day question getting
+old answers), not the distribution of data the feature actually sees.
+A filter is only as safe as its default applied to real inputs, and the
+default (`30d`) is what almost every caller sends.
+
+### Recommendation / action item
+
+- Action: before keeping a filter on external results, run the default
+  request against real data (or a fixture sampled from it) and assert
+  the channel still returns something; add one test whose fixture
+  matches the observed mix. Owner: -. Due: -. Status: open.
+
 ## Archive
 
 Superseded or deprecated entries sink here; nothing is deleted (git keeps history).

@@ -228,7 +228,11 @@ def site_filters(subreddits: list[str]) -> list[str]:
 
 
 async def search(
-    query: str, subreddits: list[str], max_results: int = 10
+    query: str,
+    subreddits: list[str],
+    max_results: int = 10,
+    *,
+    tier_name: str = llm_proxy.SITE_SEARCH_TIER,
 ) -> WebSearchResult:
     """Reddit threads a web search finds for `query` in `subreddits`.
 
@@ -237,10 +241,13 @@ async def search(
     and always returns some, so none means it is broken, not a quiet day.
     """
     citations = await llm_proxy.search_citations(
-        f"Reddit threads: {query}", site_filters(subreddits), max_results
+        f"Reddit threads: {query}",
+        site_filters(subreddits),
+        max_results,
+        tier_name=tier_name,
     )
     if citations is None:
-        cause = llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER) or "no answer"
+        cause = llm_proxy.tier_failure(tier_name) or "no answer"
         raise UpstreamError(f"web search failed ({cause})")
     if not citations:
         raise UpstreamError("web search cited no pages")

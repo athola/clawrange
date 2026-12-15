@@ -299,7 +299,10 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   (`discourse` Reddit, `code` GitHub, `discourse_web` OpenRouter
   `:online` web search, `academic` arXiv and Semantic Scholar, `triz`
   cross-domain); a request without `channels` runs `discourse`, `code`
-  and `discourse_web` (`discourse` left out while Reddit is retired). Dedup, ranking, triangulation, and confidence
+  and `discourse_web`. While Reddit is retired, `discourse` reads Reddit
+  threads through a site-limited web search (all of Reddit unless the
+  request names `subreddits`) and is left out only when
+  `OPENROUTER_API_KEY` is unset. Dedup, ranking, triangulation, and confidence
   flags. Persists a session and returns `session_id`. Partial channel
   failures land in `errors`; when every channel fails it returns 502.
 - `GET /research/sessions`: list recent sessions, newest first
