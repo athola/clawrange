@@ -23,6 +23,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 import digest
+import telegram
 import tenant_profile
 import watchdog
 from generators import GENERATORS, _redact_urls
@@ -128,6 +129,23 @@ def _job_kwargs(sched: dict, brain_db) -> dict:
     return kwargs
 
 
+async def run_generator(kind: str, **kwargs: Any) -> Any:
+    """Run one generator, naming its schedule as the sender of its alerts.
+
+    Every scheduled, caught-up and manual run goes through here, so the
+    alert log (TR-030) says which schedule sent each Telegram message.
+    """
+    with telegram.alert_source(kwargs.get("schedule_id") or kind):
+        return await GENERATORS[kind](**kwargs)
+
+
+def _add_generator_job(scheduler: AsyncIOScheduler, kind: str, *a, **kw) -> None:
+    """add_job for a generator, through run_generator, keeping its name."""
+    scheduler.add_job(
+        run_generator, *a, args=[kind], name=GENERATORS[kind].__name__, **kw
+    )
+
+
 def _queue_catch_ups(
     scheduler: AsyncIOScheduler, schedules: list, brain_db, tz_name: str
 ) -> None:
@@ -141,8 +159,9 @@ def _queue_catch_ups(
             missed = _missed_fire(sched, now, tz_name)
             if missed is None:
                 continue
-            scheduler.add_job(
-                GENERATORS[sched["kind"]],
+            _add_generator_job(
+                scheduler,
+                sched["kind"],
                 "date",
                 run_date=now + CATCH_UP_DELAY,
                 id=f"catchup_{sched['id']}",
@@ -160,12 +179,19 @@ def _queue_catch_ups(
 
 
 SCAN_CACHE_MAX_AGE_DAYS = 14
+ALERT_MAX_AGE_DAYS = 30
 
 
 def prune_scan_cache_job(brain_db) -> None:
     """Drop dedup rows older than SCAN_CACHE_MAX_AGE_DAYS."""
     removed = brain_db.prune_scan_cache(SCAN_CACHE_MAX_AGE_DAYS)
     logger.info("maintenance: pruned %d scan_cache rows", removed)
+
+
+def prune_alerts_job(brain_db) -> None:
+    """Drop alert-log rows older than ALERT_MAX_AGE_DAYS (TR-030)."""
+    removed = brain_db.prune_alerts(ALERT_MAX_AGE_DAYS)
+    logger.info("maintenance: pruned %d alerts", removed)
 
 
 async def embed_backfill_job(brain_db) -> None:
@@ -185,6 +211,15 @@ def register_maintenance(scheduler, brain_db) -> None:
         hour=4,
         minute=15,
         id="maintenance_prune_scan_cache",
+        kwargs={"brain_db": brain_db},
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        prune_alerts_job,
+        "cron",
+        hour=4,
+        minute=20,
+        id="maintenance_prune_alerts",
         kwargs={"brain_db": brain_db},
         replace_existing=True,
     )
@@ -320,8 +355,9 @@ def _register_job(scheduler: AsyncIOScheduler, sched: dict, brain_db) -> bool:
         if existing:
             scheduler.remove_job(job_id)
 
-        scheduler.add_job(
-            GENERATORS[kind],
+        _add_generator_job(
+            scheduler,
+            kind,
             "cron",
             **_parse_cron(sched["cron"]),
             id=job_id,
@@ -532,7 +568,7 @@ async def run_schedule_now(
         raise ValueError(f"Unknown generator kind: {kind}")
 
     try:
-        await GENERATORS[kind](**_job_kwargs(sched, brain_db))
+        await run_generator(kind, **_job_kwargs(sched, brain_db))
     except Exception as exc:
         now = datetime.now(UTC).isoformat()
         status = _redact_urls(f"error: {exc}")

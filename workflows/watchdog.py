@@ -208,6 +208,11 @@ async def check_heartbeat() -> None:
     A pass that keeps failing would leave the operator with no watchdog at
     all, so FAILED_PASS_ALERT consecutive failures send one Telegram alert.
     """
+    with telegram.alert_source("watchdog"):
+        await _check_pass()
+
+
+async def _check_pass() -> None:
     global _failed_passes
     try:
         action = await check()

@@ -48,6 +48,20 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Added
 
+- **Claude sees ClawRange's alerts.** Every message the workflows service
+  sends to Telegram (alerts, digests, pulse picks, scheduled reports) is
+  also recorded in the brain's `alerts` table, with the schedule or part
+  that sent it and whether Telegram took it. A failed send retried with
+  the same text within 24 hours keeps one row. `GET /alerts` (bearer only) and the
+  connector's new read-only `alerts_recent` tool list them, so Claude
+  Duet, the apps and Claude Code can answer "what did ClawRange alert me
+  about today?". Homelab confirmation codes stay on Telegram only. Rows
+  older than 30 days are pruned daily. To turn it on, rebuild workflows
+  first (`make start-prod` in production; dev reloads on its own), then
+  run `make connector-start` (it rebuilds the connector), then reconnect
+  the connector in Claude's settings if the tool does not show. See
+  TR-030.
+
 - **Research finds Reddit threads again.** While Reddit is retired the
   `discourse` channel runs a site-limited web search over Reddit (one
   paid search per request, about $0.006) and returns the threads with

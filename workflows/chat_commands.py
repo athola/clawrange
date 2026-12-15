@@ -372,13 +372,13 @@ async def _handle_sched_command(
 
     if subcmd == "run":
         from generators import GENERATORS
-        from scheduler import run_schedule_now
+        from scheduler import run_generator, run_schedule_now
 
         target = args.strip()
         if not brain_db.get_schedule(target) and target in GENERATORS:
             # /marketing names the morning_scan generator, which no shipped
             # profile seeds as a schedule: run the generator itself once.
-            await GENERATORS[target](brain_db=brain_db)
+            await run_generator(target, brain_db=brain_db)
             return f"Ran generator {target} once (no schedule by that name)."
         try:
             result = await run_schedule_now(scheduler, brain_db, target)
@@ -943,12 +943,13 @@ async def _handle_home_command(cmd: tuple[str, ...], *, brain_db, profile) -> st
     try:
         if kind == "do":
             return await homelab_service.request_action(
-                cfg, cmd[1], cmd[2], now, telegram.notify
+                cfg, cmd[1], cmd[2], now, telegram.notify_private
             )
         if kind == "confirm":
-            return await homelab_service.confirm_action(
-                cfg, cmd[1], now, telegram.notify
-            )
+            with telegram.alert_source("homelab"):
+                return await homelab_service.confirm_action(
+                    cfg, cmd[1], now, telegram.notify
+                )
         obs = await homelab_service.live_observation(cfg, now)
         if kind == "net":
             return homelab_service.render_net_full(

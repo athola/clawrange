@@ -418,6 +418,21 @@ class BrainDB:
                 updated_at TEXT NOT NULL
             );
 
+            -- Every message sent to Telegram (TR-030), so the Claude
+            -- connector can show the same alerts. A failed send retried
+            -- with the same text updates its row (attempts). Pruned daily
+            -- past ALERT_MAX_AGE_DAYS.
+            CREATE TABLE IF NOT EXISTS alerts (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                source     TEXT NOT NULL,
+                text       TEXT NOT NULL,
+                delivered  INTEGER NOT NULL,
+                attempts   INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_alerts_updated ON alerts(updated_at);
+
             CREATE TABLE IF NOT EXISTS subreddit_stats (
                 subreddit       TEXT NOT NULL,
                 project_slug    TEXT NOT NULL,
@@ -1633,6 +1648,103 @@ class BrainDB:
         cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
         cursor = self._conn.execute(
             "DELETE FROM scan_cache WHERE seen_at < ?", (cutoff.isoformat(),)
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
+    # ─── Alert log (TR-030) ──────────────────────────────────────
+
+    # Longer than any report seen so far (a long one is split into
+    # 4000-char messages), short enough that one row stays small. A longer
+    # text is cut and ends in ALERT_CUT_MARK.
+    ALERT_TEXT_MAX = 16_000
+    ALERT_CUT_MARK = "\n[cut]"
+    # A failed send retried within this window joins its earlier row.
+    ALERT_RETRY_WINDOW = timedelta(hours=24)
+
+    def record_alert(self, source: str, text: str, delivered: bool) -> int:
+        """Record one message sent to Telegram; returns its row id.
+
+        A retry of an undelivered message (same source and text, within
+        ALERT_RETRY_WINDOW) updates that row and counts the attempt. So does
+        a later, separate send of the same text: the row cannot tell the
+        two apart, and one row beats a pile of copies. A message whose text
+        changes between tries (the watchdog's stall alert carries its
+        minutes) is a new row each time. A text over ALERT_TEXT_MAX is cut,
+        marked, and never merged: two cut reports can share their start.
+        """
+        cut = len(text) > self.ALERT_TEXT_MAX
+        if cut:
+            keep = self.ALERT_TEXT_MAX - len(self.ALERT_CUT_MARK)
+            text = text[:keep] + self.ALERT_CUT_MARK
+        now = utcnow_iso()
+        since = (datetime.now(UTC) - self.ALERT_RETRY_WINDOW).isoformat()
+        row = None
+        if not cut:
+            row = self._conn.execute(
+                """SELECT id FROM alerts WHERE source=? AND text=? AND delivered=0
+                   AND updated_at >= ? ORDER BY id DESC LIMIT 1""",
+                (source, text, since),
+            ).fetchone()
+        if row is not None:
+            self._conn.execute(
+                """UPDATE alerts SET delivered=?, attempts=attempts+1,
+                   updated_at=? WHERE id=?""",
+                (int(delivered), now, row[0]),
+            )
+            self._conn.commit()
+            return int(row[0])
+        cursor = self._conn.execute(
+            """INSERT INTO alerts (created_at, updated_at, source, text, delivered)
+               VALUES (?, ?, ?, ?, ?)""",
+            (now, now, source, text, int(delivered)),
+        )
+        self._conn.commit()
+        return int(cursor.lastrowid or 0)
+
+    @staticmethod
+    def _alert_window(hours: int, source: str | None) -> tuple[str, list[Any]]:
+        """WHERE clause and params for alerts in the past ``hours``."""
+        since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+        if source:
+            return "updated_at >= ? AND source = ?", [since, source]
+        return "updated_at >= ?", [since]
+
+    def list_alerts(
+        self, hours: int = 24, limit: int = 20, source: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Alerts sent (or last retried) in the past ``hours``, newest first."""
+        where, params = self._alert_window(hours, source)
+        rows = self._conn.execute(
+            "SELECT id, created_at, updated_at, source, text, delivered, attempts "
+            f"FROM alerts WHERE {where} ORDER BY updated_at DESC, id DESC LIMIT ?",
+            [*params, limit],
+        ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "created_at": r[1],
+                "updated_at": r[2],
+                "source": r[3],
+                "text": r[4],
+                "delivered": bool(r[5]),
+                "attempts": r[6],
+            }
+            for r in rows
+        ]
+
+    def count_alerts(self, hours: int = 24, source: str | None = None) -> int:
+        """How many alerts list_alerts would return with no limit."""
+        where, params = self._alert_window(hours, source)
+        row = self._conn.execute(
+            f"SELECT count(*) FROM alerts WHERE {where}", params
+        ).fetchone()
+        return int(row[0])
+
+    def prune_alerts(self, max_age_days: int = 30) -> int:
+        cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
+        cursor = self._conn.execute(
+            "DELETE FROM alerts WHERE updated_at < ?", (cutoff.isoformat(),)
         )
         self._conn.commit()
         return cursor.rowcount

@@ -275,6 +275,17 @@ def _background_notify(tier_name: str, message: str) -> None:
     logger.warning("[tier] %s: %s", tier_name, clean)
 
 
+async def _balance_guard_alert(remaining: float) -> None:
+    """Tell the operator OpenRouter is out of credit (debounced)."""
+    if not _should_notify("balance-guard"):
+        return
+    with telegram.alert_source("balance-guard"):
+        await telegram.notify(
+            f"*Balance guard* — OpenRouter balance ${remaining:.2f}.\n"
+            "Routing around OpenRouter until it's topped up."
+        )
+
+
 # ─── Auto-Retry ──────────────────────────────────────────────────
 
 MAX_AUTO_RETRY_WAIT = 30  # seconds — max hold time before returning synthetic response
@@ -1964,11 +1975,7 @@ async def _handle_non_streaming(
             # the whole provider so claude-sub carries traffic instead of
             # every request stalling through failed OpenRouter attempts.
             if remaining is not None and remaining <= 0:
-                if _should_notify("balance-guard"):
-                    await telegram.notify(
-                        f"*Balance guard* — OpenRouter balance ${remaining:.2f}.\n"
-                        "Routing around OpenRouter until it's topped up."
-                    )
+                await _balance_guard_alert(remaining)
                 continue
         # Paid tiers are opt-in per message (!paid / !claude), never raced.
         if tier.get("paid") and not forced_tier:

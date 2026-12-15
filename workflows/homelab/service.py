@@ -360,9 +360,10 @@ async def request_action(
     service: str,
     entity_id: str,
     now: datetime,
-    notify: Notify = telegram.notify,
+    notify: Notify = telegram.notify_private,
 ) -> str:
-    """Start a confirmed action. The code goes to Telegram, never the reply."""
+    """Start a confirmed action. The code goes to Telegram, never the reply,
+    and never the alert log the connector reads (TR-018, TR-030)."""
     if "ha" not in cfg.configured:
         return "Home Assistant is not configured."
     reason = authorize(cfg.rules, service, entity_id)
@@ -382,12 +383,15 @@ async def request_action(
     code = _pending.issue(service, entity_id, now)
     _remember_issued(code, now)
     # service and entity_id passed authorize, so they are [a-z0-9_.] only:
-    # nothing attacker-chosen reaches the message.
-    sent = await _send(
-        notify,
-        f"Confirm `{service}` on `{entity_id}`: reply `/home confirm {code}` "
-        "within 2 minutes.",
-    )
+    # nothing attacker-chosen reaches the message. private() holds whatever
+    # notifier the caller passed: a code anyone could read in the alert log
+    # would make the Telegram round trip pointless.
+    with telegram.private():
+        sent = await _send(
+            notify,
+            f"Confirm `{service}` on `{entity_id}`: reply `/home confirm {code}` "
+            "within 2 minutes.",
+        )
     if not sent:
         _pending.redeem(code, now)
         _issued.pop(code, None)
