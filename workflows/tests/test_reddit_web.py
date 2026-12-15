@@ -255,8 +255,10 @@ class TestSearch:
     async def test_passes_query_and_filters_and_parses(self, monkeypatch):
         calls = []
 
-        async def fake(query, domains, max_results):
+        async def fake(query, domains, max_results, **kw):
             calls.append((query, domains, max_results))
+            # The pulse keeps its own breaker (research uses another).
+            assert kw["tier_name"] == llm_proxy.SITE_SEARCH_TIER
             return [_cite("1abcdef"), {"url": "https://example.com/x"}]
 
         monkeypatch.setattr(llm_proxy, "search_citations", fake)

@@ -28,7 +28,10 @@ CREDS = (
 
 @pytest.fixture
 def retired(monkeypatch):
+    """Reddit is off with no way round it: no credentials, no keyless
+    fallback, and no search key, so the web-search path (TR-029) is off too."""
     monkeypatch.delenv("REDDIT_PUBLIC_FALLBACK", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     for name in CREDS:
         monkeypatch.delenv(name, raising=False)
 
@@ -116,8 +119,6 @@ class TestGenerators:
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
-        # Without a search key there is no web search to fall back on.
-        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: False)
         notify = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify)
