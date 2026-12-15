@@ -1654,9 +1654,11 @@ class BrainDB:
 
     # ─── Alert log (TR-030) ──────────────────────────────────────
 
-    # Longer than any report Telegram is sent (a long one is split into
-    # 4000-char messages), short enough that one row stays small.
+    # Longer than any report seen so far (a long one is split into
+    # 4000-char messages), short enough that one row stays small. A longer
+    # text is cut and ends in ALERT_CUT_MARK.
     ALERT_TEXT_MAX = 16_000
+    ALERT_CUT_MARK = "\n[cut]"
     # A failed send retried within this window joins its earlier row.
     ALERT_RETRY_WINDOW = timedelta(hours=24)
 
@@ -1664,18 +1666,26 @@ class BrainDB:
         """Record one message sent to Telegram; returns its row id.
 
         A retry of an undelivered message (same source and text, within
-        ALERT_RETRY_WINDOW) updates that row and counts the attempt. A
-        message whose text changes between tries (the watchdog's stall
-        alert carries its minutes) is a new row each time.
+        ALERT_RETRY_WINDOW) updates that row and counts the attempt. So does
+        a later, separate send of the same text: the row cannot tell the
+        two apart, and one row beats a pile of copies. A message whose text
+        changes between tries (the watchdog's stall alert carries its
+        minutes) is a new row each time. A text over ALERT_TEXT_MAX is cut,
+        marked, and never merged: two cut reports can share their start.
         """
-        text = text[: self.ALERT_TEXT_MAX]
+        cut = len(text) > self.ALERT_TEXT_MAX
+        if cut:
+            keep = self.ALERT_TEXT_MAX - len(self.ALERT_CUT_MARK)
+            text = text[:keep] + self.ALERT_CUT_MARK
         now = utcnow_iso()
         since = (datetime.now(UTC) - self.ALERT_RETRY_WINDOW).isoformat()
-        row = self._conn.execute(
-            """SELECT id FROM alerts WHERE source=? AND text=? AND delivered=0
-               AND updated_at >= ? ORDER BY id DESC LIMIT 1""",
-            (source, text, since),
-        ).fetchone()
+        row = None
+        if not cut:
+            row = self._conn.execute(
+                """SELECT id FROM alerts WHERE source=? AND text=? AND delivered=0
+                   AND updated_at >= ? ORDER BY id DESC LIMIT 1""",
+                (source, text, since),
+            ).fetchone()
         if row is not None:
             self._conn.execute(
                 """UPDATE alerts SET delivered=?, attempts=attempts+1,

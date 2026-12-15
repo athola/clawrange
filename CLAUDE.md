@@ -105,8 +105,8 @@ Tailscale and Caddy gateway.
     uses it while Reddit is retired; freshness comes from post ids
     measured against a clock estimate of today's newest id, from a stored
     mark that only rises (TR-029)
-  - `telegram.py`: Telegram delivery. Every `notify`/`notify_long` is
-    also recorded in the brain's `alerts` table (TR-030), under the sender
+  - `telegram.py`: Telegram delivery. Every `notify`/`notify_long`
+    (workflows' own sends, not OpenClaw's replies) is also recorded in the brain's `alerts` table (TR-030), under the sender
     named by `alert_source` (`scheduler.run_generator` names schedules);
     `private()`/`notify_private` keep a message off the log (homelab
     confirmation codes). `alerts_api.py` serves `GET /alerts`
@@ -412,11 +412,13 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   ETF sleeve reports `not configured` and the crypto sleeve still runs.
 
 **Alert log (TR-030)**
-- `GET /alerts?hours=24&limit=20&source=`: messages sent to Telegram,
-  newest first, each with `source`, `delivered` and `attempts` (a failed
-  send retried with the same text keeps one row), plus `total` for the
-  window. Bearer only. Pruned
-  after 30 days; homelab confirmation codes are never recorded.
+- `GET /alerts?hours=24&limit=20&source=`: messages workflows sent to
+  Telegram, newest by last attempt first, each with `source`,
+  `delivered` and `attempts` (a failed send retried with the same text
+  within 24 hours keeps one row), plus `returned` and `total` for the
+  window. `hours` 1 to 720, `limit` 1 to 200. Bearer only. Rows are
+  pruned 30 days after their last attempt; homelab confirmation codes are
+  never recorded.
 
 **Canary**
 - `POST /webhook/test`: echo payload back

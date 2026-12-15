@@ -1,9 +1,10 @@
 """Telegram notification module — sends alerts to a single authorized chat.
 
-Every message sent with `notify` or `notify_long` is also handed to the
-alert sink (the brain's `alerts` table, registered at startup), whether or
-not Telegram took it, so the Claude connector can show the same alerts
-(TR-030). `notify_private` (or any send inside a `private()` block) is
+Every message workflows sends with `notify` or `notify_long` is also
+handed to the alert sink (the brain's `alerts` table, registered at
+startup), whether or not Telegram took it, so the Claude connector can
+show the same alerts (TR-030). OpenClaw's own Telegram replies are not
+recorded. `notify_private` (or any send inside a `private()` block) is
 never recorded, for text that must reach Telegram only, such as a homelab
 confirmation code.
 """
@@ -58,14 +59,15 @@ def alert_source(name: str) -> Iterator[None]:
         _alert_source.reset(token)
 
 
-def _record(text: str, delivered: bool) -> None:
+async def _record(text: str, delivered: bool) -> None:
     """Hand one sent message to the sink. Never raises: a broken log must
-    not stop an alert from reaching Telegram or its caller."""
+    not stop an alert from reaching Telegram or its caller. The sink is a
+    sqlite write, so it runs in a worker thread, off the event loop."""
     sink = _alert_sink
     if sink is None:
         return
     try:
-        sink(_alert_source.get() or "other", text, delivered)
+        await asyncio.to_thread(sink, _alert_source.get() or "other", text, delivered)
     except Exception:
         logger.exception("alert log: could not record a message")
 
@@ -99,7 +101,7 @@ async def notify(text: str) -> bool:
     """
     delivered = await _send(text)
     if not _unrecorded.get():
-        _record(text, delivered)
+        await _record(text, delivered)
     return delivered
 
 
@@ -244,7 +246,7 @@ async def notify_long(
                 if attempt < attempts - 1:
                     await sleep(backoff * (2**attempt))
     if record:
-        _record(text, sent == len(chunks))
+        await _record(text, sent == len(chunks))
     return sent, len(chunks)
 
 

@@ -18,7 +18,7 @@ def list_alerts(
     request: Request,
     hours: Annotated[int, Query(ge=1, le=24 * 30)] = 24,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
-    source: Annotated[str | None, Query(max_length=64)] = None,
+    source: str | None = None,
 ) -> dict:
     """Alerts sent (or last retried) in the past ``hours``, newest first.
 

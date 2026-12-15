@@ -813,3 +813,28 @@ def test_main_serves_only_the_probed_tools_and_says_so(monkeypatch, capfd):
     tools = asyncio.run(names())
     assert "homelab_status" in tools and "crm_query" not in tools
     assert "profile tools on: homelab" in capfd.readouterr().err
+
+
+def test_alerts_recent_shortens_only_past_the_preview(monkeypatch):
+    n = server.ALERT_PREVIEW_CHARS
+    edge = [_alert(1, "a" * n), _alert(2, "b" * n + "c")]
+    _, out = _alerts(monkeypatch, {}, edge)
+    by_id = {a["id"]: a["text"] for a in out["alerts"]}
+    assert by_id[1] == "a" * n
+    assert by_id[2] == "b" * n + "… [shortened, call again with full=true]"
+
+
+def test_alerts_recent_caps_a_full_read(monkeypatch):
+    call, _ = _alerts(monkeypatch, {"full": True, "limit": 200}, [])
+    assert call[2]["limit"] == server.ALERT_FULL_LIMIT
+    call, _ = _alerts(monkeypatch, {"full": True, "limit": 5}, [])
+    assert call[2]["limit"] == 5
+
+
+def test_alerts_recent_is_read_only():
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            return {t.name: t for t in await c.list_tools()}
+
+    tool = asyncio.run(run())["alerts_recent"]
+    assert tool.annotations.readOnlyHint is True

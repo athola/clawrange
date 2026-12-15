@@ -157,8 +157,10 @@ def init_profile(
 async def lifespan(app: FastAPI):
     auth.warn_if_unset(llm_proxy.PROXY_AUTH_TOKEN)
     brain_db = app.state.brain_db
-    # Every Telegram message is also recorded for the connector (TR-030).
-    telegram.set_alert_sink(brain_db.record_alert)
+    # Every message workflows sends to Telegram is also recorded for the
+    # connector (TR-030).
+    sink, previous_sink = brain_db.record_alert, telegram._alert_sink
+    telegram.set_alert_sink(sink)
     init_profile(app, brain_db)
     scheduler = init_scheduler(brain_db)
     app.state.scheduler = scheduler
@@ -173,7 +175,10 @@ async def lifespan(app: FastAPI):
     yield
     if scheduler:
         scheduler.shutdown(wait=False)
-    telegram.set_alert_sink(None)
+    # Hand the sink back only if it is still this app's: an app started
+    # before this one in the same process (tests) keeps recording.
+    if telegram._alert_sink == sink:
+        telegram.set_alert_sink(previous_sink)
 
 
 def _brain(request: Request) -> BrainDB:

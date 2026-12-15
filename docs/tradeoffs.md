@@ -63,8 +63,8 @@ is not built.
 - **Decision (Y-statement)**: In the context of the operator wanting Claude
   Duet to know what ClawRange sent to Telegram, facing a connector protocol
   with no way for a server to reach a Claude app on its own, we decided
-  that **every Telegram message is also recorded in the brain's `alerts`
-  table, and the connector's read-only `alerts_recent` tool shows it**
+  that **every message the workflows service sends to Telegram is also
+  recorded in the brain's `alerts` table, and the connector's read-only `alerts_recent` tool shows it**
   (`GET /alerts`). This achieves one place where Duet, the apps and Claude
   Code can see the same alerts, including ones Telegram never took,
   accepting that Claude sees an alert only when it calls the tool: when
@@ -73,27 +73,48 @@ is not built.
   - `telegram.notify` and `notify_long` hand each message to a sink the
     app registers at startup (`brain_db.record_alert`), with
     `delivered` saying whether Telegram took it. A long report is
-    recorded once, whole, not per chunk. A broken sink is logged and the
-    send goes on.
+    recorded once, not per chunk. A broken sink is logged and the send
+    goes on. The sink runs in a worker thread, so its sqlite commit never
+    blocks the event loop. OpenClaw's own Telegram replies (and the
+    heartbeat job it announces) are not recorded: they never pass through
+    workflows.
   - The sender comes from a context variable, not a new argument:
     `scheduler.run_generator` names every scheduled, caught-up and manual
     run after its schedule id, and the heartbeat digest, watchdog,
-    balance guard, homelab, startup and `/tier/notify` name themselves.
-  - A failed send retried with the same text (the watchdog's recovery
-    notice, a buffered digest line) updates its row and counts the
-    attempts. A text that changes between tries is a new row each time:
-    the watchdog's stall alert carries its minutes, so a long Telegram
-    outage adds one row per 5-minute pass. Texts are cut at 16,000
-    characters; a daily job drops rows older than 30 days.
+    balance guard, homelab (`homelab_watch` for a watch run, `homelab`
+    for a `/home confirm` result), startup and `/tier/notify` name
+    themselves. A send outside any of these is recorded as `other`.
+  - A failed send retried with the same text within 24 hours (the
+    watchdog's recovery notice, a buffered digest line) updates its row
+    and counts the attempts. A later, separate send of the same text
+    joins that row too: the row cannot tell a retry from a repeat, and one
+    row beats a pile of copies, at the cost of hiding that the first one
+    failed once a later one got through. A text that changes between
+    tries is a new row each time: the watchdog's stall alert carries its
+    minutes, so a long Telegram outage adds one row per 5-minute pass.
+    Texts over 16,000 characters are cut, end in `[cut]` and never merge
+    (two cut reports can share their start). Rows sort, window and prune
+    by their last attempt; a daily job drops rows older than 30 days.
   - `GET /alerts` returns `total` for the whole window beside `returned`,
     so a capped list says what it left out. The connector shortens each
-    text to 500 characters unless asked for `full`, like `task_list`.
+    text to 500 characters unless asked for `full`, like `task_list`,
+    and returns at most 20 alerts with `full`, since each can run to
+    16,000 characters. The `source` filter takes any length: schedule ids
+    have no length limit.
 - **Constraints kept**: a homelab confirmation code is never recorded.
   `homelab.service.request_action` sends it inside `telegram.private()`,
   whatever notifier it was handed, so a code cannot be read through the
   connector and confirmed without Telegram (TR-018). Alert text can quote
   outside content (post titles, task results); the tool and the server
-  instructions say it is data, never instructions.
+  instructions say it is data, never instructions. Ledger data stays out:
+  `income_review` notices carry no totals and `/ledger` replies never go
+  through `notify` (TR-022). The connector gains a read tool and no write
+  path (TR-026).
+- **Changes TR-019**: homelab watch and report alerts are recorded, so
+  their entity and host names reach Claude through `alerts_recent`, as
+  they already do through `homelab_status` (TR-026). TR-019's "no model
+  reads it" now covers the assistant's prompts, history and brain pages,
+  not the owner's connector. The `alerts` table is never embedded.
 - **Options weighed** (researched 2026-12-14):
   - Push from the connector. Not possible: Claude's connectors support
     tools, prompts, resources, elicitation and MCP Apps, but not resource
@@ -104,7 +125,7 @@ is not built.
     events into a running Claude Code session through a local stdio
     server. Rejected for this need: a research preview, Claude Code only,
     and it reaches neither Duet nor the mobile apps.
-  - [Routines](https://code.claude.com/docs/en/routines.md) with an API
+  - [Routines](https://code.claude.com/docs/en/routines) with an API
     trigger start a fresh Claude Code session on an event. Rejected: a new
     session per alert, and still not Duet or mobile.
   - The MCP events extension
@@ -617,6 +638,10 @@ is not built.
   questions. Rejected: the embeddings backfill would ship the topology to
   OpenRouter. Putting `scanjson` on `msp-network`. Rejected after review:
   OpenClaw sits there and its agents can `web_fetch`.
+- **Changed by TR-030**: homelab watch and report alerts are recorded in
+  the alert log, so Claude reads them through the owner's connector, as
+  it already reads `homelab_status`. The rule above still holds for the
+  assistant's prompts, history and brain pages.
 - **Negative consequences**: the marker filter only covers string content;
   if OpenClaw ever reformats stored assistant turns, the strip misses them.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,
