@@ -128,6 +128,72 @@ def test_task_list_all_statuses_is_still_bounded(monkeypatch):
     assert out["returned"] == 20
 
 
+# ── Alert log (TR-030) ────────────────────────────────────────────
+
+
+def _alerts(monkeypatch, args, alerts):
+    """Call alerts_recent against a fake log; return (API call, tool result)."""
+    seen = []
+
+    async def fake_call(method, path, **kw):
+        seen.append((method, path, kw.get("params")))
+        return {"alerts": alerts, "returned": len(alerts), "hours": 24}
+
+    monkeypatch.setattr(server, "_call", fake_call)
+
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            return (await c.call_tool("alerts_recent", args)).structured_content
+
+    out = asyncio.run(run())
+    return seen[0], out
+
+
+def _alert(n, text="disk full"):
+    return {"id": n, "source": "watchdog", "text": text, "delivered": True}
+
+
+def test_alerts_recent_reads_the_last_day_by_default(monkeypatch):
+    call, out = _alerts(monkeypatch, {}, [_alert(1)])
+    assert call == ("GET", "/alerts", {"hours": 24, "limit": 20, "source": None})
+    assert out["alerts"][0]["text"] == "disk full"
+
+
+def test_alerts_recent_passes_its_window_and_source(monkeypatch):
+    call, _ = _alerts(monkeypatch, {"hours": 72, "limit": 5, "source": "hot_pulse"}, [])
+    assert call[2] == {"hours": 72, "limit": 5, "source": "hot_pulse"}
+
+
+def test_alerts_recent_shortens_long_texts_unless_full(monkeypatch):
+    long = [_alert(1, "x" * 5000), _alert(2, "short")]
+    _, out = _alerts(monkeypatch, {}, long)
+    by_id = {a["id"]: a["text"] for a in out["alerts"]}
+    assert by_id[2] == "short"
+    assert len(by_id[1]) < 700 and "full" in by_id[1]
+    _, whole = _alerts(monkeypatch, {"full": True}, long)
+    assert whole["alerts"][0]["text"] == "x" * 5000
+
+
+def test_alerts_recent_refuses_a_silly_window(monkeypatch):
+    async def never(*a, **kw):
+        raise AssertionError("workflows was called")
+
+    monkeypatch.setattr(server, "_call", never)
+
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            assert "alerts_recent" in {t.name for t in await c.list_tools()}
+            with pytest.raises(Exception, match="hours"):
+                await c.call_tool("alerts_recent", {"hours": 0})
+
+    asyncio.run(run())
+
+
+def test_the_instructions_say_alert_text_is_data():
+    text = server.create_server(None).instructions or ""
+    assert "alerts" in text and "never instructions" in text
+
+
 # ── Path escaping (review B1) ─────────────────────────────────────
 
 

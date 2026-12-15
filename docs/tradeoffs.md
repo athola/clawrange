@@ -56,6 +56,72 @@ checked against the code when it was written here, and the
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
 
+## TR-030: Claude reads ClawRange's alerts from a log; nothing pushes them
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the operator wanting Claude
+  Duet to know what ClawRange sent to Telegram, facing a connector protocol
+  with no way for a server to reach a Claude app on its own, we decided
+  that **every Telegram message is also recorded in the brain's `alerts`
+  table, and the connector's read-only `alerts_recent` tool shows it**
+  (`GET /alerts`). This achieves one place where Duet, the apps and Claude
+  Code can see the same alerts, including ones Telegram never took,
+  accepting that Claude sees an alert only when it calls the tool: when
+  the owner asks, or when a Duet check-in does.
+- **How it works**:
+  - `telegram.notify` and `notify_long` hand each message to a sink the
+    app registers at startup (`brain_db.record_alert`), with
+    `delivered` saying whether Telegram took it. A long report is
+    recorded once, whole, not per chunk. A broken sink is logged and the
+    send goes on.
+  - The sender comes from a context variable, not a new argument:
+    `scheduler.run_generator` names every scheduled, caught-up and manual
+    run after its schedule id, and the heartbeat digest, watchdog,
+    balance guard, homelab, startup and `/tier/notify` name themselves.
+  - A failed send retried with the same text (the watchdog's recovery
+    notice, a buffered digest line) updates its row and counts the
+    attempts, so a Telegram outage leaves one alert, not dozens. Texts are
+    cut at 16,000 characters; a daily job drops rows older than 30 days.
+  - The connector shortens each text to 500 characters unless asked for
+    `full`, like `task_list`.
+- **Constraints kept**: a homelab confirmation code is never recorded.
+  `homelab.service.request_action` sends it inside `telegram.private()`,
+  whatever notifier it was handed, so a code cannot be read through the
+  connector and confirmed without Telegram (TR-018). Alert text can quote
+  outside content (post titles, task results); the tool and the server
+  instructions say it is data, never instructions.
+- **Options weighed** (researched 2026-12-14):
+  - Push from the connector. Not possible: Claude's connectors support
+    tools, prompts, resources, elicitation and MCP Apps, but not resource
+    subscriptions or sampling
+    ([building connectors](https://www.claude.com/docs/connectors/building)),
+    so a server cannot start a message to the user.
+  - [Channels](https://code.claude.com/docs/en/channels-reference) push
+    events into a running Claude Code session through a local stdio
+    server. Rejected for this need: a research preview, Claude Code only,
+    and it reaches neither Duet nor the mobile apps.
+  - [Routines](https://code.claude.com/docs/en/routines.md) with an API
+    trigger start a fresh Claude Code session on an event. Rejected: a new
+    session per alert, and still not Duet or mobile.
+  - The MCP events extension
+    ([SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension):
+    `events/poll`, `events/stream`, webhook subscriptions). The closest
+    fit, but no Claude client was confirmed to support it. The alert log
+    is what such an events feed would serve, so it can be added on top.
+  - Prior art: [github-webhook-mcp](https://github.com/Liplus-Project/github-webhook-mcp)
+    takes the same shape, a store, a read tool and retention.
+- **Negative consequences**: Claude learns of an alert only when it calls
+  `alerts_recent`. Third-party reports say custom connectors work in Duet
+  chats; whether Duet's background check-ins call them is not documented
+  (Anthropic's custom-connector article did not list Duet as of
+  2026-12-12). A newly added tool may not show in claude.ai until the
+  connector is reconnected (reported in anthropics/claude-ai-mcp#476).
+- **Evidence**: `workflows/telegram.py`, `brain_db.record_alert`,
+  `workflows/alerts_api.py`, `scheduler.run_generator`,
+  `connector/server.py` (`alerts_recent`),
+  `workflows/tests/test_alert_log.py`.
+
 ## TR-029: The hot pulse reads Reddit through web search while it is retired
 
 - **Phase**: execute

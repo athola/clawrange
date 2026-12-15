@@ -17,7 +17,9 @@ import llm_proxy
 import reddit_search
 import research
 import scheduler as scheduler_mod
+import telegram
 import tenant_profile
+from alerts_api import router as alerts_router
 from brain import create_brain_router
 from brain_db import BrainDB, TaskStatus
 from crm import get_adapter
@@ -154,6 +156,8 @@ def init_profile(
 async def lifespan(app: FastAPI):
     auth.warn_if_unset(llm_proxy.PROXY_AUTH_TOKEN)
     brain_db = app.state.brain_db
+    # Every Telegram message is also recorded for the connector (TR-030).
+    telegram.set_alert_sink(brain_db.record_alert)
     init_profile(app, brain_db)
     scheduler = init_scheduler(brain_db)
     app.state.scheduler = scheduler
@@ -163,10 +167,12 @@ async def lifespan(app: FastAPI):
     if getattr(app.state, "profile_error", None):
         problems.append(f"profile: {app.state.profile_error}")
     if problems:
-        await notify("Workflows started degraded:\n- " + "\n- ".join(problems))
+        with telegram.alert_source("startup"):
+            await notify("Workflows started degraded:\n- " + "\n- ".join(problems))
     yield
     if scheduler:
         scheduler.shutdown(wait=False)
+    telegram.set_alert_sink(None)
 
 
 def _brain(request: Request) -> BrainDB:
@@ -384,7 +390,8 @@ async def tier_notify():
     lines.append("Paid fallback: off (send !paid or !claude to enable)")
 
     text = "\n".join(lines)
-    sent = await notify(text)
+    with telegram.alert_source("tier"):
+        sent = await notify(text)
     return {"sent": sent, "message": text}
 
 
@@ -836,5 +843,6 @@ def create_app(brain_db: BrainDB | None = None) -> FastAPI:
     app.include_router(
         create_persona_router(db, profile_provider, _persona_render_targets)
     )
+    app.include_router(alerts_router)
     app.include_router(router)
     return app

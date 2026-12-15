@@ -48,6 +48,15 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Added
 
+- **Claude sees ClawRange's alerts.** Every Telegram message (alerts,
+  digests, pulse picks, scheduled reports) is also recorded in the
+  brain's `alerts` table, with the schedule or part that sent it and
+  whether Telegram took it. `GET /alerts` (bearer only) and the
+  connector's new read-only `alerts_recent` tool list them, so Claude
+  Duet, the apps and Claude Code can answer "what did ClawRange alert me
+  about today?". Homelab confirmation codes stay on Telegram only. Rows
+  older than 30 days are pruned daily. If claude.ai does not show the new
+  tool, reconnect the connector. See TR-030.
 - **Reddit picks again, through web search.** While Reddit is retired
   the hot pulse asks the proxy's search tier for threads in the scanned
   subreddits, keeps the ones posted in the last 10 days (judged from the

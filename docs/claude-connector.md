@@ -24,6 +24,7 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `research_run` | `POST /research` | write, reaches the web |
 | `research_sessions` | `GET /research/sessions[/{id}]` | read |
 | `stack_status` | `/healthz`, `/tier`, `/sched` | read |
+| `alerts_recent` | `GET /alerts` (what went to Telegram; texts shortened unless `full`) | read |
 | `homelab_status` | `GET /homelab/status` (profile has `homelab`) | read |
 | `crm_query` | `POST /crm/query` (profile has `crm`) | read |
 
@@ -111,6 +112,10 @@ Every call also checks that its path survives unchanged.
   pages must stay open to your browser.
 - Funnel has [bandwidth limits you cannot change](https://tailscale.com/kb/1223/funnel).
   Tool calls are small, so this should not matter.
+- Claude cannot be pushed to: connectors have no server-started messages
+  (TR-030). `alerts_recent` is how Duet sees what went to Telegram, when
+  you ask or when it checks in. After a new tool ships, reconnect the
+  connector in Claude's settings if the tool does not appear.
 - `make connector-test` runs the offline tests, against the same locked
   versions the image installs. Pre-push runs them too.
 - Dependencies: edit the pins in `connector/requirements.in`, then run

@@ -1,9 +1,19 @@
-"""Telegram notification module — sends alerts to a single authorized chat."""
+"""Telegram notification module — sends alerts to a single authorized chat.
+
+Every message sent with `notify` or `notify_long` is also handed to the
+alert sink (the brain's `alerts` table, registered at startup), whether or
+not Telegram took it, so the Claude connector can show the same alerts
+(TR-030). `notify_private` (or any send inside a `private()` block) is
+never recorded, for text that must reach Telegram only, such as a homelab
+confirmation code.
+"""
 
 import asyncio
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import httpx
 
@@ -20,6 +30,44 @@ MAX_CHARS = 4000
 # Bot API timeouts: message sends, and the fire-and-forget typing/delete calls.
 SEND_TIMEOUT_S = 10.0
 QUICK_TIMEOUT_S = 5.0
+
+# Records one sent message: (source, text, delivered). Set at startup.
+AlertSink = Callable[[str, str, bool], None]
+_alert_sink: AlertSink | None = None
+# Who is sending: a schedule id, "heartbeat", "watchdog"... Set by callers
+# with `alert_source`, so no send call needs a new argument.
+_alert_source: ContextVar[str] = ContextVar("alert_source", default="")
+# True while a send must not be recorded: inside notify_long (it records
+# the whole report once) and inside a private() block.
+_unrecorded: ContextVar[bool] = ContextVar("alert_unrecorded", default=False)
+
+
+def set_alert_sink(sink: AlertSink | None) -> None:
+    """Where sent messages are recorded; None stops recording."""
+    global _alert_sink
+    _alert_sink = sink
+
+
+@contextmanager
+def alert_source(name: str) -> Iterator[None]:
+    """Name the sender of every alert sent inside this block."""
+    token = _alert_source.set(name)
+    try:
+        yield
+    finally:
+        _alert_source.reset(token)
+
+
+def _record(text: str, delivered: bool) -> None:
+    """Hand one sent message to the sink. Never raises: a broken log must
+    not stop an alert from reaching Telegram or its caller."""
+    sink = _alert_sink
+    if sink is None:
+        return
+    try:
+        sink(_alert_source.get() or "other", text, delivered)
+    except Exception:
+        logger.exception("alert log: could not record a message")
 
 
 async def _call(
@@ -39,14 +87,45 @@ async def _call(
 
 
 async def notify(text: str) -> bool:
-    """Send a message to the configured Telegram chat.
+    """Send a message to the configured Telegram chat, and record it.
 
+    The message is recorded in the alert log whether or not Telegram took
+    it (see `notify_private` for text that must not be).
     Returns True on success, False on failure (never raises).
     Tries Markdown parse mode first; on a 400 "can't parse entities"
     error (which happens when post titles contain unbalanced
     underscores, asterisks, or brackets — common in Reddit titles),
     retries as plain text. URLs auto-linkify in plain mode anyway.
     """
+    delivered = await _send(text)
+    if not _unrecorded.get():
+        _record(text, delivered)
+    return delivered
+
+
+@contextmanager
+def private() -> Iterator[None]:
+    """Keep every message sent inside this block out of the alert log.
+
+    For secrets whose point is that they reach Telegram alone, such as a
+    homelab confirmation code: the connector reads the log, so a recorded
+    code could be confirmed without Telegram (TR-018).
+    """
+    token = _unrecorded.set(True)
+    try:
+        yield
+    finally:
+        _unrecorded.reset(token)
+
+
+async def notify_private(text: str) -> bool:
+    """Send a message to Telegram only, never to the alert log."""
+    with private():
+        return await notify(text)
+
+
+async def _send(text: str) -> bool:
+    """Deliver one message to Telegram: Markdown, then plain on a parse error."""
     if not BOT_TOKEN or not CHAT_ID:
         logger.warning("Telegram not configured — skipping notification")
         return False
@@ -148,18 +227,24 @@ async def notify_long(
 
     Each chunk is retried with exponential backoff. Returns
     `(chunks_sent, chunks_total)` so callers can record partial delivery
-    instead of treating it as success.
+    instead of treating it as success. The alert log gets the whole report
+    once, delivered only when every chunk was, unless this runs inside a
+    private() block.
     """
     sleep = _sleep or asyncio.sleep
     chunks = split_text(text)
     sent = 0
-    for chunk in chunks:
-        for attempt in range(attempts):
-            if await notify(chunk):
-                sent += 1
-                break
-            if attempt < attempts - 1:
-                await sleep(backoff * (2**attempt))
+    record = not _unrecorded.get()
+    with private():
+        for chunk in chunks:
+            for attempt in range(attempts):
+                if await notify(chunk):
+                    sent += 1
+                    break
+                if attempt < attempts - 1:
+                    await sleep(backoff * (2**attempt))
+    if record:
+        _record(text, sent == len(chunks))
     return sent, len(chunks)
 
 

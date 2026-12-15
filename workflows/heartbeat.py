@@ -1091,9 +1091,10 @@ async def _flush_digest(
     # Sequential sends keep the burst in order (header, oldest first).
     failed_idx: set[int] = set()
     try:
-        for i, msg in enumerate(messages):
-            if not await telegram.notify(msg):
-                failed_idx.add(i)
+        with telegram.alert_source("heartbeat"):
+            for i, msg in enumerate(messages):
+                if not await telegram.notify(msg):
+                    failed_idx.add(i)
     except BaseException:
         # Interrupted mid-burst: nothing unsent may be lost.
         failed_idx.update(range(len(messages)))

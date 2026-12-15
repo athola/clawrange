@@ -105,7 +105,11 @@ Tailscale and Caddy gateway.
     uses it while Reddit is retired; freshness comes from post ids
     measured against a clock estimate of today's newest id, from a stored
     mark that only rises (TR-029)
-  - `telegram.py`: Telegram delivery
+  - `telegram.py`: Telegram delivery. Every `notify`/`notify_long` is
+    also recorded in the brain's `alerts` table (TR-030), under the sender
+    named by `alert_source` (`scheduler.run_generator` names schedules);
+    `private()`/`notify_private` keep a message off the log (homelab
+    confirmation codes). `alerts_api.py` serves `GET /alerts`
   - `tenant_profile.py`: declarative profile loader/validator/env-resolver
   - `persona.py`: render `soul.md` and `identity.md` from a profile's
     persona/identity blocks. Compose the non-destructive `## Learned`
@@ -160,7 +164,8 @@ Tailscale and Caddy gateway.
   public route into the stack: GitHub OAuth, then
   `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
   with the proxy token and exposes no deletes, homelab actions, persona
-  approvals or schedule edits. See `docs/claude-connector.md`
+  approvals or schedule edits. `alerts_recent` shows what went to
+  Telegram (connectors cannot push, TR-030). See `docs/claude-connector.md`
 - `flasharb/`: Foundry project for a flash-loan arbitrage contract. Internal
   review only: read `flasharb/AUDIT.md` before deploying. `flasharb/lib` is
   git submodules
@@ -402,6 +407,12 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   sleeve to its newest completed weekly bar. Silent on success; at most
   one Telegram line a day on failure. `TIINGO_API_KEY` unset means the
   ETF sleeve reports `not configured` and the crypto sleeve still runs.
+
+**Alert log (TR-030)**
+- `GET /alerts?hours=24&limit=20&source=`: messages sent to Telegram,
+  newest first, each with `source`, `delivered` and `attempts` (a failed
+  send retried with the same text keeps one row). Bearer only. Pruned
+  after 30 days; homelab confirmation codes are never recorded.
 
 **Canary**
 - `POST /webhook/test`: echo payload back

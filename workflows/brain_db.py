@@ -418,6 +418,21 @@ class BrainDB:
                 updated_at TEXT NOT NULL
             );
 
+            -- Every message sent to Telegram (TR-030), so the Claude
+            -- connector can show the same alerts. A failed send retried
+            -- with the same text updates its row (attempts). Pruned daily
+            -- past ALERT_MAX_AGE_DAYS.
+            CREATE TABLE IF NOT EXISTS alerts (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                source     TEXT NOT NULL,
+                text       TEXT NOT NULL,
+                delivered  INTEGER NOT NULL,
+                attempts   INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_alerts_updated ON alerts(updated_at);
+
             CREATE TABLE IF NOT EXISTS subreddit_stats (
                 subreddit       TEXT NOT NULL,
                 project_slug    TEXT NOT NULL,
@@ -1633,6 +1648,82 @@ class BrainDB:
         cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
         cursor = self._conn.execute(
             "DELETE FROM scan_cache WHERE seen_at < ?", (cutoff.isoformat(),)
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
+    # ─── Alert log (TR-030) ──────────────────────────────────────
+
+    # Longer than any report Telegram is sent (a long one is split into
+    # 4000-char messages), short enough that one row stays small.
+    ALERT_TEXT_MAX = 16_000
+    # A failed send retried within this window joins its earlier row.
+    ALERT_RETRY_WINDOW = timedelta(hours=24)
+
+    def record_alert(self, source: str, text: str, delivered: bool) -> int:
+        """Record one message sent to Telegram; returns its row id.
+
+        A retry of an undelivered message (same source and text, within
+        ALERT_RETRY_WINDOW) updates that row instead of adding one, so a
+        Telegram outage leaves one alert with an attempt count, not dozens.
+        """
+        text = text[: self.ALERT_TEXT_MAX]
+        now = utcnow_iso()
+        since = (datetime.now(UTC) - self.ALERT_RETRY_WINDOW).isoformat()
+        row = self._conn.execute(
+            """SELECT id FROM alerts WHERE source=? AND text=? AND delivered=0
+               AND updated_at >= ? ORDER BY id DESC LIMIT 1""",
+            (source, text, since),
+        ).fetchone()
+        if row is not None:
+            self._conn.execute(
+                """UPDATE alerts SET delivered=?, attempts=attempts+1,
+                   updated_at=? WHERE id=?""",
+                (int(delivered), now, row[0]),
+            )
+            self._conn.commit()
+            return int(row[0])
+        cursor = self._conn.execute(
+            """INSERT INTO alerts (created_at, updated_at, source, text, delivered)
+               VALUES (?, ?, ?, ?, ?)""",
+            (now, now, source, text, int(delivered)),
+        )
+        self._conn.commit()
+        return int(cursor.lastrowid or 0)
+
+    def list_alerts(
+        self, hours: int = 24, limit: int = 20, source: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Alerts sent (or last retried) in the past ``hours``, newest first."""
+        since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+        sql = (
+            "SELECT id, created_at, updated_at, source, text, delivered, attempts "
+            "FROM alerts WHERE updated_at >= ?"
+        )
+        params: list[Any] = [since]
+        if source:
+            sql += " AND source = ?"
+            params.append(source)
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": r[0],
+                "created_at": r[1],
+                "updated_at": r[2],
+                "source": r[3],
+                "text": r[4],
+                "delivered": bool(r[5]),
+                "attempts": r[6],
+            }
+            for r in rows
+        ]
+
+    def prune_alerts(self, max_age_days: int = 30) -> int:
+        cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
+        cursor = self._conn.execute(
+            "DELETE FROM alerts WHERE updated_at < ?", (cutoff.isoformat(),)
         )
         self._conn.commit()
         return cursor.rowcount

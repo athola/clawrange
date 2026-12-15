@@ -73,9 +73,10 @@ def create_homelab_router(profile) -> APIRouter:
 
     @router.post("/homelab/watch")
     async def watch_now(request: Request):
-        return await service.run_watch(
-            request.app.state.brain_db, cfg, notify=telegram.notify
-        )
+        with telegram.alert_source("homelab_watch"):
+            return await service.run_watch(
+                request.app.state.brain_db, cfg, notify=telegram.notify
+            )
 
     @router.get("/healthz/homelab")
     def healthz_homelab(request: Request):
