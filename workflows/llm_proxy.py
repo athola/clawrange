@@ -297,6 +297,9 @@ SEARCH_TIER = "search"
 # tier: a fault in the search plugin opens this one, not the research
 # channel's.
 SITE_SEARCH_TIER = "site-search"
+# Breaker key for research's site-limited searches: run on demand with no
+# interval guard, so their failures must not hold the hot pulse's.
+RESEARCH_SEARCH_TIER = "research-site-search"
 
 
 # ─── Rate Limit Detection ─────────────────────────────────────────
@@ -1236,25 +1239,31 @@ MAX_SITE_RESULTS = 20
 
 
 async def search_citations(
-    query: str, include_domains: list[str], max_results: int = 10
+    query: str,
+    include_domains: list[str],
+    max_results: int = 10,
+    *,
+    tier_name: str = SITE_SEARCH_TIER,
 ) -> list[dict] | None:
     """Pages a web search finds for `query`, limited to `include_domains`.
 
     Runs on the search tier with its gates and breaker. Returns the
     `url_citation` dicts (`url`, `title`, `content`) the search attached,
     or None when the tier could not run, failed or cited no page
-    (tier_failure(SITE_SEARCH_TIER) says why). The model is told to answer
+    (tier_failure(tier_name) says why). The model is told to answer
     in one word: the citations are the result, and a short reply keeps a
     call near the search price. `max_results` is held to 1-20.
+    `tier_name` is the breaker and failure key: SITE_SEARCH_TIER for the
+    pulse, RESEARCH_SEARCH_TIER for research.
     """
-    _last_call_failures.pop(SITE_SEARCH_TIER, None)
-    budget = await _search_budget(SITE_SEARCH_TIER)
+    _last_call_failures.pop(tier_name, None)
+    budget = await _search_budget(tier_name)
     if budget is None:
         return None
     search_cfg = CONFIG["search"]
     found: list[dict] = []
     reply = await _background_attempt(
-        SITE_SEARCH_TIER,
+        tier_name,
         search_cfg["provider"],
         search_cfg["models"],
         f"{query}\n\nReply with OK.",

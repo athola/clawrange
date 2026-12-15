@@ -43,7 +43,7 @@ ranked, deduplicated, citation-bearing findings.
 
 | Channel | Source | Notes |
 |---------|--------|-------|
-| `discourse` | Reddit subreddits | Default subs come from the active profile (`reddit.default_subreddits`, else the tracked projects' subreddits). Override with `subreddits`. While Reddit is retired (no credentials) it reads Reddit threads through a site-limited web search instead (source `reddit-web`, about $0.006 a call, engagement unknown), over all of Reddit unless `subreddits` is given. Without `OPENROUTER_API_KEY` too it is left out of the default channels, and requested explicitly it reports the reason in `errors`. |
+| `discourse` | Reddit subreddits | Default subs come from the active profile (`reddit.default_subreddits`, else the tracked projects' subreddits). Override with `subreddits`. While Reddit is retired (no credentials) it reads Reddit threads through a site-limited web search instead (source `reddit-web`, about $0.006 a call, engagement unknown), over all of Reddit unless `subreddits` is given (Reddit names only, else 422). `since` drops nothing there: the search ranks by relevance and cites mostly old threads, so each finding carries its estimated age (`metadata.age_days_estimated`) and a thread under 30 days ranks a notch higher. `limit` is the total, at most 20. Without `OPENROUTER_API_KEY` too it is left out of the default channels, and requested explicitly it reports the reason in `errors`. |
 | `code` | GitHub repos | Default `min_stars=50`. |
 | `discourse_web` (or `web`) | OpenRouter `:online` web search through the proxy's search tier | Returns one synthesized summary finding per call. Needs `OPENROUTER_API_KEY` and a balance above the floor. |
 | `academic` | arXiv and Semantic Scholar | Public, no API key. Fans out both in parallel. If one source fails the other's findings are returned; the channel fails only when both do. |
@@ -118,11 +118,17 @@ Findings are processed in this order:
    HN score (>100 → +0.1, >500 → +0.2), arXiv citations (>50 → +0.1,
    >200 → +0.2), Reddit upvotes (>50 → +0.05, >200 → +0.1).
 3. **Recency bonus**: metadata.year within 2 calendar years → +0.05.
+   A `reddit-web` thread under 30 days old (estimated) also starts at
+   0.55, not 0.5.
 4. **Triangulation bonus**: each additional channel that contains
    a finding with Jaccard ≥ 0.6 to this title adds +0.05, capped at
    +0.15.
 5. **Confidence flag**: triangulation bonus ≥ 0.10 → "high",
    ≥ 0.05 → "medium", else "low" (single-source / needs verification).
+   While Reddit is retired, `discourse` and `discourse_web` are both web
+   search through OpenRouter, so a "medium" built on those two alone is
+   weaker than two independent sources: read it as one search engine
+   agreeing with itself.
 6. **Score cap**: composite relevance is capped at 1.0.
 
 ### Persisting and recalling sessions
@@ -339,9 +345,13 @@ cited no Reddit page when probed on 2026-12-13, so Reddit threads for
 research come from `discourse` instead: the same site-limited search
 the pulse uses, run once per request over all of Reddit (probed on
 2026-12-14: 9 or 10 threads a topic, from topical subreddits the
-profile's list lacks). It keeps old threads, since they are still
-evidence, and reads or writes none of the pulse's marks; it shares the
-`site-search` breaker. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
+profile's list lacks). Those threads are mostly old (2026-12-15: 2 of 29
+across three topics were under 30 days), so `since` drops nothing here:
+each finding is labelled with its age, estimated from its id against the
+pulse's stored mark (read, never written; the heartbeat's research tasks,
+which have no brain handle, use the seed), and young threads rank higher.
+It has its own breaker (`research-site-search`): research runs on demand
+with no interval guard, so its failures never hold the pulse. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
 feed path for as long as Reddit answers it. Devvit is no substitute:
 its FAQ sends external scripts and integrations to the Data API, and
 its rules allow only Gemini and ChatGPT as LLMs.

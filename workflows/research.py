@@ -32,7 +32,7 @@ import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import httpx
@@ -324,30 +324,63 @@ async def _fetch_reddit(topic: str, **kwargs: Any) -> list[Finding]:
     ]
 
 
+# A web-search thread this young ranks a notch above older ones: the
+# year-based recency bonus alone treats a 3-day and a 2-year thread alike.
+RECENT_THREAD_DAYS = 30
+
+
 async def _fetch_reddit_web(topic: str, **kwargs: Any) -> list[Finding]:
     """Reddit threads a site-limited web search cites for `topic`.
 
     All of Reddit unless the request names `subreddits`: research topics
     reach past the profile's subreddits, and the search finds topical ones
-    (r/sqlite for a sqlite question) that a fixed list would miss. There is
-    no freshness window, as an old thread is still evidence, and no pulse
-    mark is read or written. Engagement is unknown, so no score is given.
+    (r/sqlite for a sqlite question) that a fixed list would miss.
+
+    `since` drops nothing here. The search ranks by relevance, not time,
+    and most of what it cites is old: probed 2026-12-15, 2 of 29 threads
+    across three topics were under 30 days, so the default 30-day window
+    would empty the channel. Each thread is kept and labelled with its age
+    instead (`age_days_estimated`), estimated from its id against the
+    pulse's stored mark (`reddit_mark`, the raw `reddit_web.NEWEST_MARK`
+    value) or the seed; the estimate leans slow, so ages err young. No
+    mark is written here. `limit` is the total, held
+    to what one search returns (MAX_SITE_RESULTS). Engagement is unknown,
+    so no score is given; a thread under RECENT_THREAD_DAYS ranks a notch
+    higher, and `year` feeds the recency bonus.
     """
+    now = reddit_web.utcnow()
+    mark = reddit_web.load_mark(kwargs.get("reddit_mark"))
+    limit = max(1, min(int(kwargs.get("limit", 10)), llm_proxy.MAX_SITE_RESULTS))
     result = await reddit_web.search(
-        topic, kwargs.get("subreddits") or [], kwargs.get("limit", 10)
+        topic,
+        kwargs.get("subreddits") or [],
+        limit,
+        tier_name=llm_proxy.RESEARCH_SEARCH_TIER,
     )
-    return [
-        Finding(
-            source="reddit-web",
-            channel="discourse",
-            title=p.title,
-            url=p.url,
-            relevance=0.5,
-            summary=(p.snippet or "")[:300],
-            metadata={"subreddit": p.subreddit, "engagement_known": False},
+    top = reddit_web.ceiling(mark, now)
+    findings = []
+    for p in result.posts:
+        # An id above the ceiling is not a real post yet.
+        if reddit_web.id_value(p.id) > top:
+            continue
+        age = max(0.0, reddit_web.days_below_estimate(p.id, mark, now))
+        findings.append(
+            Finding(
+                source="reddit-web",
+                channel="discourse",
+                title=p.title,
+                url=p.url,
+                relevance=0.55 if age <= RECENT_THREAD_DAYS else 0.5,
+                summary=(p.snippet or "")[:300],
+                metadata={
+                    "subreddit": p.subreddit,
+                    "engagement_known": False,
+                    "age_days_estimated": round(age, 1),
+                    "year": (now - timedelta(days=age)).year,
+                },
+            )
         )
-        for p in result.posts
-    ]
+    return findings
 
 
 async def _fetch_github(topic: str, **kwargs: Any) -> list[Finding]:

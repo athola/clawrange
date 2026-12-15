@@ -136,10 +136,21 @@ is not built.
   while the `:online` summary still returns. It searches all of Reddit
   unless the request names subreddits (probed 2026-12-14: the profile's
   three subreddits pulled every topic toward them, while all of Reddit
-  found r/mcp, r/sqlite and r/skilledtrades threads), keeps old threads
-  and touches no pulse mark. Its findings are stored with the session
-  and reach the LLM, unlike the pulse's snippets; each is capped at 300
-  characters.
+  found r/mcp, r/sqlite and r/skilledtrades threads). It keeps every
+  thread whatever `since` says, and labels each with its age, estimated
+  from its id against the pulse's stored mark (read, never written); a
+  thread under 30 days ranks a notch higher. The first version gave no
+  age, so a one-day question got years-old answers with nothing marking
+  them old. Filtering by `since` was tried and dropped: the search ranks
+  by relevance, and on 2026-12-15 only 2 of 29 threads across three
+  topics were under 30 days, so the default `30d` emptied the channel
+  (0 of 10 for one topic, ages 262 to 561 days). Research has its own breaker
+  (`research-site-search`): it runs on demand with no interval guard,
+  and sharing the pulse's let a few failed research searches turn the
+  next pulse into an outage. Request subreddit names must match Reddit's
+  rule, as they go into the site filter. Its findings are stored with the
+  session and reach the LLM, unlike the pulse's snippets; each is capped
+  at 300 characters.
 - **Evidence**: `workflows/reddit_web.py`, `llm_proxy.search_citations`,
   `generators._collect_web_pulse_candidates`,
   `workflows/tests/test_reddit_web.py`.
