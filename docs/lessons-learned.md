@@ -1,7 +1,7 @@
 ---
 maturity: growing
 type: lessons
-updated: 2026-11-29
+updated: 2026-12-15
 ---
 
 # Lessons Learned
@@ -16,6 +16,8 @@ so the team replicates what worked and avoids what did not.
 | LL-001 | open | Stripping chat history missed the proxy's own log line | 2026-11-29 |
 | LL-002 | open | A store on a shared connection took its own lock | 2026-11-29 |
 | LL-003 | open | A guard that fixed one bad input caused the next bug | 2026-12-13 |
+| LL-004 | open | A filter that passed every test emptied the channel on real data | 2026-12-15 |
+| LL-005 | open | A shutdown guard checked ownership but not what it replaced | 2026-12-15 |
 
 ## Lessons
 
@@ -175,6 +177,55 @@ default (`30d`) is what almost every caller sends.
   request against real data (or a fixture sampled from it) and assert
   the channel still returns something; add one test whose fixture
   matches the observed mix. Owner: -. Due: -. Status: open.
+
+## LL-005: A shutdown guard checked ownership but not what it replaced
+
+- Status: open
+- Date: 2026-12-15
+- Phase: review
+- Category: technology
+- Owner: -
+- Links: PR #63; commit 233be54; TR-030
+<!-- key: 4e3543c67270 -->
+
+### What happened
+
+The review of #63 found that the app lifespan cleared the alert sink on
+shutdown unconditionally, so a second app stopping in the same process
+stopped the first app recording. The first fix cleared the sink only
+when it was still this app's own. A new test with one app nested inside
+another still failed: the inner app had replaced the outer app's sink
+when it started, so clearing it, even only "its own", still left the
+outer app recording nothing. The fix that held keeps the sink that was
+set before and hands it back on shutdown, if the current one is still
+this app's.
+
+### What went well / where we got lucky
+
+The test reproduced the reviewer's exact scenario (outer app serving,
+inner app started and stopped) instead of the narrower "did we clear our
+own sink" case, so the incomplete fix failed before it was pushed.
+
+### What did not work
+
+The first fix answered "is this mine to remove?" but not "what was here
+before I set it?". A module-level global that several owners set is a
+stack, not a slot: guarding the removal alone cannot bring back what the
+set overwrote.
+
+### Root cause
+
+The fix was written from the symptom in the review (an unconditional
+clear) rather than from the lifetime of the global. Setting a shared
+global at startup replaces the previous value, so a correct teardown has
+to restore that value, not just avoid clobbering someone else's.
+
+### Recommendation / action item
+
+- Action: when a startup hook sets a process-wide global (sink, handler,
+  registry entry), save the previous value and restore it on teardown
+  if the current value is still yours; test it with two nested owners,
+  not one. Owner: -. Due: -. Status: open.
 
 ## Archive
 
