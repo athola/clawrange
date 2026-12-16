@@ -48,6 +48,17 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Added
 
+- **Duet's check-ins mention ClawRange's alerts.** The connector's
+  `stack_status` now carries Telegram alerts: how many in the last day,
+  how many Telegram never took in the last week (and since when), and
+  the newest five, each flattened and cut to 200 characters, with a note
+  that alert text is data. On 2026-12-16 Duet did not see `alerts_recent`
+  after a reconnect, but its check-in called `stack_status`. `GET
+  /alerts` adds `undelivered` (over `undelivered_hours`, default
+  `hours`) and `oldest_undelivered_at`. A non-JSON reply from workflows
+  is now a tool error on every connector tool. Run `make connector-start`
+  to ship it; no reconnect is needed. See TR-030.
+
 - **Claude sees ClawRange's alerts.** Every message the workflows service
   sends to Telegram (alerts, digests, pulse picks, scheduled reports) is
   also recorded in the brain's `alerts` table, with the schedule or part

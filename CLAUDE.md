@@ -165,7 +165,9 @@ Tailscale and Caddy gateway.
   `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
   with the proxy token and exposes no deletes, homelab actions, persona
   approvals or schedule edits. `alerts_recent` shows what went to
-  Telegram (connectors cannot push, TR-030). See `docs/claude-connector.md`
+  Telegram (connectors cannot push, TR-030); `stack_status` carries the
+  last day's alerts and a week's undelivered count too. See
+  `docs/claude-connector.md`
 - `flasharb/`: Foundry project for a flash-loan arbitrage contract. Internal
   review only: read `flasharb/AUDIT.md` before deploying. `flasharb/lib` is
   git submodules
@@ -416,7 +418,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   Telegram, newest by last attempt first, each with `source`,
   `delivered` and `attempts` (a failed send retried with the same text
   within 24 hours keeps one row), plus `returned` and `total` for the
-  window. `hours` 1 to 720, `limit` 1 to 200. Bearer only. Rows are
+  window, and `undelivered` and `oldest_undelivered_at` over
+  `undelivered_hours` (default `hours`). `hours` and `undelivered_hours`
+  1 to 720, `limit` 1 to 200. Bearer only. Rows are
   pruned 30 days after their last attempt; homelab confirmation codes are
   never recorded.
 

@@ -1703,12 +1703,20 @@ class BrainDB:
         return int(cursor.lastrowid or 0)
 
     @staticmethod
-    def _alert_window(hours: int, source: str | None) -> tuple[str, list[Any]]:
+    def _alert_window(
+        hours: int, source: str | None, delivered: bool | None = None
+    ) -> tuple[str, list[Any]]:
         """WHERE clause and params for alerts in the past ``hours``."""
         since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+        where: list[str] = ["updated_at >= ?"]
+        params: list[Any] = [since]
         if source:
-            return "updated_at >= ? AND source = ?", [since, source]
-        return "updated_at >= ?", [since]
+            where.append("source = ?")
+            params.append(source)
+        if delivered is not None:
+            where.append("delivered = ?")
+            params.append(int(delivered))
+        return " AND ".join(where), params
 
     def list_alerts(
         self, hours: int = 24, limit: int = 20, source: str | None = None
@@ -1733,13 +1741,29 @@ class BrainDB:
             for r in rows
         ]
 
-    def count_alerts(self, hours: int = 24, source: str | None = None) -> int:
-        """How many alerts list_alerts would return with no limit."""
-        where, params = self._alert_window(hours, source)
+    def count_alerts(
+        self,
+        hours: int = 24,
+        source: str | None = None,
+        delivered: bool | None = None,
+    ) -> int:
+        """How many alerts list_alerts would return with no limit; with
+        ``delivered``, only the ones Telegram did (True) or did not take."""
+        where, params = self._alert_window(hours, source, delivered)
         row = self._conn.execute(
             f"SELECT count(*) FROM alerts WHERE {where}", params
         ).fetchone()
         return int(row[0])
+
+    def oldest_undelivered(
+        self, hours: int = 24, source: str | None = None
+    ) -> str | None:
+        """First attempt of the oldest alert in the window Telegram never took."""
+        where, params = self._alert_window(hours, source, delivered=False)
+        row = self._conn.execute(
+            f"SELECT min(created_at) FROM alerts WHERE {where}", params
+        ).fetchone()
+        return row[0]
 
     def prune_alerts(self, max_age_days: int = 30) -> int:
         cutoff = datetime.now(UTC) - timedelta(days=max_age_days)

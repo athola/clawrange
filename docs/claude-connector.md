@@ -23,7 +23,7 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `task_create` | `POST /task` (source `user`) | write |
 | `research_run` | `POST /research` | write, reaches the web |
 | `research_sessions` | `GET /research/sessions[/{id}]` | read |
-| `stack_status` | `/healthz`, `/tier`, `/sched` | read |
+| `stack_status` | `/healthz`, `/tier`, `/sched`, and alerts from `/alerts` (the last day's count, the last week's undelivered, the newest 5 flattened and cut to 200 characters) | read |
 | `alerts_recent` | `GET /alerts` (what went to Telegram; texts shortened unless `full`, at most 20 alerts with `full`) | read |
 | `homelab_status` | `GET /homelab/status` (profile has `homelab`) | read |
 | `crm_query` | `POST /crm/query` (profile has `crm`) | read |
@@ -114,7 +114,10 @@ Every call also checks that its path survives unchanged.
   Tool calls are small, so this should not matter.
 - Claude cannot be pushed to: connectors have no server-started messages
   (TR-030). `alerts_recent` is how Duet sees what went to Telegram, when
-  you ask or when it checks in. To ship a new tool, rebuild workflows if
+  you ask or when it checks in. `stack_status` also carries the last
+  day's alerts. On 2026-12-16 Duet did not see `alerts_recent` after a
+  reconnect, but its check-in called `stack_status`; Anthropic does not
+  document when a client refreshes its tool list. To ship a new tool, rebuild workflows if
   it runs the prod image, then run `make connector-start`, then
   reconnect the connector in Claude's settings if the tool does not
   appear.
