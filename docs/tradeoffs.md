@@ -135,6 +135,12 @@ is not built.
     is what such an events feed would serve, so it can be added on top.
   - Prior art: [github-webhook-mcp](https://github.com/Liplus-Project/github-webhook-mcp)
     takes the same shape, a store, a read tool and retention.
+- **Follow-up (2026-12-16)**: Duet did not see `alerts_recent` after a
+  reconnect, and answered from schedule statuses instead: it keeps the
+  tool list from when the connector was added. Its check-ins already call
+  `stack_status`, so that tool now carries the last day's alerts (counts,
+  undelivered, the newest five cut to 200 characters). A failed alert
+  lookup is reported in that block and never fails the status.
 - **Negative consequences**: Claude learns of an alert only when it calls
   `alerts_recent`. Third-party reports say custom connectors work in Duet
   chats; whether Duet's background check-ins call them is not documented

@@ -838,3 +838,78 @@ def test_alerts_recent_is_read_only():
 
     tool = asyncio.run(run())["alerts_recent"]
     assert tool.annotations.readOnlyHint is True
+
+
+# ── stack_status carries the last day's alerts (TR-030) ──────────
+
+
+def _stack_status(monkeypatch, alerts_reply):
+    """Call stack_status against faked workflows routes; return (calls, result)."""
+    calls = []
+
+    async def fake_call(method, path, **kw):
+        calls.append((path, kw.get("params")))
+        if path == "/alerts":
+            if isinstance(alerts_reply, Exception):
+                raise alerts_reply
+            return alerts_reply
+        return {"path": path}
+
+    monkeypatch.setattr(server, "_call", fake_call)
+
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            return (await c.call_tool("stack_status", {})).structured_content
+
+    return calls, asyncio.run(run())
+
+
+def test_stack_status_includes_the_last_days_alerts(monkeypatch):
+    reply = {
+        "alerts": [
+            {
+                "id": 2,
+                "source": "watchdog",
+                "text": "w" * 900,
+                "delivered": False,
+                "attempts": 3,
+                "created_at": "2026-12-15T10:00:00+00:00",
+                "updated_at": "2026-12-15T11:00:00+00:00",
+            },
+            {
+                "id": 1,
+                "source": "tier",
+                "text": "Tier Status",
+                "delivered": True,
+                "attempts": 1,
+                "created_at": "2026-12-15T09:00:00+00:00",
+                "updated_at": "2026-12-15T09:00:00+00:00",
+            },
+        ],
+        "returned": 2,
+        "total": 9,
+        "undelivered": 1,
+        "hours": 24,
+    }
+    calls, out = _stack_status(monkeypatch, reply)
+    assert ("/alerts", {"hours": 24, "limit": server.STATUS_ALERTS}) in calls
+    assert out["health"] == {"path": "/healthz"}
+    block = out["alerts"]
+    assert (block["last_24h"], block["undelivered"]) == (9, 1)
+    first, second = block["latest"]
+    assert first == {
+        "source": "watchdog",
+        "delivered": False,
+        "at": "2026-12-15T11:00:00+00:00",
+        "text": "w" * server.STATUS_ALERT_CHARS + "…",
+    }
+    assert second["text"] == "Tier Status"
+    assert "alerts_recent" in block["more"]
+
+
+def test_stack_status_survives_an_alert_log_failure(monkeypatch):
+    from fastmcp.exceptions import ToolError
+
+    _, out = _stack_status(monkeypatch, ToolError("Not found: /alerts"))
+    assert out["schedules"] == {"path": "/sched"}
+    assert out["alerts"] == {"error": "Not found: /alerts"}

@@ -485,6 +485,26 @@ def test_get_alerts_reads_its_window_and_source(client, brain_db):
     assert [a["text"] for a in wide["alerts"]] == ["stalled", "two days ago"]
 
 
+def test_get_alerts_counts_the_undelivered(client, brain_db):
+    brain_db.record_alert("watchdog", "stalled", False)
+    brain_db.record_alert("watchdog", "recovered", True)
+    brain_db.record_alert("hot_pulse", "pick", False)
+    old = brain_db.record_alert("hot_pulse", "old miss", False)
+    _age(brain_db, old, _ago(hours=48))
+    body = client.get("/alerts", params={"limit": 1}).json()
+    assert (body["returned"], body["total"], body["undelivered"]) == (1, 3, 2)
+    one = client.get("/alerts", params={"source": "watchdog"}).json()
+    assert one["undelivered"] == 1
+
+
+def test_count_alerts_filters_by_delivery(brain_db):
+    brain_db.record_alert("watchdog", "stalled", False)
+    brain_db.record_alert("watchdog", "recovered", True)
+    assert brain_db.count_alerts(delivered=False) == 1
+    assert brain_db.count_alerts(delivered=True) == 1
+    assert brain_db.count_alerts() == 2
+
+
 def test_get_alerts_matches_a_long_schedule_id(client, brain_db):
     """Schedule ids have no length limit, so neither does the filter."""
     long_id = "s" * 100
