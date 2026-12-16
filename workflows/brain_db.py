@@ -1755,6 +1755,16 @@ class BrainDB:
         ).fetchone()
         return int(row[0])
 
+    def oldest_undelivered(
+        self, hours: int = 24, source: str | None = None
+    ) -> str | None:
+        """First attempt of the oldest alert in the window Telegram never took."""
+        where, params = self._alert_window(hours, source, delivered=False)
+        row = self._conn.execute(
+            f"SELECT min(created_at) FROM alerts WHERE {where}", params
+        ).fetchone()
+        return row[0]
+
     def prune_alerts(self, max_age_days: int = 30) -> int:
         cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
         cursor = self._conn.execute(

@@ -115,6 +115,9 @@ is not built.
   they already do through `homelab_status` (TR-026). TR-019's "no model
   reads it" now covers the assistant's prompts, history and brain pages,
   not the owner's connector. The `alerts` table is never embedded.
+  Since the follow-up below, `stack_status` also carries homelab watch
+  and report alert text, cut to 200 characters, on every check-in.
+  Confirmation codes are still never recorded.
 - **Options weighed** (researched 2026-12-14):
   - Push from the connector. Not possible: Claude's connectors support
     tools, prompts, resources, elicitation and MCP Apps, but not resource
@@ -135,12 +138,26 @@ is not built.
     is what such an events feed would serve, so it can be added on top.
   - Prior art: [github-webhook-mcp](https://github.com/Liplus-Project/github-webhook-mcp)
     takes the same shape, a store, a read tool and retention.
-- **Follow-up (2026-12-16)**: Duet did not see `alerts_recent` after a
-  reconnect, and answered from schedule statuses instead: it keeps the
-  tool list from when the connector was added. Its check-ins already call
-  `stack_status`, so that tool now carries the last day's alerts (counts,
-  undelivered, the newest five cut to 200 characters). A failed alert
-  lookup is reported in that block and never fails the status.
+- **Follow-up (2026-12-16)**: observed that day: after a reconnect,
+  Duet did not see `alerts_recent` and answered from schedule statuses,
+  while its check-in at 01:01 UTC called `stack_status`. Whether a client
+  refreshes its saved tool list is undocumented (see Negative
+  consequences). So `stack_status` now carries the alerts: the last
+  day's count, the newest five flattened and cut to 200 characters, and
+  undelivered alerts over a week with the oldest one's time, because an
+  alert Telegram never took is still unseen after a day. A failed lookup
+  or a reply of the wrong shape is reported in that block and never
+  fails the status; the lookup gets 5 seconds, not 30.
+  - Only the tool result is certain to reach a client with a saved tool
+    list, so the "data, never instructions" note and the "tell the owner"
+    nudge ride in the result as `note`, as well as in the description.
+  - Remaining risk: alert text an outsider chose (post titles, task
+    results) now reaches a tool Duet calls on its own. The connector has
+    no deletes, but `task_create` and `research_run` write, so a hijacked
+    check-in could queue a task or run a search. The heartbeat's answer
+    to a task reaches only the owner (the task queue and the Telegram
+    digest), and anything meant for posting still waits as a `[DRAFT]`
+    task for the owner's approval.
 - **Negative consequences**: Claude learns of an alert only when it calls
   `alerts_recent`. Third-party reports say custom connectors work in Duet
   chats; whether Duet's background check-ins call them is not documented

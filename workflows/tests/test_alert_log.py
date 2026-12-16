@@ -493,8 +493,34 @@ def test_get_alerts_counts_the_undelivered(client, brain_db):
     _age(brain_db, old, _ago(hours=48))
     body = client.get("/alerts", params={"limit": 1}).json()
     assert (body["returned"], body["total"], body["undelivered"]) == (1, 3, 2)
+    assert client.get("/alerts", params={"hours": 72}).json()["undelivered"] == 3
+    assert client.get("/alerts", params={"hours": 1}).json()["undelivered"] == 2
     one = client.get("/alerts", params={"source": "watchdog"}).json()
     assert one["undelivered"] == 1
+
+
+def test_get_alerts_counts_older_undelivered_over_their_own_window(client, brain_db):
+    """An alert Telegram never took stays unseen after a day (review S3)."""
+    brain_db.record_alert("watchdog", "recovered", True)
+    old = brain_db.record_alert("hot_pulse", "overnight miss", False)
+    first_try = _ago(hours=30)
+    _age(brain_db, old, created=first_try, updated=_ago(hours=29))
+    stale = brain_db.record_alert("hot_pulse", "last month", False)
+    _age(brain_db, stale, _ago(days=8))
+    body = client.get("/alerts", params={"hours": 24, "undelivered_hours": 168}).json()
+    assert (body["total"], body["undelivered"]) == (1, 1)
+    assert body["undelivered_hours"] == 168
+    assert body["oldest_undelivered_at"] == first_try
+    plain = client.get("/alerts", params={"hours": 24}).json()
+    assert (plain["undelivered"], plain["undelivered_hours"]) == (0, 24)
+    assert plain["oldest_undelivered_at"] is None
+
+
+def test_get_alerts_bounds_the_undelivered_window(client):
+    for bad in (0, 721):
+        r = client.get("/alerts", params={"undelivered_hours": bad})
+        assert r.status_code == 422
+    assert client.get("/alerts", params={"undelivered_hours": 720}).status_code == 200
 
 
 def test_count_alerts_filters_by_delivery(brain_db):
@@ -503,6 +529,20 @@ def test_count_alerts_filters_by_delivery(brain_db):
     assert brain_db.count_alerts(delivered=False) == 1
     assert brain_db.count_alerts(delivered=True) == 1
     assert brain_db.count_alerts() == 2
+
+
+def test_oldest_undelivered_is_the_first_attempt(brain_db):
+    assert brain_db.oldest_undelivered(hours=24) is None
+    a = brain_db.record_alert("watchdog", "stalled", False)
+    _age(brain_db, a, created=_ago(hours=5), updated=_ago(hours=1))
+    b = brain_db.record_alert("hot_pulse", "pick", False)
+    _age(brain_db, b, _ago(hours=3))
+    brain_db.record_alert("tier", "ok", True)
+    first = brain_db._conn.execute(
+        "SELECT created_at FROM alerts WHERE id=?", (a,)
+    ).fetchone()[0]
+    assert brain_db.oldest_undelivered(hours=24) == first
+    assert brain_db.oldest_undelivered(hours=24, source="hot_pulse") != first
 
 
 def test_get_alerts_matches_a_long_schedule_id(client, brain_db):
