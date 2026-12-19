@@ -337,12 +337,13 @@ def _check_minutes(minutes: Any, most: int) -> int:
 async def snooze(
     brain_db,
     cfg: HomelabConfig,
-    target: str,
-    minutes: int,
+    target: Any,
+    minutes: Any,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Keep one entity's or monitor's watch alerts quiet for ``minutes``;
-    0 ends the snooze. Raises ValueError with the reason."""
+    0 ends the snooze. Both come from a request body unchecked, so they
+    are checked here. Raises ValueError with the reason."""
     now = now or _utcnow()
     minutes = _check_minutes(minutes, SNOOZE_MAX_MINUTES)
     if not isinstance(target, str) or not target.strip() or len(target) > 200:
@@ -360,7 +361,7 @@ async def snooze(
     return {"target": label, "key": key, "until": until_iso}
 
 
-async def quiet(brain_db, minutes: int, now: datetime | None = None) -> dict[str, Any]:
+async def quiet(brain_db, minutes: Any, now: datetime | None = None) -> dict[str, Any]:
     """Quiet mode: no watch alerts for ``minutes`` (a reboot); 0 ends it."""
     now = now or _utcnow()
     minutes = _check_minutes(minutes, QUIET_MAX_MINUTES)
