@@ -163,8 +163,9 @@ Tailscale and Caddy gateway.
 - `connector/`: the Claude connector (TR-026), a FastMCP server and the only
   public route into the stack: GitHub OAuth, then
   `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
-  with the proxy token and exposes no deletes, homelab actions, persona
-  approvals or schedule edits. `alerts_recent` shows what went to
+  with the proxy token. `controls.py` mirrors the Telegram chat commands
+  through `POST /commands/run` (TR-031): HA actions still need the code
+  that only reaches Telegram, and persona approval is not exposed. `alerts_recent` shows what went to
   Telegram (connectors cannot push, TR-030); `stack_status` carries the
   last day's alerts and a week's undelivered count too. See
   `docs/claude-connector.md`

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 
 import auth
 import telegram
@@ -77,6 +77,48 @@ def create_homelab_router(profile) -> APIRouter:
             return await service.run_watch(
                 request.app.state.brain_db, cfg, notify=telegram.notify
             )
+
+    def _need_config() -> None:
+        if not cfg.configured:
+            raise HTTPException(status_code=409, detail="homelab is not configured")
+
+    async def _body(request: Request) -> dict[str, Any]:
+        try:
+            raw = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from None
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Body must be a JSON object")
+        return raw
+
+    # Snooze and quiet mode (TR-031): they only keep the watch's own
+    # Telegram alerts quiet; nothing in Home Assistant or Kuma changes.
+    @router.get("/homelab/mutes")
+    def mutes(request: Request):
+        return service.mutes_view(request.app.state.brain_db)
+
+    @router.post("/homelab/snooze")
+    async def snooze(request: Request):
+        _need_config()
+        body = await _body(request)
+        try:
+            return await service.snooze(
+                request.app.state.brain_db,
+                cfg,
+                body.get("target"),
+                body.get("minutes"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/homelab/quiet")
+    async def quiet(request: Request):
+        _need_config()
+        body = await _body(request)
+        try:
+            return await service.quiet(request.app.state.brain_db, body.get("minutes"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/healthz/homelab")
     def healthz_homelab(request: Request):

@@ -28,6 +28,41 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `homelab_status` | `GET /homelab/status` (profile has `homelab`) | read |
 | `crm_query` | `POST /crm/query` (profile has `crm`) | read |
 
+### Control tools (TR-031)
+
+These send one Telegram chat command to `POST /commands/run`, the path a
+Telegram message takes, so they behave as the command does there
+(`connector/controls.py`).
+
+| Tool | Command | Kind |
+|------|---------|------|
+| `command_help` | `help` | read |
+| `clawrange_command` | any command, typed as in Telegram (ledger, persona, `/sched add`/`rm`, `/scan`, `/projects`, `/marketing`) | can remove things, asks first |
+| `task_recent` | `/task tail` | read |
+| `task_set_priority` | `/task priority <id> <1-5>` | write |
+| `task_cancel` | `/task cancel <id>` | cancels, asks first |
+| `schedule_run` | `/sched run <id or name>` | write, reaches Telegram |
+| `schedule_pause`, `schedule_resume` | `/sched pause|resume <id or name>` | write |
+| `home` | `/home [search]` (profile has `homelab`) | read |
+| `network_status` | `/net` (homelab) | read |
+| `home_action_request` | `/home do <service> <entity>`: the code goes to Telegram (homelab) | write |
+| `home_action_confirm` | `/home confirm <code>` with the code from Telegram (homelab) | changes a device, asks first |
+| `todo_show`, `todo_add` | `/todo`, `/shop` (homelab) | read, write |
+| `homelab_mutes` | `GET /homelab/mutes` (homelab) | read |
+| `homelab_snooze` | `POST /homelab/snooze` (homelab) | write |
+| `homelab_quiet` | `POST /homelab/quiet` (homelab) | write |
+
+A Home Assistant action takes two steps, as in Telegram: Claude asks for
+it, ClawRange sends the code to Telegram, you read the code to Claude and
+it confirms. The code never reaches Claude any other way.
+
+Snooze keeps the watch's alerts for one HA entity or Kuma monitor quiet
+for up to 7 days; if it is still down when the snooze ends, it alerts
+then. Quiet mode (up to 4 hours, for a reboot) holds every watch alert the
+same way. Neither changes Home Assistant or Uptime Kuma: Kuma's own
+maintenance mode needs its admin login over Socket.IO, which ClawRange
+does not hold.
+
 `homelab_status` and `crm_query` are offered only when the active profile
 turns them on. At startup the connector asks workflows for `/healthz/homelab`
 and `/healthz/crm` and leaves out a tool whose route is missing. It waits up
@@ -39,8 +74,8 @@ so the tools are probed afresh.
 `task_list` returns the 20 newest pending tasks unless asked for another status
 or limit (up to 100), and shortens long results. `task_get` has the full text.
 
-Not exposed on purpose: deletes, homelab actions (they keep the Telegram-only
-confirmation code, TR-018), persona approval, schedule edits and manual runs.
+Not exposed on purpose: delete routes as tools of their own and persona
+approval. Home Assistant actions run only with the Telegram code (TR-018).
 
 ## Auth
 

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from homelab.findings import evaluate
+from homelab.findings import MUTE_ALL, evaluate, mute_key
 from homelab.models import (
     Census,
     Device,
@@ -752,3 +752,53 @@ def test_reviewed_kev_entry_never_alerts_but_is_remembered():
     state, alerts = run(state, with_kev([kev(1), kev(2)]), cfg=cfg)
     assert alerts == []
     assert "CVE-2000-0002" in state.seen_kev
+
+
+# ─── snooze and quiet mode (TR-031) ─────────────────────────────────
+
+
+def _tv(state="on"):
+    return ent("media_player.lg_tv", state, "LG TV")
+
+
+def test_snoozed_entity_alerts_only_if_still_down_after_the_snooze():
+    muted = frozenset({mute_key("ha", "media_player.lg_tv")})
+    state, _ = run(WatchState(), obs(ha=(_tv(),), configured={"ha"}))
+    down = obs(at(minutes=1), ha=(_tv("unavailable"),), configured={"ha"})
+    state, alerts = evaluate(state, down, CFG, muted)
+    later = obs(at(minutes=40), ha=(_tv("unavailable"),), configured={"ha"})
+    state, alerts = evaluate(state, later, CFG, muted)
+    assert alerts == []
+    state, alerts = evaluate(state, later, CFG)  # the snooze ended
+    assert [a.key for a in alerts] == ["ha:unavailable:media_player.lg_tv"]
+
+
+def test_snoozed_entity_that_recovers_says_nothing():
+    muted = frozenset({mute_key("ha", "media_player.lg_tv")})
+    state, _ = run(WatchState(), obs(ha=(_tv(),), configured={"ha"}))
+    first = obs(at(minutes=1), ha=(_tv("unavailable"),), configured={"ha"})
+    late = obs(at(minutes=40), ha=(_tv("unavailable"),), configured={"ha"})
+    state, _ = evaluate(state, first, CFG, muted)
+    state, _ = evaluate(state, late, CFG, muted)
+    back = obs(at(minutes=50), ha=(_tv(),), configured={"ha"})
+    _, alerts = evaluate(state, back, CFG)
+    assert alerts == []
+
+
+def test_quiet_mode_keeps_kuma_changes_for_after():
+    state, _ = run(WatchState(), baseline_obs())
+    down = obs(at(minutes=5), kuma=(Monitor("1", "Router", 0),), configured={"kuma"})
+    state, alerts = evaluate(state, down, CFG, frozenset({MUTE_ALL}))
+    assert alerts == []
+    _, alerts = evaluate(state, down, CFG)
+    assert [a.key for a in alerts] == ["kuma:down:1"]
+
+
+def test_quiet_mode_reboot_that_recovers_sends_nothing():
+    state, _ = run(WatchState(), baseline_obs())
+    down = obs(at(minutes=5), kuma=(Monitor("1", "Router", 0),), configured={"kuma"})
+    up = obs(at(minutes=9), kuma=(Monitor("1", "Router", 1),), configured={"kuma"})
+    state, _ = evaluate(state, down, CFG, frozenset({MUTE_ALL}))
+    state, _ = evaluate(state, up, CFG, frozenset({MUTE_ALL}))
+    _, alerts = evaluate(state, up, CFG)
+    assert alerts == []
