@@ -9,7 +9,7 @@ the router is not logged in to (TR-020), and the hardening plan is commands
 for the owner to run. A settings change is two calls. The first is a dry run
 unless asked otherwise; with ``dry_run=false`` workflows sends a single-use
 code to the owner's Telegram. The second call needs that code, which only the
-owner can read, so Claude cannot apply a change on its own (TR-018, TR-031).
+owner can read, so Claude cannot apply a change on its own (TR-018, TR-032).
 """
 
 from __future__ import annotations

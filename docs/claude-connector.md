@@ -50,7 +50,7 @@ confirmation code, TR-018), persona approval, schedule edits and manual runs.
 
 The security tools (in `connector/security_tools.py`, registered with the
 homelab tools) change only ClawRange's own monitoring settings, never a device
-(TR-031). A change is proposed first; with `dry_run=false` workflows sends a
+(TR-032). A change is proposed first; with `dry_run=false` workflows sends a
 single-use code to Telegram, and only that code applies it. The hardening plan
 is text: ClawRange never logs in to the router (TR-020).
 

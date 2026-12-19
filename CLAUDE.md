@@ -136,7 +136,7 @@ Tailscale and Caddy gateway.
   - `homelab/security.py` (pure) and `homelab/security_service.py`: the
     security summary, the RouterOS hardening plan (text only, never run)
     and monitoring overrides in `homelab_state` key `settings`, changed only
-    by a proposal confirmed with a Telegram code (TR-031)
+    by a proposal confirmed with a Telegram code (TR-032)
   - `homelab_api.py`: `/homelab/*` and `/healthz/homelab` (mounted only
     when the profile defines `homelab`)
   - `ledger/`: income ledger (TR-022). Pure core (`models`: amounts in

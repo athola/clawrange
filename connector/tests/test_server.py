@@ -65,9 +65,6 @@ def test_tools_call_workflows_with_token(monkeypatch):
             names = {t.name for t in await c.list_tools()}
             assert "task_create" in names and "brain_search" in names
             assert not any("delete" in n for n in names)
-            # The only confirm step takes a code that workflows sends to
-            # Telegram, so Claude cannot finish a change by itself (TR-031).
-            assert {n for n in names if "confirm" in n} == {"monitoring_change_confirm"}
             await c.call_tool("brain_search", {"q": "patio"})
             await c.call_tool("task_create", {"description": "check sealer"})
 

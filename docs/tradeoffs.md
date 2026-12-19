@@ -6,7 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
-| TR-031 | execute | proposed | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
+| TR-032 | execute | proposed | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
 | TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
@@ -57,7 +57,7 @@ checked against the code when it was written here, and the
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
 
-## TR-031: Security check-ins and monitoring changes from Claude, no router login
+## TR-032: Security check-ins and monitoring changes from Claude, no router login
 
 - **Phase**: execute
 - **Status**: proposed
