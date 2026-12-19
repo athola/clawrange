@@ -13,7 +13,7 @@ import telegram
 import tenant_profile
 from app import create_app, init_profile
 from homelab import service, sources
-from homelab.models import Census, Device, Observation
+from homelab.models import Census, Device, Monitor, Observation
 from tenant_profile import Profile
 
 TOKEN = "homelab-api-token"
@@ -318,3 +318,108 @@ def test_half_configured_source_is_warned_once_at_mount(brain_db, caplog, tmp_pa
     ]
     assert len(msgs) == 1 and "ha" in msgs[0]
     assert "192.0.2" not in caplog.text
+
+
+# ─── snooze and quiet mode routes (TR-031) ─────────────────────────
+
+MONITORS = (Monitor("1", "Router", 1, 1.0), Monitor("2", "NAS", 0, 0.9))
+
+
+@pytest.fixture()
+def mute_api(brain_db, monkeypatch, tmp_path):
+    """The homelab routes with HA and Kuma configured and a fake Telegram."""
+    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    block = {**BLOCK, "kuma": {"url": "https://192.0.2.6", "slug": "home"}}
+    app = create_app(brain_db=brain_db)
+    init_profile(
+        app,
+        brain_db,
+        profile=Profile(name="t", raw={"homelab": block}),
+        soul_path=str(tmp_path / "soul.md"),
+    )
+    sent = []
+
+    async def sink(text):
+        sent.append(text)
+        return True
+
+    async def observe(cfg, now, **kw):
+        return Observation(now=NOW, configured=frozenset({"kuma"}), kuma=MONITORS)
+
+    monkeypatch.setattr(telegram, "notify", sink)
+    monkeypatch.setattr(sources, "observe", observe)
+    client = TestClient(app)
+    client.sent = sent
+    return client
+
+
+def test_snooze_an_entity_then_list_and_end_it(mute_api):
+    resp = mute_api.post(
+        "/homelab/snooze",
+        json={"target": "Sensor.Door", "minutes": 60},
+        headers=AUTH,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["key"] == "ha:sensor.door"
+    snoozed = mute_api.get("/homelab/mutes", headers=AUTH).json()["snoozed"]
+    assert [s["key"] for s in snoozed] == ["ha:sensor.door"]
+    mute_api.post(
+        "/homelab/snooze", json={"target": "sensor.door", "minutes": 0}, headers=AUTH
+    )
+    assert mute_api.get("/homelab/mutes", headers=AUTH).json()["snoozed"] == []
+
+
+def test_snooze_a_kuma_monitor_by_name(mute_api, monkeypatch):
+    async def monitors(cfg, **kw):
+        return MONITORS
+
+    monkeypatch.setattr(sources, "fetch_kuma", monitors)
+    resp = mute_api.post(
+        "/homelab/snooze", json={"target": "nas", "minutes": 30}, headers=AUTH
+    )
+    assert resp.json()["key"] == "kuma:2"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"target": "no such monitor", "minutes": 30},
+        {"target": "sensor.door", "minutes": -1},
+        {"target": "sensor.door", "minutes": 7 * 24 * 60 + 1},
+        {"target": "sensor.door", "minutes": "30"},
+        {"target": "", "minutes": 30},
+    ],
+)
+def test_bad_snooze_is_a_400(mute_api, monkeypatch, body):
+    async def monitors(cfg, **kw):
+        return MONITORS
+
+    monkeypatch.setattr(sources, "fetch_kuma", monitors)
+    resp = mute_api.post("/homelab/snooze", json=body, headers=AUTH)
+    assert resp.status_code == 400
+
+
+def test_quiet_mode_holds_watch_alerts_until_it_ends(mute_api, monkeypatch):
+    mute_api.post("/homelab/watch", headers=AUTH)  # learns the baseline
+    router_down = (Monitor("1", "Router", 0, 0.9), MONITORS[1])
+
+    async def observe(cfg, now, **kw):
+        return Observation(now=NOW, configured=frozenset({"kuma"}), kuma=router_down)
+
+    monkeypatch.setattr(sources, "observe", observe)
+    resp = mute_api.post("/homelab/quiet", json={"minutes": 30}, headers=AUTH)
+    assert resp.json()["quiet_until"]
+    out = mute_api.post("/homelab/watch", headers=AUTH).json()
+    assert out["suppressed"] == 0 and out["delivered"] is None
+    assert mute_api.sent == []
+    mute_api.post("/homelab/quiet", json={"minutes": 0}, headers=AUTH)
+    assert mute_api.get("/homelab/mutes", headers=AUTH).json()["quiet_until"] is None
+    mute_api.post("/homelab/watch", headers=AUTH)
+    assert any("Router is DOWN" in text for text in mute_api.sent)
+    too_long = mute_api.post("/homelab/quiet", json={"minutes": 241}, headers=AUTH)
+    assert too_long.status_code == 400
+
+
+def test_mute_routes_need_the_token(mute_api):
+    assert mute_api.get("/homelab/mutes").status_code == 401
+    assert mute_api.post("/homelab/quiet", json={"minutes": 5}).status_code == 401
