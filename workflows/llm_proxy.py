@@ -1863,9 +1863,7 @@ async def run_command(
     # The same normalization a Telegram turn gets.
     message = _get_last_user_message([{"role": "user", "content": text}])
     _log_command(message, "command via /commands/run")
-    resp = await _answer_by_code(
-        message, False, request.app.state, heartbeat_ok=False
-    )
+    resp = await _answer_by_code(message, False, request.app.state, heartbeat_ok=False)
     if resp is None:
         return {"handled": False, "reply": None}
     if not isinstance(resp, JSONResponse):  # is_stream=False never streams
