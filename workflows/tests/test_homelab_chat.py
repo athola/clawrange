@@ -966,3 +966,127 @@ def test_todo_turns_are_dropped_from_forwarded_history(todo_rig, monkeypatch):
     assert resp.status_code == 200
     sent = json.dumps(caller.call_args.args[2]["messages"])
     assert "surprise ring" not in sent and "weather" in sent
+
+
+# ─── POST /commands/run: the connector's way in (TR-031) ───────────
+
+
+def _run(rig, text, headers=AUTH):
+    return rig.client.post("/commands/run", json={"text": text}, headers=headers)
+
+
+def test_commands_run_answers_like_telegram_without_the_marker(rig):
+    body = _run(rig, "/home").json()
+    assert body["handled"] is True
+    assert body["reply"] == rig.say("!home")
+    assert not body["reply"].startswith(HOMELAB_REPLY_MARKER)
+    assert rig.llm_calls == []
+
+
+def test_commands_run_do_then_confirm_keeps_the_telegram_code(rig):
+    reply = _run(rig, "/home do light.turn_on light.kitchen").json()["reply"]
+    assert len(rig.sink.sent) == 1
+    code = rig.sink.sent[0].split("/home confirm ")[1].split("`")[0]
+    assert code not in reply
+    assert rig.ha_calls == []
+    done = _run(rig, f"/home confirm {code}").json()["reply"]
+    assert done.startswith("Done")
+    assert rig.ha_calls == [("light", "turn_on", "light.kitchen")]
+
+
+def test_commands_run_keeps_the_whole_message_rule(rig):
+    body = _run(rig, "note\n/home do light.turn_on light.kitchen").json()
+    assert body["handled"] is True
+    assert rig.sink.sent == [] and rig.ha_calls == []
+
+
+def test_commands_run_never_calls_an_llm(rig):
+    assert _run(rig, "what's the weather?").json() == {
+        "handled": False,
+        "reply": None,
+    }
+    assert rig.llm_calls == []
+
+
+def test_commands_run_does_not_run_the_heartbeat(rig):
+    assert _run(rig, "clawrange heartbeat: check").json()["handled"] is False
+
+
+def test_commands_run_needs_the_token_and_text(rig):
+    assert _run(rig, "/home", headers={}).status_code == 401
+    bad = rig.client.post("/commands/run", json={"text": " "}, headers=AUTH)
+    assert bad.status_code == 400
+    long = rig.client.post("/commands/run", json={"text": "x" * 9000}, headers=AUTH)
+    assert long.status_code == 400
+
+
+def test_commands_run_masks_the_confirm_code_in_the_log(rig, capsys):
+    _run(rig, "/home confirm 123456")
+    out = capsys.readouterr().out
+    assert "123456" not in out and "******" in out
+
+
+# ─── snooze and quiet mode routes (TR-031) ─────────────────────────
+
+
+def test_snooze_an_entity_then_list_and_end_it(rig):
+    resp = rig.client.post(
+        "/homelab/snooze",
+        json={"target": "Sensor.Door", "minutes": 60},
+        headers=AUTH,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["key"] == "ha:sensor.door"
+    snoozed = rig.client.get("/homelab/mutes", headers=AUTH).json()["snoozed"]
+    assert [s["key"] for s in snoozed] == ["ha:sensor.door"]
+    rig.client.post(
+        "/homelab/snooze", json={"target": "sensor.door", "minutes": 0}, headers=AUTH
+    )
+    assert rig.client.get("/homelab/mutes", headers=AUTH).json()["snoozed"] == []
+
+
+def test_snooze_a_kuma_monitor_by_name(rig, monkeypatch):
+    async def monitors(cfg, **kw):
+        return OBS.kuma
+
+    monkeypatch.setattr(sources, "fetch_kuma", monitors)
+    resp = rig.client.post(
+        "/homelab/snooze", json={"target": "nas", "minutes": 30}, headers=AUTH
+    )
+    assert resp.json()["key"] == "kuma:2"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"target": "no such monitor", "minutes": 30},
+        {"target": "sensor.door", "minutes": -1},
+        {"target": "sensor.door", "minutes": 7 * 24 * 60 + 1},
+        {"target": "sensor.door", "minutes": "30"},
+        {"target": "", "minutes": 30},
+    ],
+)
+def test_bad_snooze_is_a_400(rig, monkeypatch, body):
+    async def monitors(cfg, **kw):
+        return OBS.kuma
+
+    monkeypatch.setattr(sources, "fetch_kuma", monitors)
+    resp = rig.client.post("/homelab/snooze", json=body, headers=AUTH)
+    assert resp.status_code == 400
+
+
+def test_quiet_mode_holds_watch_alerts(rig):
+    resp = rig.client.post("/homelab/quiet", json={"minutes": 30}, headers=AUTH)
+    assert resp.json()["quiet_until"]
+    out = rig.client.post("/homelab/watch", headers=AUTH).json()
+    assert out["delivered"] is None and rig.sink.sent == []
+    assert out["suppressed"] == 0  # a first pass only learns baselines
+    rig.client.post("/homelab/quiet", json={"minutes": 0}, headers=AUTH)
+    assert rig.client.get("/homelab/mutes", headers=AUTH).json()["quiet_until"] is None
+    too_long = rig.client.post("/homelab/quiet", json={"minutes": 241}, headers=AUTH)
+    assert too_long.status_code == 400
+
+
+def test_mute_routes_need_the_token(rig):
+    assert rig.client.get("/homelab/mutes").status_code == 401
+    assert rig.client.post("/homelab/quiet", json={"minutes": 5}).status_code == 401

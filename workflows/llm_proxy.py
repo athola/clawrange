@@ -1699,38 +1699,21 @@ _FILE_ACCESS_HINT = (
 )
 
 
-@router.post("/v1/chat/completions")
-async def chat_completions(
-    request: Request,
-    authorization: str | None = Header(None),
-):
-    # Auth check — fails closed when PROXY_AUTH_TOKEN is unset
-    if not auth.bearer_ok(authorization, PROXY_AUTH_TOKEN):
-        raise HTTPException(status_code=401, detail="Unauthorized")
+async def _answer_by_code(
+    last_user_msg: str, is_stream: bool, state: Any, *, heartbeat_ok: bool
+) -> JSONResponse | StreamingResponse | None:
+    """The reply to a chat command (or, with ``heartbeat_ok``, a heartbeat),
+    or None when the message is for the LLM.
 
-    raw_body = await _json_object(request)
-    messages = raw_body.get("messages", [])
-    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
-        raise HTTPException(
-            status_code=400, detail="messages must be a list of objects"
-        )
-    is_stream = raw_body.get("stream", False)
-
-    # Intercept status commands before they hit the LLM
-    last_user_msg = _get_last_user_message(messages)
-    msg_lower = last_user_msg.lower().strip()
-    shown = _CONFIRM_CODE_RE.sub(r"\1******", msg_lower[:200])
-    if (
-        _LEDGER_MENTION_RE.search(last_user_msg)
-        or chat_commands._extract_ledger_command(last_user_msg) is not None
-    ):
-        shown = "/ledger <redacted>"  # money and client aliases stay out of logs
-    print(f"[PROXY] extracted msg: {shown!r} stream={is_stream}", flush=True)
-
-    # Chat commands and the heartbeat work on the serving app's brain,
-    # profile and scheduler, never on a module global.
-    state = request.app.state
+    The one interception path: OpenClaw's Telegram turns reach it through
+    /v1/chat/completions and the Claude connector through POST
+    /commands/run, so a command behaves the same from either, whole-message
+    rules and the /home confirmation round trip included. Chat commands and
+    the heartbeat work on the serving app's brain, profile and scheduler,
+    never on a module global.
+    """
     brain_db = state.brain_db
+    msg_lower = last_user_msg.lower().strip()
 
     # Intercept /ledger first: money and client aliases, answered by code only.
     # A /ledger line inside any other message refuses the whole message, so it
@@ -1777,7 +1760,7 @@ async def chat_completions(
         return resp
 
     # Intercept heartbeat messages — run checks in Python instead of LLM
-    if heartbeat._is_heartbeat(last_user_msg):
+    if heartbeat_ok and heartbeat._is_heartbeat(last_user_msg):
         print("[PROXY] heartbeat intercepted — running checks in Python", flush=True)
         return await heartbeat._handle_heartbeat(
             is_stream, brain_db=brain_db, profile=getattr(state, "profile", None)
@@ -1833,6 +1816,102 @@ async def chat_completions(
             brain_db=brain_db,
             profile=getattr(state, "profile", None),
         )
+    return None
+
+
+# The marker lines that lead code-answered replies (they keep those turns out
+# of forwarded LLM history); /commands/run drops the leading one.
+_REPLY_MARKERS = frozenset(
+    {HOMELAB_REPLY_MARKER, LEDGER_REPLY_MARKER, *REGISTRY.markers()}
+)
+COMMAND_TEXT_MAX = 8000
+
+
+def _log_command(text: str, where: str) -> None:
+    """Log a command with confirmation codes and /ledger details hidden."""
+    shown = _CONFIRM_CODE_RE.sub(r"\1******", text.lower().strip()[:200])
+    if (
+        _LEDGER_MENTION_RE.search(text)
+        or chat_commands._extract_ledger_command(text) is not None
+    ):
+        shown = "/ledger <redacted>"  # money and client aliases stay out of logs
+    print(f"[PROXY] {where}: {shown!r}", flush=True)
+
+
+@router.post("/commands/run")
+async def run_command(
+    request: Request,
+    authorization: str | None = Header(None),
+):
+    """Run one chat command exactly as a Telegram message would (TR-031).
+
+    For the Claude connector, which has no Telegram chat. Never calls an
+    LLM: text that is not a command comes back ``handled: false``. The
+    heartbeat message is not a command here. ``/home do`` still sends its
+    confirmation code to Telegram only, never into this reply.
+    """
+    if not auth.bearer_ok(authorization, PROXY_AUTH_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    raw = await _json_object(request)
+    text = raw.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=400, detail="text must be a non-empty string")
+    if len(text) > COMMAND_TEXT_MAX:
+        raise HTTPException(
+            status_code=400, detail=f"text is longer than {COMMAND_TEXT_MAX}"
+        )
+    # The same normalization a Telegram turn gets.
+    message = _get_last_user_message([{"role": "user", "content": text}])
+    _log_command(message, "command via /commands/run")
+    resp = await _answer_by_code(
+        message, False, request.app.state, heartbeat_ok=False
+    )
+    if resp is None:
+        return {"handled": False, "reply": None}
+    if not isinstance(resp, JSONResponse):  # is_stream=False never streams
+        raise HTTPException(status_code=500, detail="command reply was streamed")
+    data = json.loads(bytes(resp.body))
+    reply = data["choices"][0]["message"]["content"]
+    first, sep, rest = reply.partition("\n")
+    if sep and first.strip() in _REPLY_MARKERS:
+        reply = rest
+    return {"handled": True, "reply": reply}
+
+
+@router.post("/v1/chat/completions")
+async def chat_completions(
+    request: Request,
+    authorization: str | None = Header(None),
+):
+    # Auth check — fails closed when PROXY_AUTH_TOKEN is unset
+    if not auth.bearer_ok(authorization, PROXY_AUTH_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    raw_body = await _json_object(request)
+    messages = raw_body.get("messages", [])
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise HTTPException(
+            status_code=400, detail="messages must be a list of objects"
+        )
+    is_stream = raw_body.get("stream", False)
+
+    # Intercept status commands before they hit the LLM
+    last_user_msg = _get_last_user_message(messages)
+    msg_lower = last_user_msg.lower().strip()
+    shown = _CONFIRM_CODE_RE.sub(r"\1******", msg_lower[:200])
+    if (
+        _LEDGER_MENTION_RE.search(last_user_msg)
+        or chat_commands._extract_ledger_command(last_user_msg) is not None
+    ):
+        shown = "/ledger <redacted>"  # money and client aliases stay out of logs
+    print(f"[PROXY] extracted msg: {shown!r} stream={is_stream}", flush=True)
+
+    # Chat commands and the heartbeat are answered by code, never an LLM.
+    answered = await _answer_by_code(
+        last_user_msg, is_stream, request.app.state, heartbeat_ok=True
+    )
+    if answered is not None:
+        return answered
 
     # Earlier /ledger commands are the operator's money, and /todo and /shop
     # turns were answered by code: drop those user turns from forwarded

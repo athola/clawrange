@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-031 | execute | accepted | Connector runs Telegram's commands through `POST /commands/run`; HA actions keep the Telegram code; snooze and quiet mode |
 | TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
@@ -55,6 +56,64 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
+
+## TR-031: The connector runs Telegram's commands through one route; HA actions keep the Telegram code
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the owner wanting to do
+  from Claude Duet everything the Telegram bot does (2026-12-19), facing
+  eleven command groups whose rules live in `chat_commands` and the
+  registry, we decided that **the connector sends each command to
+  `POST /commands/run`, which answers it through the same interception
+  path a Telegram turn takes** (`llm_proxy._answer_by_code`), with typed
+  tools for the common ones and `clawrange_command` for the rest. This
+  achieves one behaviour from either place (whole-message rules,
+  allowlists, replies), accepting that the connector now has write,
+  cancel and device tools, which TR-026 left out.
+- **How it works**:
+  - `POST /commands/run {text}` needs the bearer token, never calls an
+    LLM (text that is not a command returns `handled: false`), does not
+    take the heartbeat message, drops the reply's marker line and logs
+    with confirmation codes and `/ledger` hidden.
+  - Typed tools check their arguments first (ids as one word, entity ids
+    as `domain.name`, codes as 6 ASCII digits, one-line text that cannot
+    start another command), so each can only send the one command it
+    names. Tools that cancel work or change a device carry
+    `destructiveHint`, so clients ask the owner first.
+  - `home_action_request` is `/home do`: the one-time code still goes to
+    Telegram only, inside `telegram.private()`, and never into the tool
+    result or the alert log. `home_action_confirm` is `/home confirm`
+    with the code the owner reads there. Claude alone cannot run an HA
+    action, which keeps TR-018's out-of-band step.
+  - New: snooze and quiet mode, `POST /homelab/snooze` and
+    `/homelab/quiet`, stored in `homelab_state` (`mutes`). A snoozed HA
+    entity is not marked alerted and a snoozed Kuma monitor's status is
+    not recorded, so one still down when the snooze ends alerts on the
+    next pass and one that recovered stays silent. Quiet mode (at most 4
+    hours) mutes every entity and monitor that way and holds the watch's
+    other alerts (source health, census); those are not re-sent. Snoozes
+    last at most 7 days.
+- **Options weighed**:
+  - One typed tool per command over REST: the rules (`/task cancel` on a
+    finished task, `/sched run` by name, the HA allowlist) would be
+    copied into the connector and drift. Rejected.
+  - Send the confirmation code back in the tool result: one prompt
+    injection could then request and confirm in the same turn. Rejected.
+  - Uptime Kuma's own maintenance mode: Kuma has no REST API for it; it
+    needs its Socket.IO API with an admin login, a new credential and
+    dependency in workflows, and the watch reads only the public status
+    page (TR-020). Quiet mode covers ClawRange's alerts instead; Kuma's
+    own notifications are not changed.
+- **Changes TR-026**: deletes stay out as tools of their own, but
+  `/sched rm` and `/task cancel` are reachable (the first through
+  `clawrange_command`). Persona approval is still not exposed.
+- **Reversibility**: HIGH. Drop `controls.register` from
+  `connector/server.py`; the route answers nothing without a token.
+- **Evidence**: `connector/controls.py`, `workflows/llm_proxy.py`
+  (`run_command`), `workflows/homelab/service.py` (snooze, quiet),
+  `connector/tests/test_controls.py`, `workflows/tests/test_homelab_chat.py`,
+  `workflows/tests/test_homelab_findings.py`.
 
 ## TR-030: Claude reads ClawRange's alerts from a log; nothing pushes them
 
@@ -371,7 +430,8 @@ is not built.
   - The container starts only with a non-empty allowlist. The workflows
     token stays inside the Docker network.
   - Left out on purpose: deletes, homelab actions (TR-018), persona
-    approval, schedule edits and manual runs.
+    approval, schedule edits and manual runs. Changed by TR-031: the
+    Telegram commands, HA actions with their Telegram code included.
   - The login is checked before a token is issued and again on every
     request, so another GitHub account leaves nothing behind.
   - Registration needs no sign-in, so it stores nothing: every caller gets

@@ -198,8 +198,14 @@ async def run_watch(
         now = now or _utcnow()
         state, unreadable = _load_state_checked(brain_db)
         obs = await sources.observe(cfg, now)
-        new_state, alerts = findings.evaluate(state, obs, cfg.watch)
+        muted = active_mutes(brain_db, now)
+        new_state, alerts = findings.evaluate(state, obs, cfg.watch, muted)
         texts = [a.text for a in alerts]
+        suppressed = 0
+        if findings.MUTE_ALL in muted:
+            # Quiet mode: nothing goes out. Entities and monitors still down
+            # when it ends alert then (see findings.evaluate).
+            suppressed, texts = len(texts), []
         if unreadable:
             texts.insert(0, STATE_UNREADABLE_ALERT)
         queued = _outbox_lines(brain_db)
@@ -225,8 +231,146 @@ async def run_watch(
         "queued": len(queued),
         "delivered": delivered,
         "dropped": dropped,
+        "suppressed": suppressed,
         "errors": dict(obs.errors),
     }
+
+
+# ─── Snooze and quiet mode (TR-031) ─────────────────────────────────
+
+MUTES_KEY = "mutes"
+SNOOZE_MAX_MINUTES = 7 * 24 * 60
+QUIET_MAX_MINUTES = 4 * 60
+_ENTITY_RE = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+", re.ASCII)
+
+
+def _stored_mutes(brain_db, now: datetime) -> dict[str, Any]:
+    """The live mutes: ``targets`` (mute key -> {until, label}) and
+    ``quiet_until``. Expired and malformed entries are dropped."""
+    raw = _as_dict(brain_db.homelab_get(MUTES_KEY))
+    targets: dict[str, dict[str, str]] = {}
+    for key, entry in _as_dict(raw.get("targets")).items():
+        entry = _as_dict(entry)
+        until = _parse_until(entry.get("until"))
+        if until is not None and until > now:
+            targets[str(key)] = {
+                "until": until.isoformat(),
+                "label": str(entry.get("label") or key),
+            }
+    quiet = _parse_until(raw.get("quiet_until"))
+    return {
+        "targets": targets,
+        "quiet_until": quiet.isoformat() if quiet and quiet > now else None,
+    }
+
+
+def _parse_until(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def active_mutes(brain_db, now: datetime) -> frozenset[str]:
+    """What ``findings.evaluate`` should keep quiet on this pass."""
+    mutes = _stored_mutes(brain_db, now)
+    keys = set(mutes["targets"])
+    if mutes["quiet_until"]:
+        keys.add(findings.MUTE_ALL)
+    return frozenset(keys)
+
+
+def mutes_view(brain_db, now: datetime | None = None) -> dict[str, Any]:
+    now = now or _utcnow()
+    mutes = _stored_mutes(brain_db, now)
+    return {
+        "quiet_until": mutes["quiet_until"],
+        "snoozed": [
+            {"target": v["label"], "key": k, "until": v["until"]}
+            for k, v in sorted(mutes["targets"].items(), key=lambda kv: kv[1]["until"])
+        ],
+    }
+
+
+async def _resolve_target(cfg: HomelabConfig, target: str) -> tuple[str, str]:
+    """(mute key, label) for an HA entity id or a Kuma monitor name or id.
+
+    Raises ValueError with a reply-ready reason.
+    """
+    text = target.strip()
+    if _ENTITY_RE.fullmatch(text.lower()):
+        if "ha" not in cfg.configured:
+            raise ValueError("Home Assistant is not configured.")
+        return findings.mute_key("ha", text.lower()), text.lower()
+    if "kuma" not in cfg.configured:
+        raise ValueError(
+            "Give a Home Assistant entity id (like light.kitchen); "
+            "Uptime Kuma is not configured."
+        )
+    try:
+        monitors = await sources.fetch_kuma(cfg)
+    except UpstreamError as exc:
+        reason = safe_label(str(exc), 60)
+        raise ValueError(f"Could not read Uptime Kuma ({reason}).") from exc
+    folded = text.casefold()
+    hits = [m for m in monitors if m.id == text or m.name.casefold() == folded]
+    if not hits:
+        raise ValueError(
+            f"No Home Assistant entity id or Kuma monitor named {safe_label(text)}."
+        )
+    if len(hits) > 1:
+        raise ValueError(f"More than one Kuma monitor matches {safe_label(text)}.")
+    return findings.mute_key("kuma", hits[0].id), safe_label(hits[0].name)
+
+
+def _check_minutes(minutes: Any, most: int) -> int:
+    if not isinstance(minutes, int) or isinstance(minutes, bool):
+        raise ValueError("minutes must be a whole number")
+    if not 0 <= minutes <= most:
+        raise ValueError(f"minutes must be between 0 and {most}")
+    return minutes
+
+
+async def snooze(
+    brain_db,
+    cfg: HomelabConfig,
+    target: str,
+    minutes: int,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Keep one entity's or monitor's watch alerts quiet for ``minutes``;
+    0 ends the snooze. Raises ValueError with the reason."""
+    now = now or _utcnow()
+    minutes = _check_minutes(minutes, SNOOZE_MAX_MINUTES)
+    if not isinstance(target, str) or not target.strip() or len(target) > 200:
+        raise ValueError("target must be an entity id or a monitor name")
+    key, label = await _resolve_target(cfg, target)
+    async with _watch_lock:
+        mutes = _stored_mutes(brain_db, now)
+        if minutes:
+            until = now + timedelta(minutes=minutes)
+            mutes["targets"][key] = {"until": until.isoformat(), "label": label}
+        else:
+            mutes["targets"].pop(key, None)
+        brain_db.homelab_put(MUTES_KEY, mutes)
+    until_iso = mutes["targets"].get(key, {}).get("until")
+    return {"target": label, "key": key, "until": until_iso}
+
+
+async def quiet(brain_db, minutes: int, now: datetime | None = None) -> dict[str, Any]:
+    """Quiet mode: no watch alerts for ``minutes`` (a reboot); 0 ends it."""
+    now = now or _utcnow()
+    minutes = _check_minutes(minutes, QUIET_MAX_MINUTES)
+    async with _watch_lock:
+        mutes = _stored_mutes(brain_db, now)
+        mutes["quiet_until"] = (
+            (now + timedelta(minutes=minutes)).isoformat() if minutes else None
+        )
+        brain_db.homelab_put(MUTES_KEY, mutes)
+    return {"quiet_until": mutes["quiet_until"]}
 
 
 # ─── Health ─────────────────────────────────────────────────────────
