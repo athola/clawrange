@@ -64,7 +64,7 @@ def test_tools_call_workflows_with_token(monkeypatch):
         async with Client(server.create_server(None)) as c:
             names = {t.name for t in await c.list_tools()}
             assert "task_create" in names and "brain_search" in names
-            assert not any("delete" in n or "confirm" in n for n in names)
+            assert not any("delete" in n for n in names)
             await c.call_tool("brain_search", {"q": "patio"})
             await c.call_tool("task_create", {"description": "check sealer"})
 

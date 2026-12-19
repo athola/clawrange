@@ -31,6 +31,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
+import security_tools
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.oauth_proxy.models import ProxyDCRClient
@@ -721,6 +722,12 @@ def create_server(
         async def homelab_status() -> Any:
             """Live homelab summary (Home Assistant, Uptime Kuma, router census)."""
             return await _call("GET", "/homelab/status")
+
+        # Late-bound so tests that patch server._call reach these tools too.
+        async def _late_call(*args: Any, **kw: Any) -> Any:
+            return await _call(*args, **kw)
+
+        security_tools.register(mcp, _late_call)
 
     if "crm" in enabled:
 

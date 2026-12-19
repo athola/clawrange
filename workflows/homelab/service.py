@@ -12,13 +12,14 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import telegram
 from errors import UpstreamError
 
-from . import findings, sources, todo
+from . import findings, security, sources, todo
 from .actions import PendingActions, authorize
 from .config import HomelabConfig
 from .models import SOURCES, Observation, WatchState
@@ -85,6 +86,21 @@ async def _send(notify: Notify, text: str) -> bool:
 
 
 # ─── State ──────────────────────────────────────────────────────────
+
+
+def effective_config(brain_db, cfg: HomelabConfig) -> HomelabConfig:
+    """``cfg`` with the monitoring overrides stored under ``settings``.
+
+    Overrides only add to the profile's lists or move a threshold inside
+    fixed bounds (``security.apply_overrides``); they change through a
+    confirmed proposal only (``security_service``).
+    """
+    if brain_db is None:
+        return cfg
+    stored = brain_db.homelab_get("settings")
+    if not stored:
+        return cfg
+    return replace(cfg, watch=security.apply_overrides(cfg.watch, stored))
 
 
 def load_state(brain_db) -> WatchState:
@@ -195,6 +211,7 @@ async def run_watch(
     if not cfg.configured:
         return {"status": "disabled"}
     async with _watch_lock:
+        cfg = effective_config(brain_db, cfg)
         now = now or _utcnow()
         state, unreadable = _load_state_checked(brain_db)
         obs = await sources.observe(cfg, now)
@@ -258,6 +275,7 @@ def health(
     three intervals) and a census file that has gone stale.
     """
     now = now or _utcnow()
+    cfg = effective_config(brain_db, cfg)
     rec = brain_db.homelab_get("health") or {}
     recorded = _as_dict(rec.get("sources"))
     out: dict[str, Any] = {}

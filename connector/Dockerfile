@@ -4,7 +4,7 @@ WORKDIR /app
 COPY requirements.txt .
 # Every package, indirect ones included, is pinned and hashed (make connector-lock).
 RUN pip install --no-cache-dir -q --require-hashes --no-deps -r requirements.txt
-COPY server.py .
+COPY server.py security_tools.py ./
 
 # OAuth client registrations and tokens (encrypted at rest) live here.
 ENV FASTMCP_HOME=/data

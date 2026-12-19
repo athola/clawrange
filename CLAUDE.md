@@ -133,6 +133,10 @@ Tailscale and Caddy gateway.
     `[homelab]`, which the proxy strips from forwarded history. HA actions
     are an empty-by-default allowlist with hard-denied domains and a
     Telegram-only confirmation code. See `docs/homelab-guide.md`
+  - `homelab/security.py` (pure) and `homelab/security_service.py`: the
+    security summary, the RouterOS hardening plan (text only, never run)
+    and monitoring overrides in `homelab_state` key `settings`, changed only
+    by a proposal confirmed with a Telegram code (TR-032)
   - `homelab_api.py`: `/homelab/*` and `/healthz/homelab` (mounted only
     when the profile defines `homelab`)
   - `ledger/`: income ledger (TR-022). Pure core (`models`: amounts in
@@ -384,6 +388,11 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 
 **Homelab watch (mounted only when the profile defines `homelab`)**
 - `GET  /homelab/status`: live observation summary per source
+- `GET  /homelab/security` (`?new_days=` 1 to 90), `GET /homelab/security/plan`:
+  security summary and hardening plan
+- `GET  /homelab/settings`, `POST /homelab/settings/propose`
+  `{kind, op?, name?, value?, dry_run=true}`, `POST /homelab/settings/confirm`
+  `{code}`: monitoring overrides (400 bad change, 403 bad code, 409 stale)
 - `POST /homelab/watch`: run the watch now (same as the `homelab_watch`
   schedule, every 5 min)
 - `GET  /healthz/homelab`: public; per source `configured`, `ok` (null when
