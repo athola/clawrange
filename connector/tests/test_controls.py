@@ -95,6 +95,7 @@ def test_each_tool_sends_its_one_command(sent, tool, args, command):
         ("todo_add", {"items": "milk\neggs"}),
         ("todo_add", {"items": "/task do something"}),
         ("clawrange_command", {"text": "please cancel everything"}),
+        ("clawrange_command", {"text": "   "}),
     ],
 )
 def test_bad_arguments_send_nothing(sent, tool, args):

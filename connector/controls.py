@@ -62,7 +62,7 @@ def _one_line(value: str, what: str, *, allow_empty: bool = False) -> str:
         raise ToolError(f"{what} is empty")
     if len(text) > _LINE_MAX or any(ch in text for ch in "\r\n\x85\u2028\u2029"):
         raise ToolError(f"{what} must be one line of at most {_LINE_MAX} characters")
-    if text[:1] in "/!":
+    if text.startswith(("/", "!")):
         raise ToolError(f"{what} must not start with / or !")
     return text
 
@@ -111,7 +111,7 @@ def register(mcp: FastMCP, call: Call, enabled: set[str]) -> None:
         nothing goes to an LLM.
         """
         text = text.strip()
-        if text.lower() not in ("help", "status") and text[:1] not in "/!":
+        if text.lower() not in ("help", "status") and not text.startswith(("/", "!")):
             raise ToolError("A command starts with / (see command_help)")
         return await command(text)
 
