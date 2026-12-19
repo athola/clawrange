@@ -81,24 +81,36 @@ def evaluate(
 ) -> tuple[WatchState, list[Alert]]:
     """Return the next state and the alerts this observation produces.
 
-    A muted HA entity is never marked alerted and a muted Kuma monitor's
-    status is not recorded, so one still down when its mute ends alerts on
-    the next pass, and one that recovered in the meantime says nothing.
+    Muting never loses an alert, it only puts it off. A muted HA entity is
+    never marked alerted and a muted Kuma monitor's *down* status is not
+    recorded, so one still down when its mute ends alerts on the next pass,
+    and one that recovered in the meantime says nothing. Under ``MUTE_ALL``
+    (quiet mode) source health and the census are held the same way: a
+    failure is counted but not announced, a recovery of an announced outage
+    waits, and the census baseline is left untouched, so whatever is still
+    true when quiet mode ends alerts then.
     """
     new = copy.deepcopy(state)
     alerts: list[Alert] = []
+    quiet = MUTE_ALL in muted
     for source in SOURCES:
         if source not in obs.configured:
             continue
         if getattr(obs, source) is None:
-            _source_failed(new, source, cfg, alerts, obs.errors.get(source, ""))
+            if quiet:
+                new.failures[source] = new.failures.get(source, 0) + 1
+            else:
+                _source_failed(new, source, cfg, alerts, obs.errors.get(source, ""))
             continue
-        _source_ok(new, source, alerts)
+        if not quiet:
+            _source_ok(new, source, alerts)
+        elif source not in new.down_alerted:
+            new.failures.pop(source, None)  # _source_ok, minus its alert
         if source == "ha":
             _ha(new, obs, cfg, alerts, muted)
         elif source == "kuma":
             _kuma(new, obs, cfg, alerts, muted)
-        else:
+        elif not quiet:
             _census(new, obs, cfg, alerts)
     return new, alerts
 
@@ -235,7 +247,11 @@ def _kuma(
         if mon.status not in (0, 1):  # pending, maintenance, unknown: ignore
             continue
         if not first and _is_muted(muted, "kuma", mon.id):
-            continue  # keep the last unmuted status: compared once unmuted
+            # Down is not recorded, so it is compared once unmuted; up is
+            # recorded silently, so a recovery during the mute says nothing.
+            if mon.status == 1:
+                st.kuma_status[mon.id] = 1
+            continue
         # A monitor first seen after the baseline is assumed to have been up.
         prev = st.kuma_status.get(mon.id, 1)
         st.kuma_status[mon.id] = mon.status

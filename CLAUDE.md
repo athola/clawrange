@@ -165,8 +165,9 @@ Tailscale and Caddy gateway.
   `CONNECTOR_ALLOWED_GITHUB_LOGINS` on every request. It calls workflows
   with the proxy token. `controls.py` mirrors the Telegram chat commands
   through `POST /commands/run` (TR-031): HA actions still need the code
-  that only reaches Telegram, and persona approval is not exposed. `alerts_recent` shows what went to
-  Telegram (connectors cannot push, TR-030); `stack_status` carries the
+  that only reaches Telegram, and persona approval is not exposed.
+  `alerts_recent` shows what went to Telegram (connectors cannot push,
+  TR-030); `stack_status` carries the
   last day's alerts and a week's undelivered count too. See
   `docs/claude-connector.md`
 - `flasharb/`: Foundry project for a flash-loan arbitrage contract. Internal
@@ -387,6 +388,11 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET  /homelab/status`: live observation summary per source
 - `POST /homelab/watch`: run the watch now (same as the `homelab_watch`
   schedule, every 5 min)
+- `GET  /homelab/mutes`, `POST /homelab/snooze {target, minutes}`,
+  `POST /homelab/quiet {minutes}` (TR-031): snooze one HA entity or Kuma
+  monitor (up to 7 days, 20 at once; `ha:`/`kuma:` prefixes) or every
+  watch alert (up to 4 hours from the start); 0 ends either. Alerts are
+  put off, never lost. 409 when no source is configured
 - `GET  /healthz/homelab`: public; per source `configured`, `ok` (null when
   unconfigured), `last_success`, `failures`; error text only with the
   bearer token; never URLs. `degraded` when a source fails or the last
@@ -413,6 +419,13 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   sleeve to its newest completed weekly bar. Silent on success; at most
   one Telegram line a day on failure. `TIINGO_API_KEY` unset means the
   ETF sleeve reports `not configured` and the crypto sleeve still runs.
+
+**Chat commands for the connector (TR-031)**
+- `POST /commands/run {text}` (text up to 8000 characters): answers one
+  chat command through the same path a Telegram turn takes and returns
+  `{handled, reply}` with the reply's marker line dropped. Text that is
+  not a command returns `handled: false` and never reaches an LLM; the
+  heartbeat is not a command here. Bearer only
 
 **Alert log (TR-030)**
 - `GET /alerts?hours=24&limit=20&source=`: messages workflows sent to

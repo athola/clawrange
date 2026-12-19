@@ -13,7 +13,7 @@ import telegram
 import tenant_profile
 from app import create_app, init_profile
 from homelab import service, sources
-from homelab.models import Census, Device, Monitor, Observation
+from homelab.models import Census, Device, EntityState, Monitor, Observation
 from tenant_profile import Profile
 
 TOKEN = "homelab-api-token"
@@ -346,8 +346,16 @@ def mute_api(brain_db, monkeypatch, tmp_path):
     async def observe(cfg, now, **kw):
         return Observation(now=NOW, configured=frozenset({"kuma"}), kuma=MONITORS)
 
+    async def ha_states(cfg, **kw):
+        return (EntityState("sensor.door", "unavailable", "Door"),)
+
+    async def monitors(cfg, **kw):
+        return MONITORS
+
     monkeypatch.setattr(telegram, "notify", sink)
     monkeypatch.setattr(sources, "observe", observe)
+    monkeypatch.setattr(sources, "fetch_ha_states", ha_states)
+    monkeypatch.setattr(sources, "fetch_kuma", monitors)
     client = TestClient(app)
     client.sent = sent
     return client
@@ -369,11 +377,7 @@ def test_snooze_an_entity_then_list_and_end_it(mute_api):
     assert mute_api.get("/homelab/mutes", headers=AUTH).json()["snoozed"] == []
 
 
-def test_snooze_a_kuma_monitor_by_name(mute_api, monkeypatch):
-    async def monitors(cfg, **kw):
-        return MONITORS
-
-    monkeypatch.setattr(sources, "fetch_kuma", monitors)
+def test_snooze_a_kuma_monitor_by_name(mute_api):
     resp = mute_api.post(
         "/homelab/snooze", json={"target": "nas", "minutes": 30}, headers=AUTH
     )
@@ -390,11 +394,7 @@ def test_snooze_a_kuma_monitor_by_name(mute_api, monkeypatch):
         {"target": "", "minutes": 30},
     ],
 )
-def test_bad_snooze_is_a_400(mute_api, monkeypatch, body):
-    async def monitors(cfg, **kw):
-        return MONITORS
-
-    monkeypatch.setattr(sources, "fetch_kuma", monitors)
+def test_bad_snooze_is_a_400(mute_api, body):
     resp = mute_api.post("/homelab/snooze", json=body, headers=AUTH)
     assert resp.status_code == 400
 
@@ -423,3 +423,22 @@ def test_quiet_mode_holds_watch_alerts_until_it_ends(mute_api, monkeypatch):
 def test_mute_routes_need_the_token(mute_api):
     assert mute_api.get("/homelab/mutes").status_code == 401
     assert mute_api.post("/homelab/quiet", json={"minutes": 5}).status_code == 401
+
+
+def test_mute_routes_want_a_json_object(mute_api):
+    for path in ("/homelab/snooze", "/homelab/quiet"):
+        assert mute_api.post(path, json=[1], headers=AUTH).status_code == 400
+
+
+def test_mute_routes_need_a_configured_homelab(brain_db, monkeypatch, tmp_path):
+    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    app = create_app(brain_db=brain_db)
+    init_profile(
+        app,
+        brain_db,
+        profile=Profile(name="t", raw={"homelab": {}}),
+        soul_path=str(tmp_path / "soul.md"),
+    )
+    client = TestClient(app)
+    resp = client.post("/homelab/quiet", json={"minutes": 5}, headers=AUTH)
+    assert resp.status_code == 409

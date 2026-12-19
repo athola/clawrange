@@ -1827,15 +1827,19 @@ _REPLY_MARKERS = frozenset(
 COMMAND_TEXT_MAX = 8000
 
 
-def _log_command(text: str, where: str) -> None:
-    """Log a command with confirmation codes and /ledger details hidden."""
+def _log_command(text: str, where: str, suffix: str = "") -> None:
+    """Log a message with confirmation codes and /ledger details hidden.
+
+    The one redaction both routes use, so a new secret pattern is hidden
+    everywhere at once.
+    """
     shown = _CONFIRM_CODE_RE.sub(r"\1******", text.lower().strip()[:200])
     if (
         _LEDGER_MENTION_RE.search(text)
         or chat_commands._extract_ledger_command(text) is not None
     ):
         shown = "/ledger <redacted>"  # money and client aliases stay out of logs
-    print(f"[PROXY] {where}: {shown!r}", flush=True)
+    print(f"[PROXY] {where}: {shown!r}{suffix}", flush=True)
 
 
 @router.post("/commands/run")
@@ -1845,10 +1849,12 @@ async def run_command(
 ):
     """Run one chat command exactly as a Telegram message would (TR-031).
 
-    For the Claude connector, which has no Telegram chat. Never calls an
-    LLM: text that is not a command comes back ``handled: false``. The
-    heartbeat message is not a command here. ``/home do`` still sends its
-    confirmation code to Telegram only, never into this reply.
+    For the Claude connector, which has no Telegram chat. Text that is not a
+    command never reaches an LLM and comes back ``handled: false``; a
+    command that uses one itself (``/scan web``, ``/persona reflect``, a
+    schedule run) still does. The heartbeat message is not a command here.
+    ``/home do`` still sends its confirmation code to Telegram only, never
+    into this reply.
     """
     if not auth.bearer_ok(authorization, PROXY_AUTH_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -1895,14 +1901,7 @@ async def chat_completions(
 
     # Intercept status commands before they hit the LLM
     last_user_msg = _get_last_user_message(messages)
-    msg_lower = last_user_msg.lower().strip()
-    shown = _CONFIRM_CODE_RE.sub(r"\1******", msg_lower[:200])
-    if (
-        _LEDGER_MENTION_RE.search(last_user_msg)
-        or chat_commands._extract_ledger_command(last_user_msg) is not None
-    ):
-        shown = "/ledger <redacted>"  # money and client aliases stay out of logs
-    print(f"[PROXY] extracted msg: {shown!r} stream={is_stream}", flush=True)
+    _log_command(last_user_msg, "extracted msg", f" stream={is_stream}")
 
     # Chat commands and the heartbeat are answered by code, never an LLM.
     answered = await _answer_by_code(

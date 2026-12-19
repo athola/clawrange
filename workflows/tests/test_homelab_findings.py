@@ -802,3 +802,69 @@ def test_quiet_mode_reboot_that_recovers_sends_nothing():
     state, _ = evaluate(state, up, CFG, frozenset({MUTE_ALL}))
     _, alerts = evaluate(state, up, CFG)
     assert alerts == []
+
+
+def test_snoozed_kuma_monitor_that_recovers_stays_silent_after():
+    state, _ = run(WatchState(), baseline_obs())
+    down = obs(at(minutes=5), kuma=(Monitor("1", "Router", 0),), configured={"kuma"})
+    up = obs(at(minutes=9), kuma=(Monitor("1", "Router", 1),), configured={"kuma"})
+    state, alerts = evaluate(state, down, CFG)
+    assert [a.key for a in alerts] == ["kuma:down:1"]
+    muted = frozenset({mute_key("kuma", "1")})
+    state, alerts = evaluate(state, up, CFG, muted)
+    assert alerts == []
+    _, alerts = evaluate(state, up, CFG)  # the snooze ended
+    assert alerts == []
+
+
+def test_kuma_baseline_is_learned_even_when_muted():
+    first = obs(kuma=(Monitor("1", "Router", 0),), configured={"kuma"})
+    state, _ = evaluate(WatchState(), first, CFG, frozenset({MUTE_ALL}))
+    assert state.kuma_status == {"1": 0}
+    _, alerts = evaluate(state, first, CFG)
+    assert alerts == []
+
+
+def test_quiet_mode_holds_a_source_outage_until_it_ends():
+    state, _ = run(WatchState(), baseline_obs())
+    quiet = frozenset({MUTE_ALL})
+    for n in range(4):
+        state, alerts = evaluate(state, failed("kuma"), CFG, quiet)
+        assert alerts == []
+    assert "kuma" not in state.down_alerted
+    state, alerts = evaluate(state, failed("kuma"), CFG)  # still down after
+    assert [a.key for a in alerts] == ["kuma:down"]
+    _, alerts = evaluate(state, obs(kuma=(Monitor("1", "Router", 1),)), CFG)
+    assert "kuma:recovered" in [a.key for a in alerts]
+
+
+def test_quiet_mode_outage_that_recovers_sends_no_recovery():
+    state, _ = run(WatchState(), baseline_obs())
+    quiet = frozenset({MUTE_ALL})
+    for _ in range(4):
+        state, _ = evaluate(state, failed("kuma"), CFG, quiet)
+    up = obs(kuma=(Monitor("1", "Router", 1),), configured={"kuma"})
+    state, _ = evaluate(state, up, CFG, quiet)
+    _, alerts = evaluate(state, up, CFG)
+    assert alerts == []
+
+
+def test_quiet_mode_keeps_an_announced_recovery_for_after():
+    state, _ = run(WatchState(), baseline_obs())
+    for _ in range(3):
+        state, _ = evaluate(state, failed("kuma"), CFG)
+    assert "kuma" in state.down_alerted
+    up = obs(kuma=(Monitor("1", "Router", 1),), configured={"kuma"})
+    state, alerts = evaluate(state, up, CFG, frozenset({MUTE_ALL}))
+    assert alerts == []
+    _, alerts = evaluate(state, up, CFG)
+    assert [a.key for a in alerts] == ["kuma:recovered"]
+
+
+def test_quiet_mode_leaves_the_census_for_after():
+    state, _ = run(WatchState(), baseline_obs())
+    later = obs(at(minutes=5), cen=census([dev(1), dev(2)], k=[kev(1)]))
+    state, alerts = evaluate(state, later, CFG, frozenset({MUTE_ALL}))
+    assert alerts == []
+    _, alerts = evaluate(state, later, CFG)
+    assert any(a.key.startswith("census:new") for a in alerts)

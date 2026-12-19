@@ -96,6 +96,16 @@ def test_each_tool_sends_its_one_command(sent, tool, args, command):
         ("todo_add", {"items": "/task do something"}),
         ("clawrange_command", {"text": "please cancel everything"}),
         ("clawrange_command", {"text": "   "}),
+        ("clawrange_command", {"text": "/sched list\n/task cancel ab12cd34"}),
+        ("clawrange_command", {"text": "/sched list\r/task cancel ab12cd34"}),
+        ("clawrange_command", {"text": "/sched list\u2028/task cancel x"}),
+        ("todo_add", {"items": "milk\reggs"}),
+        ("todo_add", {"items": "milk\u2028eggs"}),
+        ("todo_add", {"items": "x" * 501}),
+        ("home", {"search": "confirm 123456"}),
+        ("home", {"search": "CONFIRM 123456"}),
+        ("homelab_snooze", {"target": "router", "minutes": 7 * 24 * 60 + 1}),
+        ("homelab_quiet", {"minutes": 241}),
     ],
 )
 def test_bad_arguments_send_nothing(sent, tool, args):
@@ -162,7 +172,29 @@ def test_destructive_tools_are_marked(sent):
             return {t.name: t.annotations for t in await c.list_tools()}
 
     ann = asyncio.run(annotations())
-    for name in ("task_cancel", "home_action_confirm", "clawrange_command"):
-        assert ann[name].destructiveHint is True
+    destructive = (
+        "task_cancel",
+        "home_action_confirm",
+        "clawrange_command",
+        "schedule_pause",
+        "homelab_snooze",
+        "homelab_quiet",
+    )
+    for name in destructive:
+        assert ann[name].destructiveHint is True, name
     for name in ("home", "network_status", "command_help", "homelab_mutes"):
-        assert ann[name].readOnlyHint is True
+        assert ann[name].readOnlyHint is True, name
+    for name in ("home_action_request", "schedule_run"):
+        assert ann[name].readOnlyHint is False and ann[name].openWorldHint, name
+    for name in ("task_set_priority", "todo_add", "schedule_resume"):
+        assert ann[name].readOnlyHint is False, name
+        assert ann[name].destructiveHint is False, name
+
+
+def test_telegram_escapes_are_removed_from_replies(monkeypatch):
+    async def fake_call(method, path, **kw):
+        return {"handled": True, "reply": "Done: light.turn\\_on on light.kitchen\\."}
+
+    monkeypatch.setattr(server, "_call", fake_call)
+    result = run("home_action_confirm", {"code": "123456"})
+    assert result.content[0].text == "Done: light.turn_on on light.kitchen."

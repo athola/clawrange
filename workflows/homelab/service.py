@@ -240,13 +240,19 @@ async def run_watch(
 
 MUTES_KEY = "mutes"
 SNOOZE_MAX_MINUTES = 7 * 24 * 60
+SNOOZE_MAX_TARGETS = 20
 QUIET_MAX_MINUTES = 4 * 60
+TARGET_MAX_CHARS = 200
 _ENTITY_RE = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+", re.ASCII)
+# Mutes are one row that run_watch only reads, so they need no watch pass
+# to finish first: their own lock keeps two writers apart.
+_mutes_lock = asyncio.Lock()
 
 
 def _stored_mutes(brain_db, now: datetime) -> dict[str, Any]:
-    """The live mutes: ``targets`` (mute key -> {until, label}) and
-    ``quiet_until``. Expired and malformed entries are dropped."""
+    """The live mutes: ``targets`` (mute key -> {until, label}),
+    ``quiet_until`` and ``quiet_since``. Expired and malformed entries are
+    dropped."""
     raw = _as_dict(brain_db.homelab_get(MUTES_KEY))
     targets: dict[str, dict[str, str]] = {}
     for key, entry in _as_dict(raw.get("targets")).items():
@@ -258,9 +264,12 @@ def _stored_mutes(brain_db, now: datetime) -> dict[str, Any]:
                 "label": str(entry.get("label") or key),
             }
     quiet = _parse_until(raw.get("quiet_until"))
+    since = _parse_until(raw.get("quiet_since"))
+    on = quiet is not None and quiet > now
     return {
         "targets": targets,
-        "quiet_until": quiet.isoformat() if quiet and quiet > now else None,
+        "quiet_until": quiet.isoformat() if on and quiet else None,
+        "quiet_since": (since or now).isoformat() if on else None,
     }
 
 
@@ -295,35 +304,75 @@ def mutes_view(brain_db, now: datetime | None = None) -> dict[str, Any]:
     }
 
 
-async def _resolve_target(cfg: HomelabConfig, target: str) -> tuple[str, str]:
-    """(mute key, label) for an HA entity id or a Kuma monitor name or id.
+async def _ha_entity(cfg: HomelabConfig, brain_db, entity_id: str) -> str:
+    """The mute key for an entity Home Assistant really has.
 
-    Raises ValueError with a reply-ready reason.
+    A typo must not look snoozed while the real entity keeps alerting. When
+    Home Assistant cannot be read, only an entity the watch already holds as
+    unavailable is accepted: those are the ones that can alert.
     """
-    text = target.strip()
-    if _ENTITY_RE.fullmatch(text.lower()):
-        if "ha" not in cfg.configured:
-            raise ValueError("Home Assistant is not configured.")
-        return findings.mute_key("ha", text.lower()), text.lower()
+    if "ha" not in cfg.configured:
+        raise ValueError("Home Assistant is not configured.")
+    try:
+        known = {e.entity_id for e in await sources.fetch_ha_states(cfg)}
+    except UpstreamError:
+        known = set(load_state(brain_db).ha_unavailable_since)
+    if entity_id not in known:
+        raise ValueError(f"Home Assistant has no entity {safe_label(entity_id)}.")
+    return findings.mute_key("ha", entity_id)
+
+
+async def _kuma_monitor(
+    cfg: HomelabConfig, brain_db, text: str, *, required: bool
+) -> tuple[str, str] | None:
+    """(mute key, label) for a Kuma monitor named or numbered ``text``.
+
+    None when nothing matches and ``required`` is false. While Kuma cannot
+    be read, a monitor id the watch has seen still resolves.
+    """
     if "kuma" not in cfg.configured:
-        raise ValueError(
-            "Give a Home Assistant entity id (like light.kitchen); "
-            "Uptime Kuma is not configured."
-        )
+        if required:
+            raise ValueError("Uptime Kuma is not configured.")
+        return None
     try:
         monitors = await sources.fetch_kuma(cfg)
     except UpstreamError as exc:
+        if text in load_state(brain_db).kuma_status:
+            return findings.mute_key("kuma", text), f"monitor {safe_label(text)}"
+        if not required:
+            return None
         reason = safe_label(str(exc), 60)
-        raise ValueError(f"Could not read Uptime Kuma ({reason}).") from exc
+        raise ValueError(f"Could not read Uptime Kuma ({reason}); use an id.") from exc
     folded = text.casefold()
     hits = [m for m in monitors if m.id == text or m.name.casefold() == folded]
-    if not hits:
-        raise ValueError(
-            f"No Home Assistant entity id or Kuma monitor named {safe_label(text)}."
-        )
     if len(hits) > 1:
         raise ValueError(f"More than one Kuma monitor matches {safe_label(text)}.")
-    return findings.mute_key("kuma", hits[0].id), safe_label(hits[0].name)
+    if hits:
+        return findings.mute_key("kuma", hits[0].id), safe_label(hits[0].name)
+    if required:
+        raise ValueError(f"Uptime Kuma has no monitor {safe_label(text)}.")
+    return None
+
+
+async def _resolve_target(cfg: HomelabConfig, brain_db, target: str) -> tuple[str, str]:
+    """(mute key, label) for ``ha:<entity>``, ``kuma:<name or id>``, or a
+    bare Kuma monitor name or HA entity id, Kuma names first (a monitor may
+    be named like ``nas.local``). Raises ValueError with a reply-ready reason.
+    """
+    text = target.strip()
+    kind, sep, rest = text.partition(":")
+    if sep and kind.lower() == "ha":
+        entity = rest.strip().lower()
+        return await _ha_entity(cfg, brain_db, entity), entity
+    if sep and kind.lower() == "kuma":
+        hit = await _kuma_monitor(cfg, brain_db, rest.strip(), required=True)
+        assert hit is not None
+        return hit
+    looks_ha = bool(_ENTITY_RE.fullmatch(text.lower()))
+    hit = await _kuma_monitor(cfg, brain_db, text, required=not looks_ha)
+    if hit is not None:
+        return hit
+    return await _ha_entity(cfg, brain_db, text.lower()), text.lower()
 
 
 def _check_minutes(minutes: Any, most: int) -> int:
@@ -346,12 +395,17 @@ async def snooze(
     are checked here. Raises ValueError with the reason."""
     now = now or _utcnow()
     minutes = _check_minutes(minutes, SNOOZE_MAX_MINUTES)
-    if not isinstance(target, str) or not target.strip() or len(target) > 200:
+    if not isinstance(target, str) or not target.strip():
         raise ValueError("target must be an entity id or a monitor name")
-    key, label = await _resolve_target(cfg, target)
-    async with _watch_lock:
+    if len(target) > TARGET_MAX_CHARS:
+        raise ValueError(f"target is longer than {TARGET_MAX_CHARS} characters")
+    key, label = await _resolve_target(cfg, brain_db, target)
+    async with _mutes_lock:
         mutes = _stored_mutes(brain_db, now)
         if minutes:
+            full = len(mutes["targets"]) >= SNOOZE_MAX_TARGETS
+            if key not in mutes["targets"] and full:
+                raise ValueError(f"{SNOOZE_MAX_TARGETS} snoozes already; end one.")
             until = now + timedelta(minutes=minutes)
             mutes["targets"][key] = {"until": until.isoformat(), "label": label}
         else:
@@ -362,14 +416,27 @@ async def snooze(
 
 
 async def quiet(brain_db, minutes: Any, now: datetime | None = None) -> dict[str, Any]:
-    """Quiet mode: no watch alerts for ``minutes`` (a reboot); 0 ends it."""
+    """Quiet mode: no new watch alerts for ``minutes`` (a reboot); 0 ends
+    it. It may be extended, but never past QUIET_MAX_MINUTES from when it
+    started, so a repeated request cannot keep the watch silent."""
     now = now or _utcnow()
     minutes = _check_minutes(minutes, QUIET_MAX_MINUTES)
-    async with _watch_lock:
+    async with _mutes_lock:
         mutes = _stored_mutes(brain_db, now)
-        mutes["quiet_until"] = (
-            (now + timedelta(minutes=minutes)).isoformat() if minutes else None
-        )
+        if not minutes:
+            mutes["quiet_until"] = mutes["quiet_since"] = None
+        else:
+            since = _parse_until(mutes["quiet_since"]) or now
+            until = now + timedelta(minutes=minutes)
+            limit = since + timedelta(minutes=QUIET_MAX_MINUTES)
+            if until > limit:
+                raise ValueError(
+                    f"Quiet mode can last {QUIET_MAX_MINUTES} minutes from when "
+                    f"it started ({since.isoformat()}); end it first to start "
+                    "a new one."
+                )
+            mutes["quiet_until"] = until.isoformat()
+            mutes["quiet_since"] = since.isoformat()
         brain_db.homelab_put(MUTES_KEY, mutes)
     return {"quiet_until": mutes["quiet_until"]}
 

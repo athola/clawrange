@@ -1024,3 +1024,14 @@ def test_commands_run_masks_the_confirm_code_in_the_log(rig, capsys):
     _run(rig, "/home confirm 123456")
     out = capsys.readouterr().out
     assert "123456" not in out and "******" in out
+
+
+def test_commands_run_keeps_a_first_line_that_is_not_a_marker(rig):
+    reply = _run(rig, "help").json()["reply"]
+    assert reply.startswith("ClawRange Command Reference\n")
+
+
+def test_chat_log_still_masks_the_confirm_code(rig, capsys):
+    rig.chat("!home confirm 654321")
+    out = capsys.readouterr().out
+    assert "654321" not in out and "extracted msg" in out and "stream=" in out

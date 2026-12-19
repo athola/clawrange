@@ -32,36 +32,50 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 
 These send one Telegram chat command to `POST /commands/run`, the path a
 Telegram message takes, so they behave as the command does there
-(`connector/controls.py`).
+(`connector/controls.py`). Text that is not a command never reaches an
+LLM; a command that uses one itself (`/scan web`, `/persona reflect`, a
+schedule run) still does, as it would from Telegram.
 
 | Tool | Command | Kind |
 |------|---------|------|
 | `command_help` | `help` | read |
-| `clawrange_command` | any command, typed as in Telegram (ledger, persona, `/sched add`/`rm`, `/scan`, `/projects`, `/marketing`) | can remove things, asks first |
+| `clawrange_command` | any one-line command, typed as in Telegram (persona, `/sched add`/`rm`, `/scan`, `/projects`, `/marketing`) | can remove things, asks first |
 | `task_recent` | `/task tail` | read |
 | `task_set_priority` | `/task priority <id> <1-5>` | write |
 | `task_cancel` | `/task cancel <id>` | cancels, asks first |
 | `schedule_run` | `/sched run <id or name>` | write, reaches Telegram |
-| `schedule_pause`, `schedule_resume` | `/sched pause|resume <id or name>` | write |
+| `schedule_pause` | `/sched pause <id or name>` | silences a schedule, asks first |
+| `schedule_resume` | `/sched resume <id or name>` | write |
 | `home` | `/home [search]` (profile has `homelab`) | read |
 | `network_status` | `/net` (homelab) | read |
 | `home_action_request` | `/home do <service> <entity>`: the code goes to Telegram (homelab) | write |
 | `home_action_confirm` | `/home confirm <code>` with the code from Telegram (homelab) | changes a device, asks first |
 | `todo_show`, `todo_add` | `/todo`, `/shop` (homelab) | read, write |
 | `homelab_mutes` | `GET /homelab/mutes` (homelab) | read |
-| `homelab_snooze` | `POST /homelab/snooze` (homelab) | write |
-| `homelab_quiet` | `POST /homelab/quiet` (homelab) | write |
+| `homelab_snooze` | `POST /homelab/snooze` (homelab) | silences alerts, asks first |
+| `homelab_quiet` | `POST /homelab/quiet` (homelab) | silences alerts, asks first |
 
 A Home Assistant action takes two steps, as in Telegram: Claude asks for
 it, ClawRange sends the code to Telegram, you read the code to Claude and
-it confirms. The code never reaches Claude any other way.
+it confirms. The code never reaches Claude any other way. A code you did
+not ask for means: do not read it out.
 
 Snooze keeps the watch's alerts for one HA entity or Kuma monitor quiet
-for up to 7 days; if it is still down when the snooze ends, it alerts
-then. Quiet mode (up to 4 hours, for a reboot) holds every watch alert the
-same way. Neither changes Home Assistant or Uptime Kuma: Kuma's own
+for up to 7 days (20 at once). If it is still down when the snooze ends,
+it alerts then; if it recovered, nothing is sent. A target must exist: an
+entity Home Assistant lists or a Kuma monitor by name or id (`ha:` and
+`kuma:` prefixes pick one). Quiet mode (up to 4 hours from when it
+started, for a reboot) treats every entity and monitor that way, and also
+holds the watch's other alerts: an unreachable source or a new device
+still true when it ends alerts then. Outbox lines queued before it still
+go out. Neither changes Home Assistant or Uptime Kuma: Kuma's own
 maintenance mode needs its admin login over Socket.IO, which ClawRange
 does not hold.
+
+After an upgrade, update workflows before the connector, or
+`/commands/run` answers 404. Then remove and re-add the connector in
+Claude (a plain reconnect kept the old tool list, TR-030) and check that
+`command_help` is listed.
 
 `homelab_status` and `crm_query` are offered only when the active profile
 turns them on. At startup the connector asks workflows for `/healthz/homelab`
