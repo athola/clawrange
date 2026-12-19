@@ -27,6 +27,12 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `alerts_recent` | `GET /alerts` (what went to Telegram; texts shortened unless `full`, at most 20 alerts with `full`) | read |
 | `homelab_status` | `GET /homelab/status` (profile has `homelab`) | read |
 | `crm_query` | `POST /crm/query` (profile has `crm`) | read |
+| `security_status` | `GET /homelab/security` (profile has `homelab`): overall verdict, findings, new devices since the baseline, management ports against the baseline, RouterOS version, MikroTik KEV entries to check, pending HA updates, Kuma monitors down | read |
+| `security_alerts` | `GET /alerts?source=homelab_watch`, texts flattened and cut to 500 characters | read |
+| `hardening_plan` | `GET /homelab/security/plan`: RouterOS commands with a rollback each, for the owner to run | read |
+| `monitoring_settings` | `GET /homelab/settings` | read |
+| `monitoring_change_propose` | `POST /homelab/settings/propose` (dry run unless `dry_run=false`, which sends a code to Telegram) | write |
+| `monitoring_change_confirm` | `POST /homelab/settings/confirm` with the code from Telegram | write |
 
 `homelab_status` and `crm_query` are offered only when the active profile
 turns them on. At startup the connector asks workflows for `/healthz/homelab`
@@ -41,6 +47,12 @@ or limit (up to 100), and shortens long results. `task_get` has the full text.
 
 Not exposed on purpose: deletes, homelab actions (they keep the Telegram-only
 confirmation code, TR-018), persona approval, schedule edits and manual runs.
+
+The security tools (in `connector/security_tools.py`, registered with the
+homelab tools) change only ClawRange's own monitoring settings, never a device
+(TR-031). A change is proposed first; with `dry_run=false` workflows sends a
+single-use code to Telegram, and only that code applies it. The hardening plan
+is text: ClawRange never logs in to the router (TR-020).
 
 ## Auth
 

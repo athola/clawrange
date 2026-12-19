@@ -2096,7 +2096,9 @@ async def homelab_report_generator(
         return
     obs = await homelab_sources.observe(cfg, datetime.now(UTC))
     text = homelab_report.render_report(
-        obs, homelab_service.load_state(brain_db), cfg.watch
+        obs,
+        homelab_service.load_state(brain_db),
+        homelab_service.effective_config(brain_db, cfg).watch,
     )
     sent, total = await telegram.notify_long(text)
     status = _delivery_status(sent, total, f"{len(obs.errors)} source errors")

@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-031 | execute | proposed | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
 | TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
@@ -55,6 +56,54 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
+
+## TR-031: Security check-ins and monitoring changes from Claude, no router login
+
+- **Phase**: execute
+- **Status**: proposed
+- **Decision (Y-statement)**: In the context of the operator wanting to check
+  the home network's security health from Claude Duet and to tune and harden
+  it from there, facing a watch that is pull-only and never logs in to the
+  router (TR-020) and homelab data kept out of LLM prompts (TR-019), we
+  decided that **the connector gets a security summary and a hardening plan
+  that are read-only, and can change ClawRange's own monitoring settings only
+  through a proposal confirmed with a single-use code sent to Telegram**.
+  The hardening plan is RouterOS commands with a rollback each, for the owner
+  to run. This achieves security check-ins from any Claude app without giving
+  any model a path to the router, accepting that hardening stays a manual
+  step and that sanitized device detail now reaches Claude.
+- **How it works**:
+  - `homelab/security.py` (pure) builds the summary from the census, the
+    watch state, HA `update.*` entities and Kuma, and the plan from the
+    summary. It says what it cannot see (failed logins, firewall rules,
+    which interface a port listens on, WAN exposure).
+  - Overrides live in `homelab_state` key `settings`: CVEs marked reviewed
+    and exact entity ids to ignore (both only add to the profile and its
+    `local_file`), and watch thresholds inside fixed bounds. `accept_ports`
+    rewrites the learned port baseline. Each applied change stores what it
+    replaced in `settings_history` (last 10), and `rollback` undoes the
+    newest. `service.effective_config` applies the overrides for the watch,
+    health, the daily report and `/home` and `/net`.
+  - `homelab/security_service.py`: a proposal is a dry run by default.
+    With `dry_run=false` a 6-digit code goes to Telegram through
+    `notify_private` (off the alert log), valid 5 minutes, single use;
+    three bad codes lock confirmations for 10 minutes. The confirm re-plans
+    against the stored settings and refuses a stale proposal.
+- **Options weighed**:
+  - RouterOS REST or SSH from workflows to apply firewall and service
+    changes: rejected for now. It would add a router credential to the
+    stack and reverse TR-020; the scanner stays the only router client.
+  - A confirm token returned to the caller: rejected. Claude could pass it
+    straight back, so it proves nothing about the owner.
+  - Writing to the profile or `local_file`: rejected. Both are read-only
+    mounts and the floor the overrides cannot go under.
+  - Uptime Kuma monitor edits: not built. Kuma has no REST write API
+    (Socket.IO with an admin login only).
+- **Negative consequences**: device hostnames, MACs and IPs (sanitized,
+  capped) now reach Claude through `security_status`, which narrows TR-019
+  for the connector path; alert texts already did through `alerts_recent`.
+  An applied override is invisible in the committed profile: read it with
+  `GET /homelab/settings`.
 
 ## TR-030: Claude reads ClawRange's alerts from a log; nothing pushes them
 
