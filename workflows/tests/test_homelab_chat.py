@@ -1024,4 +1024,3 @@ def test_commands_run_masks_the_confirm_code_in_the_log(rig, capsys):
     _run(rig, "/home confirm 123456")
     out = capsys.readouterr().out
     assert "123456" not in out and "******" in out
-
