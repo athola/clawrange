@@ -43,6 +43,11 @@ _WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", re.ASCII)
 _LINE_MAX = 500
 COMMAND_MAX = 4000
 
+# Module level: with postponed annotations, FastMCP resolves them from here.
+ScheduleArg = Annotated[
+    str, Field(description="Schedule id or name, as stack_status lists them")
+]
+
 CONFIRM_HELP = (
     "ClawRange sent a 6-digit code to the owner's Telegram; it is not in "
     "this result. Ask the owner to read it to you, then call "
@@ -131,24 +136,20 @@ def register(mcp: FastMCP, call: Call, enabled: set[str]) -> None:
         return await command(f"/task cancel {_word(task_id, 'task_id')}")
 
     # ── Schedules ─────────────────────────────────────────────────
-    schedule_arg = Annotated[
-        str, Field(description="Schedule id or name, as stack_status lists them")
-    ]
-
     @mcp.tool(annotations=WRITE_OUT)
-    async def schedule_run(schedule: schedule_arg) -> str:
+    async def schedule_run(schedule: ScheduleArg) -> str:
         """Run a schedule now instead of waiting for its next fire, e.g. the
         homelab report (Telegram /sched run). Its output goes where it
         always does, usually Telegram."""
         return await command(f"/sched run {_word(schedule, 'schedule')}")
 
     @mcp.tool(annotations=WRITE)
-    async def schedule_pause(schedule: schedule_arg) -> str:
+    async def schedule_pause(schedule: ScheduleArg) -> str:
         """Pause a schedule until it is resumed (Telegram /sched pause)."""
         return await command(f"/sched pause {_word(schedule, 'schedule')}")
 
     @mcp.tool(annotations=WRITE)
-    async def schedule_resume(schedule: schedule_arg) -> str:
+    async def schedule_resume(schedule: ScheduleArg) -> str:
         """Resume a paused schedule (Telegram /sched resume)."""
         return await command(f"/sched resume {_word(schedule, 'schedule')}")
 
