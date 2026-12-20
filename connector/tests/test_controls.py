@@ -71,7 +71,7 @@ def texts(calls):
         ("todo_show", {}, "/todo"),
         ("todo_show", {"which": "shopping"}, "/shop"),
         ("todo_add", {"items": "milk; eggs", "which": "shopping"}, "/shop milk; eggs"),
-        ("clawrange_command", {"text": " /ledger month "}, "/ledger month"),
+        ("clawrange_command", {"text": " /sched list "}, "/sched list"),
     ],
 )
 def test_each_tool_sends_its_one_command(sent, tool, args, command):
@@ -106,6 +106,10 @@ def test_each_tool_sends_its_one_command(sent, tool, args, command):
         ("home", {"search": "CONFIRM 123456"}),
         ("homelab_snooze", {"target": "router", "minutes": 7 * 24 * 60 + 1}),
         ("homelab_quiet", {"minutes": 241}),
+        ("clawrange_command", {"text": "/ledger list"}),
+        ("clawrange_command", {"text": "/ledger add 5 income acme"}),
+        ("clawrange_command", {"text": "!LEDGER month"}),
+        ("clawrange_command", {"text": "  /Ledger verify"}),
     ],
 )
 def test_bad_arguments_send_nothing(sent, tool, args):
@@ -198,3 +202,10 @@ def test_telegram_escapes_are_removed_from_replies(monkeypatch):
     monkeypatch.setattr(server, "_call", fake_call)
     result = run("home_action_confirm", {"code": "123456"})
     assert result.content[0].text == "Done: light.turn_on on light.kitchen."
+
+
+def test_ledger_refusal_says_why(sent):
+    """The ledger stays out of Claude's context (TR-022)."""
+    with pytest.raises(ToolError, match="Telegram only"):
+        run("clawrange_command", {"text": "/ledger month"})
+    assert sent == []

@@ -65,7 +65,7 @@ is not built.
   from Claude Duet everything the Telegram bot does (2026-12-19), facing
   command rules that live in `chat_commands` and the registry (tasks,
   `/home` and `/net`, `/todo`, `/sched`, `/scan`, `/projects`,
-  `/marketing`, `/persona`, `/ledger`, `/tier`, help), we decided that **the connector sends each command to
+  `/marketing`, `/persona`, `/tier`, help), we decided that **the connector sends each command to
   `POST /commands/run`, which answers it through the same interception
   path a Telegram turn takes** (`llm_proxy._answer_by_code`), with typed
   tools for the common ones and `clawrange_command` for the rest. This
@@ -79,6 +79,11 @@ is not built.
     schedule run) still does. It does not take the heartbeat message,
     drops the reply's marker line and logs through the same redaction as
     `/v1/chat/completions` (confirmation codes and `/ledger` hidden).
+  - `/ledger` is refused with 403 before any dispatch, whether it is the
+    whole text or leads any line of it, and `clawrange_command` refuses
+    it first with the reason. Its replies carry amounts and client
+    aliases, and this route's replies go into Claude's context, so the
+    ledger stays Telegram only (TR-022 unchanged).
   - Typed tools check their arguments first (ids as one word, entity ids
     as `domain.name`, codes as 6 ASCII digits, one-line text that cannot
     start another command), so each can only send the one command it
@@ -138,6 +143,9 @@ is not built.
   still never forwarded to OpenClaw's LLM or stored in brain pages.
 - **Changes TR-030**: the connector gains write paths, not only read
   tools.
+- **Keeps TR-022**: the ledger is the one command group left out. Its
+  replies would put money and client aliases into a model's context,
+  which TR-022 rules out; adding it later means changing TR-022 first.
 - **Reversibility**: HIGH. Drop `controls.register` from
   `connector/server.py`; the route answers nothing without a token. The
   mute routes and any stored `mutes` row stay behind until removed; an

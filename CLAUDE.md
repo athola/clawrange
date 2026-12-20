@@ -425,7 +425,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   chat command through the same path a Telegram turn takes and returns
   `{handled, reply}` with the reply's marker line dropped. Text that is
   not a command returns `handled: false` and never reaches an LLM; the
-  heartbeat is not a command here. Bearer only
+  heartbeat is not a command here. `/ledger` is refused (403): the ledger
+  stays Telegram only (TR-022). Bearer only
 
 **Alert log (TR-030)**
 - `GET /alerts?hours=24&limit=20&source=`: messages workflows sent to

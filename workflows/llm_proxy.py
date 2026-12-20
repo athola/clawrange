@@ -1825,6 +1825,9 @@ _REPLY_MARKERS = frozenset(
     {HOMELAB_REPLY_MARKER, LEDGER_REPLY_MARKER, *REGISTRY.markers()}
 )
 COMMAND_TEXT_MAX = 8000
+LEDGER_REFUSED = (
+    "The ledger is Telegram only: its replies never reach a model (TR-022)."
+)
 
 
 def _log_command(text: str, where: str, suffix: str = "") -> None:
@@ -1869,6 +1872,11 @@ async def run_command(
     # The same normalization a Telegram turn gets.
     message = _get_last_user_message([{"role": "user", "content": text}])
     _log_command(message, "command via /commands/run")
+    # The ledger is the owner's money: its amounts and client aliases never
+    # reach a model (TR-022), and this route's replies go into Claude's
+    # context. Refused before any dispatch, so nothing is read or written.
+    if chat_commands._extract_ledger_command(message) is not None:
+        raise HTTPException(status_code=403, detail=LEDGER_REFUSED)
     resp = await _answer_by_code(message, False, request.app.state, heartbeat_ok=False)
     if resp is None:
         return {"handled": False, "reply": None}

@@ -57,8 +57,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 - **Claude Duet can do what the Telegram bot does.** New connector tools
   run schedules now, pause and resume them, bump and cancel queued
   tasks, read `/home` and `/net`, add to the to-do and shopping lists,
-  and run any other chat command, each through `POST /commands/run`, the
-  path a Telegram message takes. A Home Assistant action still needs the
+  and run any other chat command except `/ledger`, which stays Telegram
+  only (TR-022), each through `POST /commands/run`, the path a Telegram
+  message takes. A Home Assistant action still needs the
   code that only reaches Telegram. Tools that cancel work, change a
   device or silence monitoring ask before they run. See TR-031.
 - **Snooze and quiet mode for the homelab watch.** Snooze one HA entity

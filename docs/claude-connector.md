@@ -34,7 +34,9 @@ These send one Telegram chat command to `POST /commands/run`, the path a
 Telegram message takes, so they behave as the command does there
 (`connector/controls.py`). Text that is not a command never reaches an
 LLM; a command that uses one itself (`/scan web`, `/persona reflect`, a
-schedule run) still does, as it would from Telegram.
+schedule run) still does, as it would from Telegram. `/ledger` is the
+exception: it is refused, because its replies carry amounts and client
+aliases that never reach a model (TR-022). Use Telegram for the ledger.
 
 | Tool | Command | Kind |
 |------|---------|------|
