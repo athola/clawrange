@@ -727,7 +727,10 @@ def create_server(
 
         @mcp.tool(annotations=READ)
         async def homelab_status() -> Any:
-            """Live homelab summary (Home Assistant, Uptime Kuma, router census)."""
+            """Live homelab summary (Home Assistant, Uptime Kuma, router census).
+
+            HA counts match the daily report: `unavailable` and `unknown`
+            leave out the `ignored` entities the watch never alerts on."""
             return await _call("GET", "/homelab/status")
 
         # Late-bound so tests that patch server._call reach these tools too.

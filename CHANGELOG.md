@@ -165,6 +165,13 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- **`homelab_status` counted ignored entities as unavailable.** It
+  reported 74 unavailable while the daily report said 8: it added
+  "unknown" to "unavailable" and skipped the ignore list. It now counts
+  as the report does, with `unavailable`, `unknown` and `ignored` apart.
+- **A failed Telegram send now logs the error type.** During the
+  2026-12-20 DNS outage every failure read `sendMessage failed: ` with
+  nothing after it; it now names the error (`ConnectError`).
 - `PATCH /sched/{id}` applies every field it is sent. A body with
   `paused` used to drop `cron` and `kwargs` and still answer 200, so
   `{"cron": "*/30 * * * *", "paused": false}` resumed the old cron. Now

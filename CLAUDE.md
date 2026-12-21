@@ -392,7 +392,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   See `docs/multi-tenant-guide.md` for profile authoring.
 
 **Homelab watch (mounted only when the profile defines `homelab`)**
-- `GET  /homelab/status`: live observation summary per source
+- `GET  /homelab/status`: live observation summary per source; HA counts
+  match the daily report (`unavailable` and `unknown` exclude the
+  `ignored` entities)
 - `GET  /homelab/security` (`?new_days=` 1 to 90) and
   `GET /homelab/security/plan`: security summary and hardening plan
 - `GET  /homelab/settings`, `POST /homelab/settings/propose`

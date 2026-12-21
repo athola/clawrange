@@ -88,6 +88,24 @@ class TestNotify:
         ):
             assert await telegram.notify("test") is False
 
+    @pytest.mark.asyncio
+    async def test_failure_log_names_the_error_type(self, caplog):
+        """httpx errors often carry no message (a DNS failure read as
+        "sendMessage failed: " on 2026-12-20); the type says what broke."""
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(side_effect=httpx.ConnectError(""))
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            caplog.at_level("WARNING", logger="clawrange.telegram"),
+            patch.multiple(telegram, **CONFIGURED),
+            patch("telegram.httpx.AsyncClient", return_value=mock_client),
+        ):
+            assert await telegram.notify("test") is False
+        assert "ConnectError" in caplog.text
+        assert "123:ABC" not in caplog.text
+
 
 # ─── send_typing() ───────────────────────────────────────────────
 

@@ -20,11 +20,11 @@ import auth
 import telegram
 from homelab import security_service, service
 from homelab.config import HomelabConfig, warn_incomplete
-from homelab.findings import UNAVAILABLE_STATES
-from homelab.models import SOURCES, Observation
+from homelab.findings import is_ignored
+from homelab.models import SOURCES, Observation, WatchConfig
 
 
-def _summarize(obs: Observation) -> dict[str, Any]:
+def _summarize(obs: Observation, watch: WatchConfig) -> dict[str, Any]:
     sources: dict[str, Any] = {}
     for source in SOURCES:
         configured = source in obs.configured
@@ -38,7 +38,14 @@ def _summarize(obs: Observation) -> dict[str, Any]:
     counts: dict[str, int] = {}
     if obs.ha is not None:
         counts["entities"] = len(obs.ha)
-        counts["unavailable"] = sum(1 for e in obs.ha if e.state in UNAVAILABLE_STATES)
+        # Counted as the daily report counts them: ignored entities apart,
+        # "unavailable" (alerts) apart from "unknown" (routine in HA).
+        watched = [
+            e for e in obs.ha if not is_ignored(e.entity_id, watch.ignore_entities)
+        ]
+        counts["unavailable"] = sum(1 for e in watched if e.state == "unavailable")
+        counts["unknown"] = sum(1 for e in watched if e.state == "unknown")
+        counts["ignored"] = len(obs.ha) - len(watched)
     if obs.kuma is not None:
         counts["monitors"] = len(obs.kuma)
         counts["monitors_down"] = sum(1 for m in obs.kuma if m.status == 0)
@@ -80,10 +87,11 @@ def create_homelab_router(profile) -> APIRouter:
     warn_incomplete(cfg)
 
     @router.get("/homelab/status")
-    async def status():
+    async def status(request: Request):
         if not cfg.configured:
             return {"status": "disabled"}
-        return _summarize(await service.live_observation(cfg))
+        eff = service.effective_config(request.app.state.brain_db, cfg)
+        return _summarize(await service.live_observation(cfg), eff.watch)
 
     @router.get("/homelab/security")
     async def security_status(request: Request, new_days: int = Query(7, ge=1, le=90)):

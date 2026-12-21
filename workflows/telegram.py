@@ -84,7 +84,8 @@ async def _call(
                 f"{API_BASE}/{method}", json={"chat_id": CHAT_ID, **payload}
             )
     except httpx.HTTPError as exc:
-        logger.warning("Telegram %s failed: %s", method, exc)
+        # The type matters: a DNS or connect failure often has no message.
+        logger.warning("Telegram %s failed: %s: %s", method, type(exc).__name__, exc)
         return None
 
 

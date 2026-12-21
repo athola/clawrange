@@ -101,6 +101,39 @@ def test_status_summarizes_without_hostnames(api, failing_ha):
     assert "printer" not in json.dumps(body) and "192.0.2" not in json.dumps(body)
 
 
+def _ha_obs(*entities):
+    async def fake(cfg, now, **kw):
+        return Observation(now=NOW, configured=frozenset({"ha"}), ha=tuple(entities))
+
+    return fake
+
+
+def test_status_counts_match_the_daily_report(api, monkeypatch, brain_db):
+    """Watched entities only, unavailable and unknown apart, like the report;
+    the ignore list (profile, local file and Claude overrides) is counted."""
+    monkeypatch.setattr(
+        sources,
+        "observe",
+        _ha_obs(
+            EntityState("sensor.a", "unavailable", "A"),
+            EntityState("sensor.b", "unknown", "B"),
+            EntityState("sensor.c", "on", "C"),
+            EntityState("sensor.dead", "unavailable", "Dead"),
+            EntityState("sensor.quiet", "unknown", "Quiet"),
+        ),
+    )
+    brain_db.homelab_put(
+        "settings", {"ignore_entities": ["sensor.dead", "sensor.quiet"]}
+    )
+    body = api.get("/homelab/status", headers=AUTH).json()
+    assert body["counts"] == {
+        "entities": 5,
+        "unavailable": 1,
+        "unknown": 1,
+        "ignored": 2,
+    }
+
+
 def test_watch_runs_now(api, failing_ha, monkeypatch):
     sent = []
 
