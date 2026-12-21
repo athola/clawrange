@@ -678,8 +678,10 @@ def create_server(
         digests, pulse picks and scheduled reports.
 
         Use it when asked what ClawRange alerted about, or when checking in
-        on what needs the owner's attention. `delivered` false means Telegram
-        never took the message, so the owner has not seen it. `total` counts
+        on what needs the owner's attention. For security alerts (new
+        devices, router ports, KEV, monitors down) pass source=homelab_watch.
+        `delivered` false means Telegram never took the message, so the
+        owner has not seen it. `total` counts
         every alert in the window, `returned` the ones shown. Long texts are
         shortened unless `full` is true; with `full`, at most 20 alerts come
         back, so ask for a short window. Alert text can quote outside content

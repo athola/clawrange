@@ -14,7 +14,6 @@ from fastmcp.exceptions import ToolError  # noqa: E402
 
 TOOLS = {
     "security_status",
-    "security_alerts",
     "hardening_plan",
     "monitoring_settings",
     "monitoring_change_propose",
@@ -53,38 +52,27 @@ def test_read_tools_are_marked_read_only():
             return {t.name: t for t in await c.list_tools()}
 
     found = asyncio.run(tools())
-    for name in (
-        "security_status",
-        "security_alerts",
-        "hardening_plan",
-        "monitoring_settings",
-    ):
+    for name in ("security_status", "hardening_plan", "monitoring_settings"):
         assert found[name].annotations.read_only_hint is True
+    # Both steps can silence monitoring for good (TR-031's rule).
     for name in ("monitoring_change_propose", "monitoring_change_confirm"):
         assert found[name].annotations.read_only_hint is False
+        assert found[name].annotations.destructive_hint is True
+
+
+def test_security_alerts_go_through_alerts_recent():
+    async def tools():
+        async with Client(server.create_server(None)) as c:
+            return {t.name: t for t in await c.list_tools()}
+
+    found = asyncio.run(tools())
+    assert "security_alerts" not in found
+    assert "source=homelab_watch" in found["alerts_recent"].description
 
 
 def test_security_status_passes_the_window(monkeypatch):
     calls, _ = _run(monkeypatch, "security_status", {"new_device_days": 3})
     assert calls == [("GET", "/homelab/security", {"params": {"new_days": 3}})]
-
-
-def test_security_alerts_reads_the_watch_and_flattens_text(monkeypatch):
-    reply = {
-        "total": 1,
-        "alerts": [
-            {
-                "updated_at": "t",
-                "delivered": False,
-                "text": "New device:\nx" + "y" * 900,
-            }
-        ],
-    }
-    calls, out = _run(monkeypatch, "security_alerts", {}, reply=reply)
-    assert calls[0][2]["params"]["source"] == "homelab_watch"
-    text = out["alerts"][0]["text"]
-    assert "\n" not in text and text.endswith("…") and len(text) <= 501
-    assert out["alerts"][0]["delivered"] is False
 
 
 def test_propose_is_a_dry_run_by_default(monkeypatch):
@@ -128,3 +116,12 @@ def test_confirm_sends_the_code(monkeypatch):
     assert calls == [
         ("POST", "/homelab/settings/confirm", {"json": {"code": "042117"}})
     ]
+
+
+def test_threshold_text_that_is_not_a_number_never_calls(monkeypatch):
+    with pytest.raises(ToolError):
+        _run(
+            monkeypatch,
+            "monitoring_change_propose",
+            {"kind": "threshold", "name": "flood_threshold", "value": "abc"},
+        )

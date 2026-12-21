@@ -27,12 +27,11 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `alerts_recent` | `GET /alerts` (what went to Telegram; texts shortened unless `full`, at most 20 alerts with `full`) | read |
 | `homelab_status` | `GET /homelab/status` (profile has `homelab`) | read |
 | `crm_query` | `POST /crm/query` (profile has `crm`) | read |
-| `security_status` | `GET /homelab/security` (profile has `homelab`): overall verdict, findings, new devices since the baseline, management ports against the baseline, RouterOS version, MikroTik KEV entries to check, pending HA updates, Kuma monitors down | read |
-| `security_alerts` | `GET /alerts?source=homelab_watch`, texts flattened and cut to 500 characters | read |
-| `hardening_plan` | `GET /homelab/security/plan`: RouterOS commands with a rollback each, for the owner to run | read |
-| `monitoring_settings` | `GET /homelab/settings` | read |
-| `monitoring_change_propose` | `POST /homelab/settings/propose` (dry run unless `dry_run=false`, which sends a code to Telegram) | write |
-| `monitoring_change_confirm` | `POST /homelab/settings/confirm` with the code from Telegram | write |
+| `security_status` | `GET /homelab/security` (homelab): overall verdict, findings, new devices since the baseline, management ports against the baseline, RouterOS version, MikroTik KEV entries to check, pending HA updates, Kuma monitors down | read |
+| `hardening_plan` | `GET /homelab/security/plan` (homelab): RouterOS commands with a rollback each, for the owner to run | read |
+| `monitoring_settings` | `GET /homelab/settings` (homelab) | read |
+| `monitoring_change_propose` | `POST /homelab/settings/propose` (homelab; dry run unless `dry_run=false`, which sends a code to Telegram) | write, destructive, asks first |
+| `monitoring_change_confirm` | `POST /homelab/settings/confirm` with the code from Telegram (homelab) | silences monitoring, asks first |
 
 ### Control tools (TR-031)
 
@@ -99,11 +98,28 @@ or limit (up to 100), and shortens long results. `task_get` has the full text.
 Not exposed on purpose: delete routes as tools of their own and persona
 approval. Home Assistant actions run only with the Telegram code (TR-018).
 
-The security tools (in `connector/security_tools.py`, registered with the
-homelab tools) change only ClawRange's own monitoring settings, never a device
-(TR-032). A change is proposed first; with `dry_run=false` workflows sends a
-single-use code to Telegram, and only that code applies it. The hardening plan
-is text: ClawRange never logs in to the router (TR-020).
+### Security tools (TR-032)
+
+`connector/security_tools.py`, offered with the homelab tools. They change
+only ClawRange's own monitoring settings, never a device: the hardening
+plan is text, and ClawRange never logs in to the router (TR-020). For the
+security alerts already sent, use `alerts_recent` with
+`source=homelab_watch`.
+
+A settings change takes two steps. The proposal is a dry run unless
+`dry_run=false`; then workflows sends a 6-digit code to Telegram, valid
+for 5 minutes and once. You read the code to Claude and it confirms. A
+wrong code counts against each pending change, and a change that takes
+3 wrong codes is cancelled; a wrong code while nothing is pending counts
+for nothing. At most 5 changes wait at once (the oldest goes), and a code
+is sent at most every 30 seconds and 5 times an hour (429 otherwise).
+Codes live in memory, so a restart forgets them. Overrides only add to
+the profile and its `local_file`, thresholds only move stricter
+(`flood_threshold` either way, since it only groups alerts), and every
+applied change can be rolled back.
+
+FastMCP logs tool arguments, a confirmation code included, at DEBUG: keep
+`FASTMCP_LOG_LEVEL` above DEBUG on the connector.
 
 ## Auth
 

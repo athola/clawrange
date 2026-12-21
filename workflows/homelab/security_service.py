@@ -4,20 +4,22 @@ A settings change is proposed, then confirmed with a single-use code that
 workflows sends straight to Telegram (never in the reply, never in the alert
 log the connector reads). Whoever asks for the change, Claude included, cannot
 apply it without the owner reading that code and handing it back: the same
-out-of-band step as the HA actions (TR-018), with its own lockout.
+out-of-band step as the HA actions (TR-018). Codes, attempts and the send
+limit are ``codes.ConfirmationCodes``; codes live in memory, so a restart
+forgets them.
 """
 
 from __future__ import annotations
 
 import logging
-import secrets
-from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import telegram
+from errors import UpstreamError
 
 from . import security, service, sources
+from .codes import ConfirmationCodes, InvalidCode, Throttled
 from .config import HomelabConfig
 from .models import WatchState
 
@@ -25,21 +27,30 @@ logger = logging.getLogger("clawrange.homelab.security")
 
 CODE_TTL = timedelta(minutes=5)
 MAX_PENDING = 5
-LOCKOUT_FAILS = 3
-LOCKOUT_WINDOW = timedelta(minutes=10)
-LOCKOUT_FOR = timedelta(minutes=10)
+ATTEMPTS = 3
+MIN_INTERVAL = timedelta(seconds=30)
+PER_HOUR = 5
 
-_pending: OrderedDict[str, tuple[dict[str, Any], datetime]] = OrderedDict()
-_bad: list[datetime] = []
-_lockout_until: datetime | None = None
+__all__ = ["InvalidCode", "Throttled"]
+
+
+def _new_codes() -> ConfirmationCodes:
+    return ConfirmationCodes(
+        ttl=CODE_TTL,
+        max_pending=MAX_PENDING,
+        attempts=ATTEMPTS,
+        min_interval=MIN_INTERVAL,
+        per_hour=PER_HOUR,
+    )
+
+
+_codes = _new_codes()
 
 
 def reset() -> None:
-    """Forget pending codes and lockout state (tests)."""
-    global _lockout_until
-    _pending.clear()
-    _bad.clear()
-    _lockout_until = None
+    """Forget pending codes and the send history (tests)."""
+    global _codes
+    _codes = _new_codes()
 
 
 def _utcnow() -> datetime:
@@ -95,16 +106,19 @@ def settings_view(brain_db, cfg: HomelabConfig) -> dict[str, Any]:
         "history": [
             {"at": e.get("at"), "summary": e.get("summary")} for e in history[-5:]
         ],
-        "note": "Overrides only add to the profile and its local_file; they "
-        "never remove what those set.",
+        "note": security.SETTINGS_NOTE,
     }
 
 
 async def _current_ports(cfg: HomelabConfig) -> tuple[int, ...] | None:
+    """Only the census is read: accepting ports needs nothing else."""
     if "census" not in cfg.configured:
         return None
-    obs = await sources.observe(cfg, _utcnow())
-    return obs.census.mgmt_ports if obs.census is not None else None
+    try:
+        census = await sources.fetch_census(cfg)
+    except UpstreamError as exc:
+        raise ValueError(f"the census could not be read ({exc})") from exc
+    return census.mgmt_ports
 
 
 async def propose(
@@ -116,7 +130,11 @@ async def propose(
     now: datetime | None = None,
     notify=None,
 ) -> dict[str, Any]:
-    """Validate a change and say what it would do; issue a code unless dry run."""
+    """Validate a change and say what it would do; issue a code unless dry run.
+
+    Raises ValueError for a change that cannot apply and Throttled when a
+    code was asked for too soon (nothing is stored or sent then).
+    """
     now = now or _utcnow()
     notify = notify or telegram.notify_private
     change = security.validate_change(raw)
@@ -133,15 +151,8 @@ async def propose(
     if dry_run:
         out["next"] = "Nothing changed. Propose again with dry_run=false to get a code."
         return out
-    for code in [c for c, (_, exp) in _pending.items() if exp < now]:
-        del _pending[code]
-    code = f"{secrets.randbelow(1_000_000):06d}"
-    while code in _pending:
-        code = f"{secrets.randbelow(1_000_000):06d}"
-    _pending[code] = (the_plan, now + CODE_TTL)
-    while len(_pending) > MAX_PENDING:
-        _pending.popitem(last=False)
-    # The summary is built from validated values and fixed text only.
+    code = _codes.issue(the_plan, now)
+    # The summary is built from validated, length-capped values and fixed text.
     with telegram.private():
         try:
             sent = bool(
@@ -155,7 +166,7 @@ async def propose(
             logger.exception("homelab security: notify raised")
             sent = False
     if not sent:
-        _pending.pop(code, None)
+        _codes.discard(code)
         out["code_sent"] = False
         out["next"] = "Could not send the code to Telegram; nothing will change."
         return out
@@ -196,31 +207,13 @@ async def confirm(
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Redeem a code and apply its change, re-checked against current state."""
-    global _lockout_until
+    """Redeem a code and apply its change, re-checked against current state.
+
+    Raises InvalidCode for a wrong, used or expired code and ValueError when
+    the settings changed since the proposal.
+    """
     now = now or _utcnow()
-    if _lockout_until is not None:
-        if now < _lockout_until:
-            raise PermissionError(
-                "Confirmations are off for a few minutes after repeated bad codes."
-            )
-        _lockout_until = None
-    for c in [c for c, (_, exp) in _pending.items() if exp < now]:
-        del _pending[c]
-    entry = _pending.pop(code, None) if isinstance(code, str) else None
-    if entry is None:
-        _bad[:] = [t for t in _bad if now - t < LOCKOUT_WINDOW]
-        _bad.append(now)
-        if len(_bad) >= LOCKOUT_FAILS:
-            _bad.clear()
-            _lockout_until = now + LOCKOUT_FOR
-            raise PermissionError(
-                "Invalid code. Too many bad codes: "
-                "confirmations are off for 10 minutes."
-            )
-        raise PermissionError("Invalid or expired code.")
-    _bad.clear()
-    proposed = entry[0]
+    proposed = _codes.redeem(code, now)
     # Hold the watch lock: accept_ports and rollback rewrite the watch state.
     async with service._watch_lock:
         # Re-plan against what is stored now: an earlier confirm may have

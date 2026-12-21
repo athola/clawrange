@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
 import auth
 import telegram
@@ -61,15 +61,16 @@ def _summarize(obs: Observation) -> dict[str, Any]:
 
 
 class SettingsChange(BaseModel):
-    kind: str
-    op: str | None = None
-    name: str | None = None
-    value: str | int | None = None
-    dry_run: bool = True
+    # Strict: lax mode would turn a JSON true into 1 before validation.
+    kind: StrictStr
+    op: StrictStr | None = None
+    name: StrictStr | None = None
+    value: StrictStr | StrictInt | None = None
+    dry_run: StrictBool = True
 
 
 class SettingsConfirm(BaseModel):
-    code: str
+    code: StrictStr
 
 
 def create_homelab_router(profile) -> APIRouter:
@@ -109,6 +110,8 @@ def create_homelab_router(profile) -> APIRouter:
             return await security_service.propose(
                 request.app.state.brain_db, cfg, raw, dry_run=body.dry_run
             )
+        except security_service.Throttled as exc:
+            raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -118,7 +121,7 @@ def create_homelab_router(profile) -> APIRouter:
             return await security_service.confirm(
                 request.app.state.brain_db, cfg, body.code.strip()
             )
-        except PermissionError as exc:
+        except security_service.InvalidCode as exc:
             raise HTTPException(403, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc

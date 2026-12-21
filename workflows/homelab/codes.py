@@ -1,0 +1,119 @@
+"""Single-use confirmation codes with per-proposal attempts and a send limit.
+
+Pure: no network and no clock reads (``now`` is injected). A code is only
+redeemable by someone who read it where it was sent (Telegram), so the store
+guards two things: guessing, and a caller that floods the owner with codes.
+
+- A wrong code counts against every proposal pending at that moment; a
+  proposal that has taken ``attempts`` wrong codes is dropped. A wrong code
+  while nothing is pending counts against nothing, so a caller with no
+  proposal cannot lock the owner out (unlike a global lockout).
+  Guessing stays bounded: ``max_pending`` proposals x ``attempts`` guesses
+  against a million codes.
+- Issuing is limited: one code per ``min_interval`` and ``per_hour`` codes
+  per rolling hour. A refused issue raises ``Throttled`` and stores nothing.
+
+Codes live in memory: a restart forgets every pending code.
+"""
+
+from __future__ import annotations
+
+import secrets
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+
+class Throttled(Exception):
+    """Too many codes asked for; the message says how long to wait."""
+
+
+class InvalidCode(Exception):
+    """The code is wrong, used or expired; the message is safe to show."""
+
+
+@dataclass
+class _Entry:
+    payload: Any
+    expires: datetime
+    misses: int = 0
+
+
+class ConfirmationCodes:
+    def __init__(
+        self,
+        *,
+        ttl: timedelta,
+        max_pending: int = 5,
+        attempts: int = 3,
+        min_interval: timedelta = timedelta(seconds=30),
+        per_hour: int = 5,
+    ) -> None:
+        self.ttl = ttl
+        self.max_pending = max_pending
+        self.attempts = attempts
+        self.min_interval = min_interval
+        self.per_hour = per_hour
+        self._pending: OrderedDict[str, _Entry] = OrderedDict()
+        self._issued_at: list[datetime] = []
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def _purge(self, now: datetime) -> None:
+        for code in [c for c, e in self._pending.items() if e.expires < now]:
+            del self._pending[code]
+
+    def check_rate(self, now: datetime) -> None:
+        """Raise Throttled when another code may not be sent yet."""
+        self._issued_at = [t for t in self._issued_at if now - t < timedelta(hours=1)]
+        if self._issued_at and now - self._issued_at[-1] < self.min_interval:
+            wait = self.min_interval - (now - self._issued_at[-1])
+            raise Throttled(
+                f"A code was just sent; wait {int(wait.total_seconds()) + 1} "
+                "seconds before asking for another."
+            )
+        if len(self._issued_at) >= self.per_hour:
+            raise Throttled(
+                f"{self.per_hour} codes were sent in the last hour; "
+                "wait before asking for another."
+            )
+
+    def issue(self, payload: Any, now: datetime) -> str:
+        """Store ``payload`` under a new code. Raises Throttled."""
+        self.check_rate(now)
+        self._purge(now)
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        while code in self._pending:
+            code = f"{secrets.randbelow(1_000_000):06d}"
+        self._pending[code] = _Entry(payload, now + self.ttl)
+        self._issued_at.append(now)
+        while len(self._pending) > self.max_pending:
+            self._pending.popitem(last=False)
+        return code
+
+    def discard(self, code: str) -> None:
+        """Forget a code that could not be delivered (it still counts as sent)."""
+        self._pending.pop(code, None)
+
+    def redeem(self, code: Any, now: datetime) -> Any:
+        """The payload for a live code, once. Raises InvalidCode."""
+        self._purge(now)
+        entry = self._pending.pop(code, None) if isinstance(code, str) else None
+        if entry is not None:
+            return entry.payload
+        if not self._pending:
+            raise InvalidCode("Invalid or expired code.")
+        dropped = 0
+        for key in list(self._pending):
+            self._pending[key].misses += 1
+            if self._pending[key].misses >= self.attempts:
+                del self._pending[key]
+                dropped += 1
+        if dropped:
+            raise InvalidCode(
+                f"Invalid code. {dropped} pending change(s) took {self.attempts} "
+                "wrong codes and were cancelled; propose again for a new code."
+            )
+        raise InvalidCode("Invalid or expired code.")

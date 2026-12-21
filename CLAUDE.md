@@ -136,7 +136,8 @@ Tailscale and Caddy gateway.
   - `homelab/security.py` (pure) and `homelab/security_service.py`: the
     security summary, the RouterOS hardening plan (text only, never run)
     and monitoring overrides in `homelab_state` key `settings`, changed only
-    by a proposal confirmed with a Telegram code (TR-032)
+    by a proposal confirmed with a Telegram code from `homelab/codes.py`
+    (TR-032)
   - `homelab_api.py`: `/homelab/*` and `/healthz/homelab` (mounted only
     when the profile defines `homelab`)
   - `ledger/`: income ledger (TR-022). Pure core (`models`: amounts in
@@ -170,6 +171,8 @@ Tailscale and Caddy gateway.
   with the proxy token. `controls.py` mirrors the Telegram chat commands
   through `POST /commands/run` (TR-031): HA actions still need the code
   that only reaches Telegram, and persona approval is not exposed.
+  `security_tools.py` adds the security summary, the hardening plan and
+  monitoring changes confirmed with a Telegram code (TR-032).
   `alerts_recent` shows what went to Telegram (connectors cannot push,
   TR-030); `stack_status` carries the
   last day's alerts and a week's undelivered count too. See
@@ -390,11 +393,12 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 
 **Homelab watch (mounted only when the profile defines `homelab`)**
 - `GET  /homelab/status`: live observation summary per source
-- `GET  /homelab/security` (`?new_days=` 1 to 90), `GET /homelab/security/plan`:
-  security summary and hardening plan
+- `GET  /homelab/security` (`?new_days=` 1 to 90) and
+  `GET /homelab/security/plan`: security summary and hardening plan
 - `GET  /homelab/settings`, `POST /homelab/settings/propose`
-  `{kind, op?, name?, value?, dry_run=true}`, `POST /homelab/settings/confirm`
-  `{code}`: monitoring overrides (400 bad change, 403 bad code, 409 stale)
+  `{kind, op?, name?, value?, dry_run=true}` and
+  `POST /homelab/settings/confirm {code}`: monitoring overrides (400 bad
+  change, 403 bad code, 409 stale, 429 a code was sent too recently)
 - `POST /homelab/watch`: run the watch now (same as the `homelab_watch`
   schedule, every 5 min)
 - `GET  /homelab/mutes`, `POST /homelab/snooze {target, minutes}`,
