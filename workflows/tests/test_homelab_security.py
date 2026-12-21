@@ -1,6 +1,7 @@
 """Security health, hardening plan and confirmed monitoring settings."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -212,6 +213,7 @@ def test_overrides_only_add_and_stay_in_bounds():
         {"kind": "threshold", "name": "flood_threshold", "value": 1000},
         {"kind": "threshold", "name": "anything", "value": 5},
         {"kind": "threshold", "name": "flood_threshold", "value": "5"},
+        {"kind": "threshold", "name": "source_down_after", "value": True},
     ],
 )
 def test_bad_changes_are_refused(raw):
@@ -1076,3 +1078,36 @@ async def test_report_uses_the_override(brain_db, monkeypatch):
     brain_db.homelab_put("settings", {"ignore_entities": ["sensor.dead"]})
     await generators.homelab_report_generator(brain_db)
     assert "sensor.dead" in seen[0].ignore_entities
+
+
+# ─── one observation per check-in, plain text for Claude ────────────
+
+
+@pytest.mark.asyncio
+async def test_status_then_plan_reuse_one_observation(monkeypatch, brain_db):
+    security_service.reset()
+    calls = []
+
+    async def observe(c, now, **kw):
+        calls.append(now)
+        return replace(_obs(census=_census(ports=(22,))), now=now)
+
+    monkeypatch.setattr(sources, "observe", observe)
+    cfg = HomelabConfig.from_block(BLOCK)
+    await security_service.status(brain_db, cfg, new_days=7, now=NOW)
+    await security_service.plan(brain_db, cfg, now=NOW + timedelta(seconds=30))
+    assert len(calls) == 1
+    await security_service.status(
+        brain_db, cfg, new_days=7, now=NOW + security_service.OBS_REUSE
+    )
+    assert len(calls) == 2
+    security_service.reset()
+
+
+def test_summary_text_for_claude_is_not_markdown_escaped():
+    dev = Device("00:00:5E:00:53:0A", "192.0.2.14", "nas_box*1", "bridge_lan", "", True)
+    cen = Census(when=NOW, devices=(dev,), mgmt_ports=(22,))
+    state = _state(known_macs={dev.mac: NOW.isoformat()})
+    out = security.security_summary(_obs(census=cen), state, WatchConfig())
+    row = out["network"]["new_devices"]["in_window_universal"][0]
+    assert row["hostname"] == "nas_box*1" and row["interface"] == "bridge_lan"

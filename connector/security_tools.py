@@ -136,7 +136,7 @@ def register(mcp: FastMCP, call: Call) -> None:
     ) -> Any:
         """Apply a proposed monitoring change with the code the owner got
         on Telegram. Only use a code the owner gave you in this conversation.
-        Three wrong codes lock confirmations for 10 minutes."""
+        Never guess: three wrong codes cancel the pending change."""
         code = code.strip()
         if not _CODE.fullmatch(code):
             raise ToolError("The code is 6 digits, as the owner read it in Telegram")

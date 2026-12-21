@@ -7,10 +7,11 @@ import pytest
 from homelab.actions import (
     HARD_DENY_DOMAINS,
     ActionRule,
-    PendingActions,
     authorize,
+    new_codes,
     parse_rules,
 )
+from homelab.codes import InvalidCode, Throttled
 
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
@@ -153,63 +154,77 @@ def test_denial_reason_does_not_echo_markdown_specials():
     assert "_" not in reason.replace("\\_", "")
 
 
-# ─── PendingActions ─────────────────────────────────────────────────
+# ─── new_codes: the HA action code store ───────────────────────────
+# Codes are 10 s apart where several are issued: the store limits sends.
+
+LAMP = ("light.turn_on", "light.lamp")
+
+
+def _gap(i: int) -> datetime:
+    return T0 + timedelta(seconds=10 * i)
 
 
 def test_issue_returns_six_digit_code_and_redeem_is_single_use():
-    pending = PendingActions()
-    code = pending.issue("light.turn_on", "light.lamp", T0)
+    pending = new_codes()
+    code = pending.issue(LAMP, T0)
     assert len(code) == 6
     assert code.isdigit()
-    assert pending.redeem(code, T0 + timedelta(seconds=5)) == (
-        "light.turn_on",
-        "light.lamp",
-    )
-    assert pending.redeem(code, T0 + timedelta(seconds=6)) is None
+    assert pending.redeem(code, T0 + timedelta(seconds=5)) == LAMP
+    with pytest.raises(InvalidCode):
+        pending.redeem(code, T0 + timedelta(seconds=6))
 
 
 def test_redeem_expires_after_ttl():
-    pending = PendingActions()
-    code = pending.issue("light.turn_on", "light.lamp", T0)
-    assert pending.redeem(code, T0 + timedelta(seconds=121)) is None
+    pending = new_codes()
+    code = pending.issue(LAMP, T0)
+    with pytest.raises(InvalidCode):
+        pending.redeem(code, T0 + timedelta(seconds=121))
     # expired codes are gone, not merely refused once
-    assert pending.redeem(code, T0 + timedelta(seconds=1)) is None
+    assert not pending.live(code, T0 + timedelta(seconds=1))
 
 
 def test_redeem_at_ttl_boundary_still_valid():
-    pending = PendingActions()
-    code = pending.issue("light.turn_on", "light.lamp", T0)
-    assert pending.redeem(code, T0 + timedelta(seconds=120)) is not None
+    pending = new_codes()
+    code = pending.issue(LAMP, T0)
+    assert pending.redeem(code, T0 + timedelta(seconds=120)) == LAMP
 
 
 def test_redeem_unknown_or_malformed_code():
-    pending = PendingActions()
-    pending.issue("light.turn_on", "light.lamp", T0)
-    assert pending.redeem("000000x", T0) is None
-    assert pending.redeem("", T0) is None
-    assert pending.redeem("abc", T0) is None
+    pending = new_codes()
+    code = pending.issue(LAMP, T0)
+    for bad in ("000000x", "", "abc"):
+        with pytest.raises(InvalidCode):
+            pending.redeem(bad, T0)
+    # three wrong codes used up the pending code's attempts
+    assert not pending.live(code, T0)
 
 
 def test_at_most_five_pending_oldest_evicted():
-    pending = PendingActions()
-    codes = [
-        pending.issue("light.turn_on", f"light.l{i}", T0 + timedelta(seconds=i))
-        for i in range(6)
-    ]
-    assert len(set(codes)) == 6
-    later = T0 + timedelta(seconds=10)
-    assert pending.redeem(codes[0], later) is None
+    pending = new_codes()
+    codes = [pending.issue(("light.turn_on", f"light.l{i}"), _gap(i)) for i in range(6)]
+    assert len(set(codes)) == 6 and pending.evicted == 1
+    later = _gap(6)
+    assert not pending.live(codes[0], later)
     assert pending.redeem(codes[5], later) == ("light.turn_on", "light.l5")
     assert pending.redeem(codes[1], later) == ("light.turn_on", "light.l1")
 
 
 def test_issue_purges_expired_before_counting():
-    pending = PendingActions()
-    old = [pending.issue("light.turn_on", f"light.l{i}", T0) for i in range(5)]
+    pending = new_codes()
+    old = [pending.issue(("light.turn_on", f"light.l{i}"), _gap(i)) for i in range(5)]
     later = T0 + timedelta(seconds=500)
-    fresh = pending.issue("light.turn_on", "light.new", later)
+    fresh = pending.issue(("light.turn_on", "light.new"), later)
+    assert pending.evicted == 0
     assert pending.redeem(fresh, later) == ("light.turn_on", "light.new")
-    assert all(pending.redeem(c, later) is None for c in old)
+    assert not any(pending.live(c, later) for c in old)
+
+
+def test_sends_are_limited():
+    pending = new_codes()
+    pending.issue(LAMP, T0)
+    with pytest.raises(Throttled):
+        pending.issue(LAMP, T0 + timedelta(seconds=9))
+    pending.issue(LAMP, T0 + timedelta(seconds=10))
 
 
 def test_codes_use_secrets(monkeypatch):
@@ -219,7 +234,7 @@ def test_codes_use_secrets(monkeypatch):
         calls.append(n)
         return 42
 
-    monkeypatch.setattr("homelab.actions.secrets.randbelow", fake_randbelow)
-    pending = PendingActions()
-    assert pending.issue("light.turn_on", "light.a", T0) == "000042"
+    monkeypatch.setattr("homelab.codes.secrets.randbelow", fake_randbelow)
+    pending = new_codes()
+    assert pending.issue(("light.turn_on", "light.a"), T0) == "000042"
     assert calls == [1_000_000]

@@ -24,7 +24,7 @@ from typing import Any
 
 from .findings import SOURCE_LABELS, STALE_PARTS
 from .models import SOURCES, Observation, WatchConfig, WatchState
-from .parse import safe_label
+from .parse import plain_label, safe_label
 
 DEVICE_CAP = 25
 KEV_CAP = 20
@@ -366,12 +366,12 @@ def _new_devices(
         device = current.get(mac)
         universal.append(
             {
-                "mac": safe_label(mac, 17),
+                "mac": plain_label(mac, 17),
                 "first_seen": seen.isoformat(),
                 "on_network_now": device is not None,
-                "hostname": safe_label(device.hostname) if device else "",
-                "ip": safe_label(device.ip) if device else "",
-                "interface": safe_label(device.interface) if device else "",
+                "hostname": plain_label(device.hostname) if device else "",
+                "ip": plain_label(device.ip) if device else "",
+                "interface": plain_label(device.interface) if device else "",
             }
         )
     universal.sort(key=lambda d: d["first_seen"], reverse=True)
@@ -507,7 +507,7 @@ def security_summary(
                     )
                 )
             findings.extend(_port_findings(ports))
-        network["router_version"] = safe_label(cen.router_version or "") or None
+        network["router_version"] = plain_label(cen.router_version or "") or None
         if cen.kev is None:
             network["kev"] = None
         else:
@@ -523,9 +523,9 @@ def security_summary(
                 "reviewed": len(cen.kev) - len(todo),
                 "to_check": [
                     {
-                        "cve": safe_label(e.cve_id),
-                        "added": safe_label(e.date_added),
-                        "name": safe_label(e.name, 80),
+                        "cve": plain_label(e.cve_id),
+                        "added": plain_label(e.date_added),
+                        "name": plain_label(e.name, 80),
                     }
                     for e in todo[:KEV_CAP]
                 ],
@@ -569,7 +569,7 @@ def security_summary(
         out["updates"] = {
             "pending": len(pending),
             "items": [
-                {"entity_id": e.entity_id, "name": safe_label(e.name, 60)}
+                {"entity_id": e.entity_id, "name": plain_label(e.name, 60)}
                 for e in pending[:LIST_CAP]
             ],
         }
@@ -588,8 +588,8 @@ def security_summary(
         maint = [m for m in obs.kuma if m.status == 3]
         out["monitors"] = {
             "total": len(obs.kuma),
-            "down": [safe_label(m.name) for m in down[:LIST_CAP]],
-            "maintenance": [safe_label(m.name) for m in maint[:LIST_CAP]],
+            "down": [plain_label(m.name) for m in down[:LIST_CAP]],
+            "maintenance": [plain_label(m.name) for m in maint[:LIST_CAP]],
         }
         if down:
             findings.append(

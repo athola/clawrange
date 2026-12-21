@@ -33,6 +33,14 @@ class InvalidCode(Exception):
     """The code is wrong, used or expired; the message is safe to show."""
 
 
+class Cancelled(InvalidCode):
+    """A wrong code used up the last attempt of one or more pending codes."""
+
+    def __init__(self, message: str, dropped: int) -> None:
+        super().__init__(message)
+        self.dropped = dropped
+
+
 @dataclass
 class _Entry:
     payload: Any
@@ -57,6 +65,7 @@ class ConfirmationCodes:
         self.per_hour = per_hour
         self._pending: OrderedDict[str, _Entry] = OrderedDict()
         self._issued_at: list[datetime] = []
+        self.evicted = 0
 
     def __len__(self) -> int:
         return len(self._pending)
@@ -81,7 +90,11 @@ class ConfirmationCodes:
             )
 
     def issue(self, payload: Any, now: datetime) -> str:
-        """Store ``payload`` under a new code. Raises Throttled."""
+        """Store ``payload`` under a new code. Raises Throttled.
+
+        Past ``max_pending`` the oldest code is dropped; ``evicted`` counts
+        those so the shell can log it.
+        """
         self.check_rate(now)
         self._purge(now)
         code = f"{secrets.randbelow(1_000_000):06d}"
@@ -91,7 +104,13 @@ class ConfirmationCodes:
         self._issued_at.append(now)
         while len(self._pending) > self.max_pending:
             self._pending.popitem(last=False)
+            self.evicted += 1
         return code
+
+    def live(self, code: Any, now: datetime) -> bool:
+        """Whether ``code`` is pending and unexpired; counts no attempt."""
+        self._purge(now)
+        return isinstance(code, str) and code in self._pending
 
     def discard(self, code: str) -> None:
         """Forget a code that could not be delivered (it still counts as sent)."""
@@ -112,8 +131,9 @@ class ConfirmationCodes:
                 del self._pending[key]
                 dropped += 1
         if dropped:
-            raise InvalidCode(
-                f"Invalid code. {dropped} pending change(s) took {self.attempts} "
-                "wrong codes and were cancelled; propose again for a new code."
+            raise Cancelled(
+                f"Invalid code. {dropped} pending request(s) took {self.attempts} "
+                "wrong codes and were cancelled; ask again for a new code.",
+                dropped,
             )
         raise InvalidCode("Invalid or expired code.")

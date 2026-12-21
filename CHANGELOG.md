@@ -149,6 +149,13 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Changed
 
+- **`/home confirm` has no lockout any more (TR-032 changes TR-018).**
+  A wrong code counts against the actions pending at that moment; one
+  that takes 3 is cancelled and Telegram says so. A wrong code with
+  nothing pending counts for nothing, so a caller without a code can no
+  longer lock you out for 10 minutes. Asking for codes is limited to one
+  per 10 seconds and 20 an hour. Settings changes from Claude use the
+  same store (`homelab/codes.py`).
 - The marketing profile describes `skrills` as what it is: a tool that
   syncs skills, commands, agents and MCP servers across coding agents,
   driven from its CLI or over MCP. It was listed as a trade-skill Chrome

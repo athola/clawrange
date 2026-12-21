@@ -30,6 +30,9 @@ MAX_PENDING = 5
 ATTEMPTS = 3
 MIN_INTERVAL = timedelta(seconds=30)
 PER_HOUR = 5
+# A check-in usually calls status, then the plan, then status again: reuse one
+# observation for that long instead of reading every source each time.
+OBS_REUSE = timedelta(seconds=60)
 
 __all__ = ["InvalidCode", "Throttled"]
 
@@ -45,12 +48,30 @@ def _new_codes() -> ConfirmationCodes:
 
 
 _codes = _new_codes()
+_last_obs: tuple[HomelabConfig, Any] | None = None
 
 
 def reset() -> None:
-    """Forget pending codes and the send history (tests)."""
-    global _codes
+    """Forget pending codes, the send history and the reused observation."""
+    global _codes, _last_obs
     _codes = _new_codes()
+    _last_obs = None
+
+
+async def _observe(cfg: HomelabConfig, now: datetime):
+    """A live observation, or the last one if it is under OBS_REUSE old.
+
+    The sources read depends only on the profile's connection settings, never
+    on the overrides, so one observation serves any effective config.
+    """
+    global _last_obs
+    if _last_obs is not None:
+        seen_cfg, obs = _last_obs
+        if seen_cfg is cfg and timedelta(0) <= now - obs.now < OBS_REUSE:
+            return obs
+    obs = await sources.observe(cfg, now)
+    _last_obs = (cfg, obs)
+    return obs
 
 
 def _utcnow() -> datetime:
@@ -75,14 +96,16 @@ async def status(
     brain_db, cfg: HomelabConfig, *, new_days: int, now: datetime | None = None
 ) -> dict[str, Any]:
     eff = effective(brain_db, cfg)
-    obs = await sources.observe(eff, now or _utcnow())
+    obs = await _observe(cfg, now or _utcnow())
     return security.security_summary(
         obs, service.load_state(brain_db), eff.watch, new_days=new_days
     )
 
 
-async def plan(brain_db, cfg: HomelabConfig) -> dict[str, Any]:
-    summary = await status(brain_db, cfg, new_days=security.DEFAULT_NEW_DAYS)
+async def plan(
+    brain_db, cfg: HomelabConfig, *, now: datetime | None = None
+) -> dict[str, Any]:
+    summary = await status(brain_db, cfg, new_days=security.DEFAULT_NEW_DAYS, now=now)
     out = security.hardening_plan(summary)
     out["based_on"] = {
         "when": summary["when"],

@@ -59,7 +59,7 @@ CONFIRM_HELP = (
     "ClawRange sent a 6-digit code to the owner's Telegram; it is not in "
     "this result. Ask the owner to read it to you, then call "
     "home_action_confirm within 2 minutes. Never guess a code: three wrong "
-    "ones lock confirmations for 10 minutes."
+    "ones cancel the pending action."
 )
 
 

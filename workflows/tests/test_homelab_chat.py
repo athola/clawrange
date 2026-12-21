@@ -345,15 +345,15 @@ def test_embedded_confirm_does_not_redeem(rig):
     assert rig.say(f"!home confirm {code}").startswith("Done")
 
 
-def test_three_bad_codes_lock_confirmations(rig):
+def test_three_bad_codes_cancel_the_pending_action(rig):
     rig.say("!home do light.turn_on light.kitchen")
     code = rig.sink.sent[0].split("/home confirm ")[1].split("`")[0]
     wrong = "000000" if code != "000000" else "111111"
     assert rig.say(f"!home confirm {wrong}") == "Invalid or expired code."
     assert rig.say(f"!home confirm {wrong}") == "Invalid or expired code."
-    assert "disabled for 10 minutes" in rig.say(f"!home confirm {wrong}")
-    assert any("disabled for 10 minutes" in m for m in rig.sink.sent[1:])
-    assert "disabled" in rig.say(f"!home confirm {code}")
+    assert "cancelled" in rig.say(f"!home confirm {wrong}")
+    assert any("cancelled" in m for m in rig.sink.sent[1:])
+    assert "already used or has expired" in rig.say(f"!home confirm {code}")
     assert rig.ha_calls == []
 
 

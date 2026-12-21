@@ -337,13 +337,12 @@ def monitors_from_kuma(page: Any, heartbeat: Any) -> tuple[Monitor, ...]:
 _MD_SPECIALS = "_*`["
 
 
-def safe_label(text: str, limit: int = 40) -> str:
-    """Make an attacker-chosen string safe to put in a Telegram message.
+def plain_label(text: str, limit: int = 40) -> str:
+    """An attacker-chosen string made safe for JSON a model reads.
 
-    Control characters go, whitespace collapses, the result is capped at
-    ``limit`` characters (ellipsis included, counted before escaping), and
-    legacy Markdown specials are backslash-escaped so one odd hostname cannot
-    make Telegram reject the whole message.
+    Control characters go, whitespace collapses and the result is capped at
+    ``limit`` characters, ellipsis included. Nothing is escaped: use
+    ``safe_label`` for text that goes into a Telegram message.
     """
     if not isinstance(text, str):
         return ""
@@ -355,4 +354,15 @@ def safe_label(text: str, limit: int = 40) -> str:
     clean = " ".join(spaced.split())
     if len(clean) > limit:
         clean = clean[: max(limit - 1, 0)].rstrip() + "…" if limit > 0 else ""
-    return "".join("\\" + ch if ch in _MD_SPECIALS else ch for ch in clean)
+    return clean
+
+
+def safe_label(text: str, limit: int = 40) -> str:
+    """Make an attacker-chosen string safe to put in a Telegram message.
+
+    ``plain_label``, then legacy Markdown specials are backslash-escaped so
+    one odd hostname cannot make Telegram reject the whole message.
+    """
+    return "".join(
+        "\\" + ch if ch in _MD_SPECIALS else ch for ch in plain_label(text, limit)
+    )

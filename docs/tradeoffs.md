@@ -19,7 +19,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 | TR-021 | execute | accepted | Z.AI replaced by `claude-sub`: tmux-driven `claude` CLI on the subscription, tools stay with OpenClaw |
 | TR-020 | specify | accepted | Homelab watch is pull-only: polls HA, Kuma and the scanner census; never logs in to the router |
 | TR-019 | specify | accepted | Homelab data stays out of brain pages and LLM prompts (own table, internal census network, `[homelab]` history strip) |
-| TR-018 | specify | accepted | HA actions: empty allowlist, hard-denied domains, out-of-band single-use code, lockout |
+| TR-018 | specify | accepted | HA actions: empty allowlist, hard-denied domains, out-of-band single-use code, per-action attempts (changed by TR-032) |
 | TR-017 | specify | accepted | Homelab alerts: baseline first, debounce, flood collapse; batteries and updates are report-only |
 | TR-016 | execute | accepted | `create_app()` factory; chat commands and heartbeat take the brain, never `from app import` |
 | TR-015 | execute | accepted | Proxy token: env SecretRef, workspace-only file tools, one-time state migration, startup secrets audit |
@@ -113,28 +113,36 @@ is not built.
     (Socket.IO with an admin login only), as TR-031 found for maintenance.
   - A separate `security_alerts` tool: dropped for `alerts_recent` with
     `source=homelab_watch`, one tool per route.
-  - A global lockout after bad codes, as the HA actions have (TR-018):
-    rejected here. Any bearer caller could block the owner's confirms for
-    longer than a code lives.
+  - A global lockout after bad codes, as TR-018 had: rejected, for the
+    settings and for the HA actions. Any bearer caller, a prompt-injected
+    Claude among them, could block the owner's confirms for longer than a
+    code lives.
 - **Changes TR-019**: beyond TR-031's `/net` reply, Claude now gets the
   new-device window (sanitized hostnames, MACs, IPs, first seen), per-CVE
   KEV detail and the hardening plan. They stay out of OpenClaw's LLM
   history and brain pages.
-- **Keeps TR-018**: the code reaches Telegram only and never a reply, a
-  log line or the alert log. The HA actions keep their own code store and
-  lockout; moving them to `ConfirmationCodes` is a change to TR-018 for
-  the owner to decide.
+- **Changes TR-018**: the HA actions move to the same
+  `ConfirmationCodes` store. A wrong code counts against the actions
+  pending at that moment, an action that takes 3 is cancelled and the
+  owner is told on Telegram, and a wrong code with nothing pending counts
+  for nothing. Action codes are limited to one per 10 s and 20 an hour,
+  looser than settings (one per 30 s, 5 an hour). What TR-018 kept stays:
+  the code reaches Telegram only, never a reply, a log line or the alert
+  log, and is bound to the exact service and entity.
 - **Keeps TR-020**: no router login. The plan is text.
 - **Negative consequences**: an applied override is invisible in the
   committed profile: read it with `GET /homelab/settings`. Codes live in
-  memory and are lost on a restart. Every status or plan call runs a live
-  observation of all sources.
+  memory and are lost on a restart. A status or plan call reads every
+  source live unless one did in the last 60 s (`OBS_REUSE`), so a
+  check-in can lag the network by up to a minute.
 - **Reversibility**: HIGH. Drop `security_tools.register` from
   `connector/server.py` and the routes from `homelab_api.py`. Clearing the
   `settings` row returns the watch to the profile; a rewritten port
   baseline is relearned with `accept_ports` or by deleting it.
 - **Evidence**: `workflows/homelab/security.py`,
   `workflows/homelab/security_service.py`, `workflows/homelab/codes.py`,
+  `homelab/actions.new_codes`, `service.confirm_action`,
+  `workflows/tests/test_homelab_service.py`,
   `connector/security_tools.py`, `workflows/tests/test_homelab_security.py`,
   `connector/tests/test_security_tools.py`.
 
@@ -879,6 +887,9 @@ is not built.
   in 10 minutes lock confirmations for 10 minutes, to achieve actions that
   injected text cannot trigger, accepting two messages per action and no
   garage or lock control from chat at all.
+- **Changed by TR-032**: the global lockout is gone. Codes live in
+  `homelab/codes.ConfirmationCodes`, shared with monitoring settings: per
+  pending action attempts, a send limit, no count while nothing is pending.
 - **Changed by TR-031**: the Claude connector can send `/home do` and
   `/home confirm`. The code still reaches only Telegram, so Claude
   cannot run an action alone; a code the owner did not ask for means do

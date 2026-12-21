@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from errors import UpstreamError
-from homelab import service, sources
+from homelab import actions, service, sources
 from homelab.config import HomelabConfig
 from homelab.models import Census, Device, EntityState, Observation
 
@@ -368,9 +368,9 @@ async def test_undeliverable_code_is_discarded(ha_calls):
     assert out.startswith("Invalid") and ha_calls == []
 
 
-async def _issue(cfg=CFG, service_name="light.turn_on", entity="light.kitchen"):
+async def _issue(cfg=CFG, service_name="light.turn_on", entity="light.kitchen", at=T0):
     sink = Sink()
-    await service.request_action(cfg, service_name, entity, T0, sink)
+    await service.request_action(cfg, service_name, entity, at, sink)
     return sink.sent[0].split("/home confirm ")[1].split("`")[0]
 
 
@@ -412,33 +412,6 @@ async def test_confirm_reports_ha_failure_without_token(monkeypatch):
     code = await _issue()
     out = await service.confirm_action(CFG, code, T0, Sink())
     assert "failed" in out and "500" in out and TOKEN not in out
-
-
-@pytest.mark.asyncio
-async def test_lockout_after_three_bad_codes(ha_calls):
-    sink = Sink()
-    code = await _issue()
-    for i in range(2):
-        out = await service.confirm_action(
-            CFG, "000000", T0 + timedelta(seconds=i), sink
-        )
-        assert out == "Invalid or expired code."
-    out = await service.confirm_action(CFG, "000001", T0 + timedelta(seconds=3), sink)
-    assert "disabled for 10 minutes" in out
-    assert len(sink.sent) == 1 and "disabled for 10 minutes" in sink.sent[0]
-
-    # even the right code is refused during the lockout, with no new alert
-    out = await service.confirm_action(CFG, code, T0 + timedelta(minutes=5), sink)
-    assert "disabled" in out and ha_calls == []
-    assert len(sink.sent) == 1
-
-    # after the lockout a fresh code works
-    later = T0 + timedelta(minutes=11)
-    fresh = Sink()
-    await service.request_action(CFG, "light.turn_on", "light.kitchen", later, fresh)
-    new_code = fresh.sent[0].split("/home confirm ")[1].split("`")[0]
-    out = await service.confirm_action(CFG, new_code, later, sink)
-    assert out.startswith("Done")
 
 
 @pytest.mark.asyncio
@@ -585,47 +558,6 @@ def test_incomplete_source_is_flagged_in_health(brain_db):
 
 
 @pytest.mark.asyncio
-async def test_replayed_code_does_not_count_toward_lockout(ha_calls):
-    sink = Sink()
-    code = await _issue()
-    assert (await service.confirm_action(CFG, code, T0, sink)).startswith("Done")
-    for i in range(5):
-        out = await service.confirm_action(
-            CFG, code, T0 + timedelta(seconds=i + 1), sink
-        )
-        assert out == "That code was already used or has expired."
-    assert sink.sent == []
-    fresh = await _issue()
-    out = await service.confirm_action(CFG, fresh, T0 + timedelta(seconds=9), sink)
-    assert out.startswith("Done")
-
-
-@pytest.mark.asyncio
-async def test_unissued_code_still_counts_toward_lockout():
-    sink = Sink()
-    for i in range(3):
-        out = await service.confirm_action(CFG, f"00000{i}", T0, sink)
-    assert "disabled" in out
-
-
-@pytest.mark.asyncio
-async def test_failed_lockout_notice_is_logged(caplog):
-    sink = Sink(ok=False)
-    with caplog.at_level("WARNING", logger="clawrange.homelab"):
-        for i in range(3):
-            await service.confirm_action(CFG, f"00000{i}", T0, sink)
-    assert "lockout notice" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_eviction_of_a_pending_code_is_logged(caplog):
-    with caplog.at_level("WARNING", logger="clawrange.homelab.actions"):
-        for _ in range(6):
-            await _issue()
-    assert "dropped the oldest unredeemed" in caplog.text
-
-
-@pytest.mark.asyncio
 async def test_unknown_entity_gets_no_code():
     cfg = HomelabConfig.from_block(
         {
@@ -678,3 +610,92 @@ def test_bad_local_file_degrades_health_without_leaking_detail(brain_db, tmp_pat
     full = service.health(brain_db, cfg, detail=True, now=T0)
     assert "cannot be read" in full["sources"]["ha"]["local_error"]
     assert str(tmp_path) not in json.dumps(full)
+
+
+# ─── wrong codes: per-request attempts, no global lockout (TR-032) ────
+
+
+@pytest.mark.asyncio
+async def test_three_wrong_codes_cancel_the_pending_action(ha_calls):
+    sink = Sink()
+    code = await _issue()
+    wrong = "000000" if code != "000000" else "111111"
+    for i in range(2):
+        out = await service.confirm_action(CFG, wrong, T0 + timedelta(seconds=i), sink)
+        assert out == "Invalid or expired code."
+    out = await service.confirm_action(CFG, wrong, T0 + timedelta(seconds=3), sink)
+    assert "cancelled" in out
+    assert len(sink.sent) == 1 and "cancelled" in sink.sent[0]
+    # the cancelled code is gone, and running it now does nothing
+    out = await service.confirm_action(CFG, code, T0 + timedelta(seconds=4), sink)
+    assert out == "That code was already used or has expired."
+    assert ha_calls == []
+    # no lockout: the owner asks again and the new code works at once
+    fresh = await _issue(at=T0 + timedelta(seconds=30))
+    out = await service.confirm_action(CFG, fresh, T0 + timedelta(seconds=31), sink)
+    assert out.startswith("Done")
+
+
+@pytest.mark.asyncio
+async def test_wrong_codes_with_nothing_pending_lock_nobody_out(ha_calls):
+    sink = Sink()
+    for i in range(10):
+        out = await service.confirm_action(CFG, f"00000{i % 10}", T0, sink)
+        assert out == "Invalid or expired code."
+    assert sink.sent == []
+    code = await _issue(at=T0 + timedelta(seconds=1))
+    out = await service.confirm_action(CFG, code, T0 + timedelta(seconds=2), sink)
+    assert out.startswith("Done")
+
+
+@pytest.mark.asyncio
+async def test_replayed_code_counts_no_attempt(ha_calls):
+    sink = Sink()
+    code = await _issue()
+    assert (await service.confirm_action(CFG, code, T0, sink)).startswith("Done")
+    pending = await _issue(at=T0 + timedelta(seconds=10))
+    for i in range(5):
+        out = await service.confirm_action(
+            CFG, code, T0 + timedelta(seconds=11 + i), sink
+        )
+        assert out == "That code was already used or has expired."
+    assert sink.sent == []
+    out = await service.confirm_action(CFG, pending, T0 + timedelta(seconds=20), sink)
+    assert out.startswith("Done")
+
+
+@pytest.mark.asyncio
+async def test_expired_action_code_is_refused(ha_calls):
+    code = await _issue()
+    out = await service.confirm_action(
+        CFG, code, T0 + actions.CODE_TTL + timedelta(seconds=1), Sink()
+    )
+    assert out == "That code was already used or has expired."
+    assert ha_calls == []
+
+
+@pytest.mark.asyncio
+async def test_failed_cancellation_notice_is_logged(caplog):
+    await _issue()
+    with caplog.at_level("WARNING", logger="clawrange.homelab"):
+        for i in range(3):
+            await service.confirm_action(CFG, f"99999{i}", T0, Sink(ok=False))
+    assert "cancellation notice" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_requests_are_rate_limited(ha_calls):
+    await _issue()
+    sink = Sink()
+    out = await service.request_action(
+        CFG, "light.turn_on", "light.kitchen", T0 + timedelta(seconds=5), sink
+    )
+    assert "wait" in out and "Nothing was run" in out and sink.sent == []
+
+
+@pytest.mark.asyncio
+async def test_eviction_of_a_pending_code_is_logged(caplog):
+    with caplog.at_level("WARNING", logger="clawrange.homelab.actions"):
+        for i in range(6):
+            await _issue(at=T0 + timedelta(seconds=10 * i))
+    assert "dropped the oldest unredeemed" in caplog.text
