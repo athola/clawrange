@@ -110,8 +110,8 @@ A settings change takes two steps. The proposal is a dry run unless
 `dry_run=false`; then workflows sends a 6-digit code to Telegram, valid
 for 5 minutes and once. You read the code to Claude and it confirms. A
 wrong code counts against each pending change, and a change that takes
-3 wrong codes is cancelled; a wrong code while nothing is pending counts
-for nothing. At most 5 changes wait at once (the oldest goes), and a code
+3 wrong codes is cancelled, and Telegram tells you so; a wrong code
+while nothing is pending counts for nothing. At most 5 changes wait at once (the oldest goes), and a code
 is sent at most every 30 seconds and 5 times an hour (429 otherwise).
 Codes live in memory, so a restart forgets them. Overrides only add to
 the profile and its `local_file`, thresholds only move stricter

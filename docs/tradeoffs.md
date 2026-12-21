@@ -93,9 +93,10 @@ is not built.
     for the watch, health, the daily report and `/home` and `/net`.
   - `homelab/codes.ConfirmationCodes` holds the codes: 6 digits from
     `secrets`, 5 minutes, single use, at most 5 pending. A wrong code
-    counts against each pending proposal and drops one after 3; with
-    nothing pending it counts for nothing, so no caller can lock the owner
-    out. A code is sent at most every 30 seconds and 5 times an hour. The
+    counts against each pending proposal and drops one after 3, and
+    Telegram says so (as for HA actions; that notice has no code, so it
+    may sit in the alert log); with nothing pending it counts for
+    nothing, so no caller can lock the owner out. A code is sent at most every 30 seconds and 5 times an hour. The
     code goes to Telegram through `notify_private` (off the alert log). The
     confirm re-plans under the watch lock and refuses a stale proposal.
   - Both connector tools that change settings carry `destructiveHint`

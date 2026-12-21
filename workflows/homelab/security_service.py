@@ -19,7 +19,7 @@ import telegram
 from errors import UpstreamError
 
 from . import security, service, sources
-from .codes import ConfirmationCodes, InvalidCode, Throttled
+from .codes import Cancelled, ConfirmationCodes, InvalidCode, Throttled
 from .config import HomelabConfig
 from .models import WatchState
 
@@ -223,20 +223,45 @@ def _apply(brain_db, the_plan: dict[str, Any], now: datetime) -> dict[str, Any]:
     return {"done": the_plan["summary"], "settings": the_plan["settings"]["after"]}
 
 
+async def _announce_cancel(notify) -> None:
+    try:
+        sent = bool(
+            await notify(
+                "ClawRange: a pending monitoring change took 3 wrong codes and "
+                "was cancelled. Nothing changed. Propose it again if you still "
+                "want it."
+            )
+        )
+    except Exception:
+        logger.exception("homelab security: notify raised")
+        sent = False
+    if not sent:
+        logger.warning(
+            "homelab security: could not deliver the cancellation notice to Telegram"
+        )
+
+
 async def confirm(
     brain_db,
     cfg: HomelabConfig,
     code: Any,
     *,
     now: datetime | None = None,
+    notify=None,
 ) -> dict[str, Any]:
     """Redeem a code and apply its change, re-checked against current state.
 
     Raises InvalidCode for a wrong, used or expired code and ValueError when
-    the settings changed since the proposal.
+    the settings changed since the proposal. When wrong codes cancel a
+    pending change, the owner is told on Telegram, as for HA actions; the
+    notice carries no code, so it may go on the alert log.
     """
     now = now or _utcnow()
-    proposed = _codes.redeem(code, now)
+    try:
+        proposed = _codes.redeem(code, now)
+    except Cancelled:
+        await _announce_cancel(notify or telegram.notify)
+        raise
     # Hold the watch lock: accept_ports and rollback rewrite the watch state.
     async with service._watch_lock:
         # Re-plan against what is stored now: an earlier confirm may have

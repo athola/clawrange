@@ -1111,3 +1111,68 @@ def test_summary_text_for_claude_is_not_markdown_escaped():
     out = security.security_summary(_obs(census=cen), state, WatchConfig())
     row = out["network"]["new_devices"]["in_window_universal"][0]
     assert row["hostname"] == "nas_box*1" and row["interface"] == "bridge_lan"
+
+
+# ─── a cancelled settings change is announced on Telegram, as HA's is ──
+
+
+class _Notes:
+    def __init__(self, ok=True):
+        self.ok, self.sent = ok, []
+
+    async def __call__(self, text):
+        self.sent.append(text)
+        return self.ok
+
+
+async def _real_proposal(brain_db, cfg, at=NOW):
+    sink = _Notes()
+    await security_service.propose(
+        brain_db,
+        cfg,
+        {"kind": "threshold", "op": "set", "name": "source_down_after", "value": 2},
+        dry_run=False,
+        now=at,
+        notify=sink,
+    )
+    return sink.sent[0].split("this code within 5 minutes: ")[1].split("\n")[0]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_settings_change_is_announced(brain_db):
+    security_service.reset()
+    brain_db.homelab_put("watch", _state().to_dict())
+    cfg = HomelabConfig.from_block(BLOCK)
+    code = await _real_proposal(brain_db, cfg)
+    wrong = "000000" if code != "000000" else "111111"
+    notes = _Notes()
+    for i in range(2):
+        with pytest.raises(security_service.InvalidCode) as exc:
+            await security_service.confirm(brain_db, cfg, wrong, now=NOW, notify=notes)
+        assert "cancelled" not in str(exc.value)
+    assert notes.sent == []
+    with pytest.raises(security_service.InvalidCode) as exc:
+        await security_service.confirm(brain_db, cfg, wrong, now=NOW, notify=notes)
+    assert "cancelled" in str(exc.value)
+    assert len(notes.sent) == 1 and "cancelled" in notes.sent[0]
+    assert code not in notes.sent[0]
+    with pytest.raises(security_service.InvalidCode):
+        await security_service.confirm(brain_db, cfg, code, now=NOW, notify=notes)
+    assert security_service.load_settings(brain_db)["thresholds"] == {}
+    security_service.reset()
+
+
+@pytest.mark.asyncio
+async def test_failed_settings_cancellation_notice_is_logged(brain_db, caplog):
+    security_service.reset()
+    brain_db.homelab_put("watch", _state().to_dict())
+    cfg = HomelabConfig.from_block(BLOCK)
+    await _real_proposal(brain_db, cfg)
+    with caplog.at_level("WARNING", logger="clawrange.homelab.security"):
+        for i in range(3):
+            with pytest.raises(security_service.InvalidCode):
+                await security_service.confirm(
+                    brain_db, cfg, f"99999{i}", now=NOW, notify=_Notes(ok=False)
+                )
+    assert "cancellation notice" in caplog.text
+    security_service.reset()
