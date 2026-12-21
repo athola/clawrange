@@ -7,6 +7,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
 | TR-032 | execute | proposed | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
+| TR-031 | execute | accepted | Connector runs Telegram's commands through `POST /commands/run`; HA actions keep the Telegram code; snooze and quiet mode |
 | TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
@@ -104,6 +105,104 @@ is not built.
   for the connector path; alert texts already did through `alerts_recent`.
   An applied override is invisible in the committed profile: read it with
   `GET /homelab/settings`.
+## TR-031: The connector runs Telegram's commands through one route; HA actions keep the Telegram code
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the owner wanting to do
+  from Claude Duet everything the Telegram bot does (2026-12-19), facing
+  command rules that live in `chat_commands` and the registry (tasks,
+  `/home` and `/net`, `/todo`, `/sched`, `/scan`, `/projects`,
+  `/marketing`, `/persona`, `/tier`, help), we decided that **the connector sends each command to
+  `POST /commands/run`, which answers it through the same interception
+  path a Telegram turn takes** (`llm_proxy._answer_by_code`), with typed
+  tools for the common ones and `clawrange_command` for the rest. This
+  achieves one behaviour from either place (whole-message rules,
+  allowlists, replies), accepting that the connector now has write,
+  cancel and device tools, which TR-026 left out.
+- **How it works**:
+  - `POST /commands/run {text}` needs the bearer token. Text that is not
+    a command never reaches an LLM and returns `handled: false`; a
+    command that uses one itself (`/scan web`, `/persona reflect`, a
+    schedule run) still does. It does not take the heartbeat message,
+    drops the reply's marker line and logs through the same redaction as
+    `/v1/chat/completions` (confirmation codes and `/ledger` hidden).
+  - `/ledger` is refused with 403 before any dispatch, whether it is the
+    whole text or leads any line of it, and `clawrange_command` refuses
+    it first with the reason. Its replies carry amounts and client
+    aliases, and this route's replies go into Claude's context, so the
+    ledger stays Telegram only (TR-022 unchanged).
+  - Typed tools check their arguments first (ids as one word, entity ids
+    as `domain.name`, codes as 6 ASCII digits, one-line text that cannot
+    start another command), so each can only send the one command it
+    names. `clawrange_command` takes one line too, so a harmless first
+    line cannot carry a second command on the last-line fallback.
+  - Tools that cancel work, change a device or silence monitoring
+    (`task_cancel`, `home_action_confirm`, `schedule_pause`,
+    `homelab_snooze`, `homelab_quiet`, `clawrange_command`) carry
+    `destructiveHint`, so clients ask the owner first: `stack_status`
+    carries outside alert text (TR-030), and pausing the alarm is the
+    destructive act in a monitoring system.
+  - `home_action_request` is `/home do`: the one-time code still goes to
+    Telegram only, inside `telegram.private()`, and never into the tool
+    result or the alert log. `home_action_confirm` is `/home confirm`
+    with the code the owner reads there. Claude alone cannot run an HA
+    action, which keeps TR-018's out-of-band step.
+  - New: snooze and quiet mode, `POST /homelab/snooze` and
+    `/homelab/quiet`, stored in `homelab_state` (`mutes`) under their
+    own lock, so a request never waits for a watch pass. Muting puts an
+    alert off and never loses it. A snoozed HA entity is not marked
+    alerted and a snoozed Kuma monitor's *down* status is not recorded,
+    so one still down when the snooze ends alerts on the next pass; an
+    *up* status is recorded silently, so one that recovered says
+    nothing. Quiet mode treats every entity and monitor that way and
+    also holds source health (a failure is counted, not announced; the
+    recovery of an outage announced before quiet mode waits) and the
+    census (its baseline is left untouched), so whatever is still true
+    when it ends alerts then.
+  - Limits: a snooze lasts at most 7 days and at most 20 are active;
+    quiet mode lasts at most 4 hours from when it started, however
+    often it is extended. A snooze target must exist: an HA entity Home
+    Assistant lists (or, while HA is unreachable, one the watch holds as
+    unavailable), or a Kuma monitor by name or id (Kuma names first, a
+    monitor may be named `nas.local`; `ha:` and `kuma:` prefixes pick).
+- **Options weighed**:
+  - One typed tool per command over REST: the rules (`/task cancel` on a
+    finished task, `/sched run` by name, the HA allowlist) would be
+    copied into the connector and drift. Rejected.
+  - Send the confirmation code back in the tool result: one prompt
+    injection could then request and confirm in the same turn. Rejected.
+  - Uptime Kuma's own maintenance mode: Kuma has no REST API for it; it
+    needs its Socket.IO API with an admin login, a new credential and
+    dependency in workflows, and the watch reads only the public status
+    page (TR-020). Quiet mode covers ClawRange's alerts instead; Kuma's
+    own notifications are not changed.
+- **Changes TR-026**: deletes stay out as tools of their own, but
+  `/task cancel`, schedule runs, pause and resume, and `/sched add` and
+  `rm` (through `clawrange_command`) are reachable. Persona approval is
+  still not exposed.
+- **Changes TR-018**: Claude now sends `/home do`. The action is still
+  protected by the code that only reaches Telegram, but text Claude
+  reads could make it ask for one: a code the owner did not ask for
+  means do not read it out.
+- **Changes TR-019**: `home` and `network_status` put `[homelab]` replies
+  (entity names, census hostnames, open ports) into Claude's context,
+  beyond what TR-030 allowed for `homelab_status` and alerts. They are
+  still never forwarded to OpenClaw's LLM or stored in brain pages.
+- **Changes TR-030**: the connector gains write paths, not only read
+  tools.
+- **Keeps TR-022**: the ledger is the one command group left out. Its
+  replies would put money and client aliases into a model's context,
+  which TR-022 rules out; adding it later means changing TR-022 first.
+- **Reversibility**: HIGH. Drop `controls.register` from
+  `connector/server.py`; the route answers nothing without a token. The
+  mute routes and any stored `mutes` row stay behind until removed; an
+  expired row does nothing.
+- **Evidence**: `connector/controls.py`, `workflows/llm_proxy.py`
+  (`run_command`), `workflows/homelab/service.py` (snooze, quiet),
+  `connector/tests/test_controls.py`, `workflows/tests/test_homelab_chat.py`,
+  `workflows/tests/test_homelab_findings.py`,
+  `workflows/tests/test_homelab_mutes.py`.
 
 ## TR-030: Claude reads ClawRange's alerts from a log; nothing pushes them
 
@@ -159,6 +258,9 @@ is not built.
   `income_review` notices carry no totals and `/ledger` replies never go
   through `notify` (TR-022). The connector gains a read tool and no write
   path (TR-026).
+- **Changed by TR-031**: the connector now has write paths (the
+  Telegram commands through `POST /commands/run`), so "a read tool and
+  no write path" and "no deletes" above describe this decision only.
 - **Changes TR-019**: homelab watch and report alerts are recorded, so
   their entity and host names reach Claude through `alerts_recent`, as
   they already do through `homelab_status` (TR-026). TR-019's "no model
@@ -420,7 +522,8 @@ is not built.
   - The container starts only with a non-empty allowlist. The workflows
     token stays inside the Docker network.
   - Left out on purpose: deletes, homelab actions (TR-018), persona
-    approval, schedule edits and manual runs.
+    approval, schedule edits and manual runs. Changed by TR-031: the
+    Telegram commands, HA actions with their Telegram code included.
   - The login is checked before a token is issued and again on every
     request, so another GitHub account leaves nothing behind.
   - Registration needs no sign-in, so it stores nothing: every caller gets
@@ -714,6 +817,9 @@ is not built.
   the alert log, so Claude reads them through the owner's connector, as
   it already reads `homelab_status`. The rule above still holds for the
   assistant's prompts, history and brain pages.
+- **Changed by TR-031**: the connector's `home` and `network_status`
+  return `/home` and `/net` replies to the owner's Claude. They are
+  still kept out of OpenClaw's LLM history and brain pages.
 - **Negative consequences**: the marker filter only covers string content;
   if OpenClaw ever reformats stored assistant turns, the strip misses them.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,
@@ -737,6 +843,10 @@ is not built.
   in 10 minutes lock confirmations for 10 minutes, to achieve actions that
   injected text cannot trigger, accepting two messages per action and no
   garage or lock control from chat at all.
+- **Changed by TR-031**: the Claude connector can send `/home do` and
+  `/home confirm`. The code still reaches only Telegram, so Claude
+  cannot run an action alone; a code the owner did not ask for means do
+  not read it out.
 - **Options weighed**: HA's `mcp_server` or the Assist API with exposed
   entities. Rejected for actuation: the MCP "Home Assistant" toolset can
   do anything and needs an admin; exposure scoping is coarse and has no

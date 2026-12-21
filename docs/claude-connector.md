@@ -34,6 +34,57 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `monitoring_change_propose` | `POST /homelab/settings/propose` (dry run unless `dry_run=false`, which sends a code to Telegram) | write |
 | `monitoring_change_confirm` | `POST /homelab/settings/confirm` with the code from Telegram | write |
 
+### Control tools (TR-031)
+
+These send one Telegram chat command to `POST /commands/run`, the path a
+Telegram message takes, so they behave as the command does there
+(`connector/controls.py`). Text that is not a command never reaches an
+LLM; a command that uses one itself (`/scan web`, `/persona reflect`, a
+schedule run) still does, as it would from Telegram. `/ledger` is the
+exception: it is refused, because its replies carry amounts and client
+aliases that never reach a model (TR-022). Use Telegram for the ledger.
+
+| Tool | Command | Kind |
+|------|---------|------|
+| `command_help` | `help` | read |
+| `clawrange_command` | any one-line command, typed as in Telegram (persona, `/sched add`/`rm`, `/scan`, `/projects`, `/marketing`) | can remove things, asks first |
+| `task_recent` | `/task tail` | read |
+| `task_set_priority` | `/task priority <id> <1-5>` | write |
+| `task_cancel` | `/task cancel <id>` | cancels, asks first |
+| `schedule_run` | `/sched run <id or name>` | write, reaches Telegram |
+| `schedule_pause` | `/sched pause <id or name>` | silences a schedule, asks first |
+| `schedule_resume` | `/sched resume <id or name>` | write |
+| `home` | `/home [search]` (profile has `homelab`) | read |
+| `network_status` | `/net` (homelab) | read |
+| `home_action_request` | `/home do <service> <entity>`: the code goes to Telegram (homelab) | write |
+| `home_action_confirm` | `/home confirm <code>` with the code from Telegram (homelab) | changes a device, asks first |
+| `todo_show`, `todo_add` | `/todo`, `/shop` (homelab) | read, write |
+| `homelab_mutes` | `GET /homelab/mutes` (homelab) | read |
+| `homelab_snooze` | `POST /homelab/snooze` (homelab) | silences alerts, asks first |
+| `homelab_quiet` | `POST /homelab/quiet` (homelab) | silences alerts, asks first |
+
+A Home Assistant action takes two steps, as in Telegram: Claude asks for
+it, ClawRange sends the code to Telegram, you read the code to Claude and
+it confirms. The code never reaches Claude any other way. A code you did
+not ask for means: do not read it out.
+
+Snooze keeps the watch's alerts for one HA entity or Kuma monitor quiet
+for up to 7 days (20 at once). If it is still down when the snooze ends,
+it alerts then; if it recovered, nothing is sent. A target must exist: an
+entity Home Assistant lists or a Kuma monitor by name or id (`ha:` and
+`kuma:` prefixes pick one). Quiet mode (up to 4 hours from when it
+started, for a reboot) treats every entity and monitor that way, and also
+holds the watch's other alerts: an unreachable source or a new device
+still true when it ends alerts then. Outbox lines queued before it still
+go out. Neither changes Home Assistant or Uptime Kuma: Kuma's own
+maintenance mode needs its admin login over Socket.IO, which ClawRange
+does not hold.
+
+After an upgrade, update workflows before the connector, or
+`/commands/run` answers 404. Then remove and re-add the connector in
+Claude (a plain reconnect kept the old tool list, TR-030) and check that
+`command_help` is listed.
+
 `homelab_status` and `crm_query` are offered only when the active profile
 turns them on. At startup the connector asks workflows for `/healthz/homelab`
 and `/healthz/crm` and leaves out a tool whose route is missing. It waits up
@@ -45,8 +96,8 @@ so the tools are probed afresh.
 `task_list` returns the 20 newest pending tasks unless asked for another status
 or limit (up to 100), and shortens long results. `task_get` has the full text.
 
-Not exposed on purpose: deletes, homelab actions (they keep the Telegram-only
-confirmation code, TR-018), persona approval, schedule edits and manual runs.
+Not exposed on purpose: delete routes as tools of their own and persona
+approval. Home Assistant actions run only with the Telegram code (TR-018).
 
 The security tools (in `connector/security_tools.py`, registered with the
 homelab tools) change only ClawRange's own monitoring settings, never a device
