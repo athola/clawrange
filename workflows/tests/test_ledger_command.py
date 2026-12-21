@@ -341,3 +341,32 @@ def test_odd_spaces_do_not_hide_a_ledger_line(rig, gap, head, no_homelab_writes)
 
 def test_an_invisible_character_inside_the_word_does_not_hide_it():
     assert chat_commands._extract_ledger_command("/led\u200bger add 450 income x")
+
+
+# ─── The ledger stays off /commands/run (TR-022, TR-031) ───────────
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/ledger list",
+        "/ledger month",
+        "/ledger add 450 income acme",
+        "/ledger undo 1",
+        "!LEDGER verify",
+        "/todo milk\n/ledger add 450 income acme",
+    ],
+)
+def test_commands_run_refuses_the_ledger(rig, text):
+    rig.say("/ledger add 100 income acme")
+    before = rig.brain_db.conn.execute("SELECT count(*) FROM ledger_entries").fetchone()
+    resp = rig.client.post("/commands/run", json={"text": text}, headers=AUTH)
+    assert resp.status_code == 403
+    assert "Telegram only" in resp.json()["detail"]
+    assert "acme" not in resp.text and "100" not in resp.text
+    after = rig.brain_db.conn.execute("SELECT count(*) FROM ledger_entries").fetchone()
+    assert after == before
+
+
+def test_the_ledger_still_answers_from_telegram(rig):
+    assert "acme" in rig.say("/ledger add 100 income acme")

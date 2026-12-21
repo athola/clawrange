@@ -60,21 +60,58 @@ def _ports_text(ports: list[int] | tuple[int, ...] | set[int]) -> str:
     return ", ".join(str(p) for p in sorted(ports)) or "none"
 
 
+# In ``muted``: every Home Assistant entity and Kuma monitor (quiet mode).
+MUTE_ALL = "*"
+
+
+def mute_key(source: str, ident: str) -> str:
+    """The ``muted`` entry for one HA entity ("ha") or Kuma monitor ("kuma")."""
+    return f"{source}:{ident}"
+
+
+def _is_muted(muted: frozenset[str], source: str, ident: str) -> bool:
+    return MUTE_ALL in muted or mute_key(source, ident) in muted
+
+
 def evaluate(
-    state: WatchState, obs: Observation, cfg: WatchConfig
+    state: WatchState,
+    obs: Observation,
+    cfg: WatchConfig,
+    muted: frozenset[str] = frozenset(),
 ) -> tuple[WatchState, list[Alert]]:
-    """Return the next state and the alerts this observation produces."""
+    """Return the next state and the alerts this observation produces.
+
+    Muting never loses an alert, it only puts it off. A muted HA entity is
+    never marked alerted and a muted Kuma monitor's *down* status is not
+    recorded, so one still down when its mute ends alerts on the next pass,
+    and one that recovered in the meantime says nothing. Under ``MUTE_ALL``
+    (quiet mode) source health and the census are held the same way: a
+    failure is counted but not announced, a recovery of an announced outage
+    waits, and the census baseline is left untouched, so whatever is still
+    true when quiet mode ends alerts then.
+    """
     new = copy.deepcopy(state)
     alerts: list[Alert] = []
-    handlers = {"ha": _ha, "kuma": _kuma, "census": _census}
+    quiet = MUTE_ALL in muted
     for source in SOURCES:
         if source not in obs.configured:
             continue
         if getattr(obs, source) is None:
-            _source_failed(new, source, cfg, alerts, obs.errors.get(source, ""))
+            if quiet:
+                new.failures[source] = new.failures.get(source, 0) + 1
+            else:
+                _source_failed(new, source, cfg, alerts, obs.errors.get(source, ""))
             continue
-        _source_ok(new, source, alerts)
-        handlers[source](new, obs, cfg, alerts)
+        if not quiet:
+            _source_ok(new, source, alerts)
+        elif source not in new.down_alerted:
+            new.failures.pop(source, None)  # _source_ok, minus its alert
+        if source == "ha":
+            _ha(new, obs, cfg, alerts, muted)
+        elif source == "kuma":
+            _kuma(new, obs, cfg, alerts, muted)
+        elif not quiet:
+            _census(new, obs, cfg, alerts)
     return new, alerts
 
 
@@ -129,7 +166,13 @@ def _source_ok(st: WatchState, source: str, alerts: list[Alert]) -> None:
 # ─── Home Assistant ─────────────────────────────────────────────────
 
 
-def _ha(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Alert]):
+def _ha(
+    st: WatchState,
+    obs: Observation,
+    cfg: WatchConfig,
+    alerts: list[Alert],
+    muted: frozenset[str] = frozenset(),
+):
     assert obs.ha is not None
     first = not st.learned.get("ha")
     st.learned["ha"] = True
@@ -156,6 +199,7 @@ def _ha(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Alert])
         e
         for e in bad
         if e not in st.ha_alerted
+        and not _is_muted(muted, "ha", e)
         and obs.now - _parse_iso(st.ha_unavailable_since[e], obs.now) >= limit
     )
     if not crossed:
@@ -189,12 +233,24 @@ def _ha(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Alert])
 # ─── Uptime Kuma ────────────────────────────────────────────────────
 
 
-def _kuma(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Alert]):
+def _kuma(
+    st: WatchState,
+    obs: Observation,
+    cfg: WatchConfig,
+    alerts: list[Alert],
+    muted: frozenset[str] = frozenset(),
+):
     assert obs.kuma is not None
     first = not st.learned.get("kuma")
     st.learned["kuma"] = True
     for mon in obs.kuma:
         if mon.status not in (0, 1):  # pending, maintenance, unknown: ignore
+            continue
+        if not first and _is_muted(muted, "kuma", mon.id):
+            # Down is not recorded, so it is compared once unmuted; up is
+            # recorded silently, so a recovery during the mute says nothing.
+            if mon.status == 1:
+                st.kuma_status[mon.id] = 1
             continue
         # A monitor first seen after the baseline is assumed to have been up.
         prev = st.kuma_status.get(mon.id, 1)

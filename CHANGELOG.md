@@ -10,6 +10,12 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Upgrading
 
+- **The connector gains the Telegram commands (TR-031).** Update
+  workflows before the connector, or the new tools get 404 from
+  `/commands/run`. In development the bind-mounted `./workflows`
+  reloads by itself; in production rebuild the workflows image. Then run
+  `make connector-start`, remove and re-add the connector in Claude, and
+  check that `command_help` is listed.
 - **The hot pulse reads Reddit through web search while Reddit is
   retired**, one paid search per project per run (about $0.006 each).
   The marketing profile now seeds it every 2 hours, but an existing
@@ -47,6 +53,20 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   `make persona PROFILE=marketing` to re-render `soul.md`.
 
 ### Added
+
+- **Claude Duet can do what the Telegram bot does.** New connector tools
+  run schedules now, pause and resume them, bump and cancel queued
+  tasks, read `/home` and `/net`, add to the to-do and shopping lists,
+  and run any other chat command except `/ledger`, which stays Telegram
+  only (TR-022), each through `POST /commands/run`, the path a Telegram
+  message takes. A Home Assistant action still needs the
+  code that only reaches Telegram. Tools that cancel work, change a
+  device or silence monitoring ask before they run. See TR-031.
+- **Snooze and quiet mode for the homelab watch.** Snooze one HA entity
+  or Kuma monitor for up to 7 days, or turn on quiet mode for up to 4
+  hours around a reboot (`/homelab/snooze`, `/homelab/quiet`). Alerts are
+  put off, never lost: whatever is still wrong when the mute ends alerts
+  then. Uptime Kuma's own maintenance mode is not changed.
 
 - **Duet's check-ins mention ClawRange's alerts.** The connector's
   `stack_status` now carries Telegram alerts: how many in the last day,
