@@ -936,6 +936,7 @@ async def _handle_home_command(cmd: tuple[str, ...], *, brain_db, profile) -> st
     cfg = HomelabConfig.from_profile(profile) if profile is not None else None
     if cfg is None or not cfg.configured:
         return HOME_NOT_CONFIGURED
+    cfg = homelab_service.effective_config(brain_db, cfg)
     kind = cmd[0]
     if kind == "usage":
         return cmd[1]

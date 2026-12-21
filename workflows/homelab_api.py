@@ -13,11 +13,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
 import auth
 import telegram
-from homelab import service
+from homelab import security_service, service
 from homelab.config import HomelabConfig, warn_incomplete
 from homelab.findings import UNAVAILABLE_STATES
 from homelab.models import SOURCES, Observation
@@ -59,6 +60,19 @@ def _summarize(obs: Observation) -> dict[str, Any]:
     return out
 
 
+class SettingsChange(BaseModel):
+    # Strict: lax mode would turn a JSON true into 1 before validation.
+    kind: StrictStr
+    op: StrictStr | None = None
+    name: StrictStr | None = None
+    value: StrictStr | StrictInt | None = None
+    dry_run: StrictBool = True
+
+
+class SettingsConfirm(BaseModel):
+    code: StrictStr
+
+
 def create_homelab_router(profile) -> APIRouter:
     """Build the homelab router bound to ``profile``'s ``homelab`` block."""
     router = APIRouter(tags=["homelab"])
@@ -70,6 +84,47 @@ def create_homelab_router(profile) -> APIRouter:
         if not cfg.configured:
             return {"status": "disabled"}
         return _summarize(await service.live_observation(cfg))
+
+    @router.get("/homelab/security")
+    async def security_status(request: Request, new_days: int = Query(7, ge=1, le=90)):
+        if not cfg.configured:
+            return {"status": "disabled"}
+        return await security_service.status(
+            request.app.state.brain_db, cfg, new_days=new_days
+        )
+
+    @router.get("/homelab/security/plan")
+    async def security_plan(request: Request):
+        if not cfg.configured:
+            return {"status": "disabled"}
+        return await security_service.plan(request.app.state.brain_db, cfg)
+
+    @router.get("/homelab/settings")
+    def settings(request: Request):
+        return security_service.settings_view(request.app.state.brain_db, cfg)
+
+    @router.post("/homelab/settings/propose")
+    async def settings_propose(body: SettingsChange, request: Request):
+        raw = body.model_dump(exclude={"dry_run"}, exclude_none=True)
+        try:
+            return await security_service.propose(
+                request.app.state.brain_db, cfg, raw, dry_run=body.dry_run
+            )
+        except security_service.Throttled as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/homelab/settings/confirm")
+    async def settings_confirm(body: SettingsConfirm, request: Request):
+        try:
+            return await security_service.confirm(
+                request.app.state.brain_db, cfg, body.code.strip()
+            )
+        except security_service.InvalidCode as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.post("/homelab/watch")
     async def watch_now(request: Request):

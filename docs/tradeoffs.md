@@ -6,7 +6,9 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-032 | execute | accepted | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
 | TR-031 | execute | accepted | Connector runs Telegram's commands through `POST /commands/run`; HA actions keep the Telegram code; snooze and quiet mode |
+| TR-030 | execute | accepted | Every message workflows sends to Telegram is recorded in the brain's `alerts` table; the connector reads it with `alerts_recent` |
 | TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
@@ -17,7 +19,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 | TR-021 | execute | accepted | Z.AI replaced by `claude-sub`: tmux-driven `claude` CLI on the subscription, tools stay with OpenClaw |
 | TR-020 | specify | accepted | Homelab watch is pull-only: polls HA, Kuma and the scanner census; never logs in to the router |
 | TR-019 | specify | accepted | Homelab data stays out of brain pages and LLM prompts (own table, internal census network, `[homelab]` history strip) |
-| TR-018 | specify | accepted | HA actions: empty allowlist, hard-denied domains, out-of-band single-use code, lockout |
+| TR-018 | specify | accepted | HA actions: empty allowlist, hard-denied domains, out-of-band single-use code, per-action attempts (changed by TR-032) |
 | TR-017 | specify | accepted | Homelab alerts: baseline first, debounce, flood collapse; batteries and updates are report-only |
 | TR-016 | execute | accepted | `create_app()` factory; chat commands and heartbeat take the brain, never `from app import` |
 | TR-015 | execute | accepted | Proxy token: env SecretRef, workspace-only file tools, one-time state migration, startup secrets audit |
@@ -56,6 +58,94 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
+
+## TR-032: Security check-ins and monitoring changes from Claude, no router login
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of the owner wanting to check
+  the home network's security health from Claude Duet and to tune and harden
+  it from there (2026-12-19), facing a watch that is pull-only and never
+  logs in to the router (TR-020), we decided that **the connector gets a
+  security summary and a hardening plan that are read-only, and can change
+  ClawRange's own monitoring settings only through a proposal confirmed
+  with a single-use code sent to Telegram**. The hardening plan is RouterOS
+  commands with a rollback each, for the owner to run. This achieves
+  security check-ins from any Claude app without giving any model a path
+  to the router, accepting that hardening stays a manual step.
+- **How it works**:
+  - `homelab/security.py` (pure) builds the summary from the census, the
+    watch state, HA `update.*` entities and Kuma, and the plan from the
+    summary. It says what it cannot see (failed logins, firewall rules,
+    which interface a port listens on, WAN exposure). `overall` is `ok`
+    only when the census was read whole and nothing warns; an unreadable
+    census part warns, no census at all reads `partial`. KEV entries are
+    `info`: KEV names no affected versions, so they never force
+    `attention` on their own.
+  - Overrides live in `homelab_state` key `settings`: CVEs marked reviewed
+    and exact entity ids to ignore (both only add to the profile and its
+    `local_file`, at most 50 each), and watch thresholds inside fixed
+    bounds that only move stricter than the profile (`flood_threshold`
+    either way: it only groups alerts). A looser stored value is ignored.
+    `accept_ports` rewrites the learned port baseline. Each applied change
+    stores what it replaced in `settings_history` (last 10), and `rollback`
+    undoes the newest. `service.effective_config` applies the overrides
+    for the watch, health, the daily report and `/home` and `/net`.
+  - `homelab/codes.ConfirmationCodes` holds the codes: 6 digits from
+    `secrets`, 5 minutes, single use, at most 5 pending. A wrong code
+    counts against each pending proposal and drops one after 3, and
+    Telegram says so (as for HA actions; that notice has no code, so it
+    may sit in the alert log); with nothing pending it counts for
+    nothing, so no caller can lock the owner out. A code is sent at most every 30 seconds and 5 times an hour. The
+    code goes to Telegram through `notify_private` (off the alert log). The
+    confirm re-plans under the watch lock and refuses a stale proposal.
+  - Both connector tools that change settings carry `destructiveHint`
+    (TR-031's rule): ignoring an entity, marking a CVE reviewed or
+    accepting new ports silences monitoring for good.
+- **Options weighed**:
+  - RouterOS REST or SSH from workflows to apply firewall and service
+    changes: rejected. It would add a router credential to the stack and
+    reverse TR-020; the scanner stays the only router client.
+  - A confirm token returned to the caller: rejected. Claude could pass it
+    straight back, so it proves nothing about the owner.
+  - Writing to the profile or `local_file`: rejected. Both are read-only
+    mounts and the floor the overrides cannot go under.
+  - Uptime Kuma monitor edits: not built. Kuma has no REST write API
+    (Socket.IO with an admin login only), as TR-031 found for maintenance.
+  - A separate `security_alerts` tool: dropped for `alerts_recent` with
+    `source=homelab_watch`, one tool per route.
+  - A global lockout after bad codes, as TR-018 had: rejected, for the
+    settings and for the HA actions. Any bearer caller, a prompt-injected
+    Claude among them, could block the owner's confirms for longer than a
+    code lives.
+- **Changes TR-019**: beyond TR-031's `/net` reply, Claude now gets the
+  new-device window (sanitized hostnames, MACs, IPs, first seen), per-CVE
+  KEV detail and the hardening plan. They stay out of OpenClaw's LLM
+  history and brain pages.
+- **Changes TR-018**: the HA actions move to the same
+  `ConfirmationCodes` store. A wrong code counts against the actions
+  pending at that moment, an action that takes 3 is cancelled and the
+  owner is told on Telegram, and a wrong code with nothing pending counts
+  for nothing. Action codes are limited to one per 10 s and 20 an hour,
+  looser than settings (one per 30 s, 5 an hour). What TR-018 kept stays:
+  the code reaches Telegram only, never a reply, a log line or the alert
+  log, and is bound to the exact service and entity.
+- **Keeps TR-020**: no router login. The plan is text.
+- **Negative consequences**: an applied override is invisible in the
+  committed profile: read it with `GET /homelab/settings`. Codes live in
+  memory and are lost on a restart. A status or plan call reads every
+  source live unless one did in the last 60 s (`OBS_REUSE`), so a
+  check-in can lag the network by up to a minute.
+- **Reversibility**: HIGH. Drop `security_tools.register` from
+  `connector/server.py` and the routes from `homelab_api.py`. Clearing the
+  `settings` row returns the watch to the profile; a rewritten port
+  baseline is relearned with `accept_ports` or by deleting it.
+- **Evidence**: `workflows/homelab/security.py`,
+  `workflows/homelab/security_service.py`, `workflows/homelab/codes.py`,
+  `homelab/actions.new_codes`, `service.confirm_action`,
+  `workflows/tests/test_homelab_service.py`,
+  `connector/security_tools.py`, `workflows/tests/test_homelab_security.py`,
+  `connector/tests/test_security_tools.py`.
 
 ## TR-031: The connector runs Telegram's commands through one route; HA actions keep the Telegram code
 
@@ -772,6 +862,9 @@ is not built.
 - **Changed by TR-031**: the connector's `home` and `network_status`
   return `/home` and `/net` replies to the owner's Claude. They are
   still kept out of OpenClaw's LLM history and brain pages.
+- **Changed by TR-032**: `security_status` and `hardening_plan` add the
+  new-device window, per-CVE KEV detail and the plan to what the owner's
+  Claude reads. The same limits hold.
 - **Negative consequences**: the marker filter only covers string content;
   if OpenClaw ever reformats stored assistant turns, the strip misses them.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,
@@ -795,6 +888,9 @@ is not built.
   in 10 minutes lock confirmations for 10 minutes, to achieve actions that
   injected text cannot trigger, accepting two messages per action and no
   garage or lock control from chat at all.
+- **Changed by TR-032**: the global lockout is gone. Codes live in
+  `homelab/codes.ConfirmationCodes`, shared with monitoring settings: per
+  pending action attempts, a send limit, no count while nothing is pending.
 - **Changed by TR-031**: the Claude connector can send `/home do` and
   `/home confirm`. The code still reaches only Telegram, so Claude
   cannot run an action alone; a code the owner did not ask for means do

@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import logging
 import re
-import secrets
-from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
+from .codes import ConfirmationCodes
 from .parse import safe_label
 
 logger = logging.getLogger("clawrange.homelab.actions")
@@ -42,6 +41,9 @@ EXACT_ONLY_DOMAINS = frozenset({"script", "automation"})
 
 CODE_TTL = timedelta(seconds=120)
 MAX_PENDING = 5
+ATTEMPTS = 3
+MIN_INTERVAL = timedelta(seconds=10)
+PER_HOUR = 20
 
 _ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
 _GLOB = re.compile(r"[a-z0-9_]+\.\*")
@@ -124,40 +126,19 @@ def authorize(
     return "not in the allowlist"
 
 
-class PendingActions:
-    """Single-use confirmation codes for actions awaiting a second message."""
+def new_codes() -> ConfirmationCodes:
+    """The code store for HA actions (TR-018, changed by TR-032).
 
-    def __init__(
-        self, ttl: timedelta = CODE_TTL, max_pending: int = MAX_PENDING
-    ) -> None:
-        self._ttl = ttl
-        self._max = max_pending
-        # code -> (service, entity_id, expires), oldest first
-        self._pending: OrderedDict[str, tuple[str, str, datetime]] = OrderedDict()
-
-    def _purge(self, now: datetime) -> None:
-        for code in [c for c, (_, _, exp) in self._pending.items() if exp < now]:
-            del self._pending[code]
-
-    def issue(self, service: str, entity_id: str, now: datetime) -> str:
-        self._purge(now)
-        code = f"{secrets.randbelow(1_000_000):06d}"
-        while code in self._pending:
-            code = f"{secrets.randbelow(1_000_000):06d}"
-        self._pending[code] = (service, entity_id, now + self._ttl)
-        while len(self._pending) > self._max:
-            self._pending.popitem(last=False)
-            # The operator's still-valid code stops working; say so in the log.
-            logger.warning(
-                "homelab: dropped the oldest unredeemed confirmation code "
-                "(more than %d pending)",
-                self._max,
-            )
-        return code
-
-    def redeem(self, code: str, now: datetime) -> tuple[str, str] | None:
-        self._purge(now)
-        entry = self._pending.pop(code, None) if isinstance(code, str) else None
-        if entry is None:
-            return None
-        return entry[0], entry[1]
+    A wrong code counts against the actions pending at that moment, and an
+    action that takes ``ATTEMPTS`` wrong codes is cancelled; with nothing
+    pending a wrong code counts for nothing, so no caller can lock the owner
+    out. Sends are limited more loosely than settings changes: turning a
+    light on and off is a normal pair of requests.
+    """
+    return ConfirmationCodes(
+        ttl=CODE_TTL,
+        max_pending=MAX_PENDING,
+        attempts=ATTEMPTS,
+        min_interval=MIN_INTERVAL,
+        per_hour=PER_HOUR,
+    )

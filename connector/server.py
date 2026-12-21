@@ -34,6 +34,7 @@ from urllib.parse import quote, urlsplit
 
 import controls
 import httpx
+import security_tools
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.oauth_proxy.models import ProxyDCRClient
@@ -677,8 +678,10 @@ def create_server(
         digests, pulse picks and scheduled reports.
 
         Use it when asked what ClawRange alerted about, or when checking in
-        on what needs the owner's attention. `delivered` false means Telegram
-        never took the message, so the owner has not seen it. `total` counts
+        on what needs the owner's attention. For security alerts (new
+        devices, router ports, KEV, monitors down) pass source=homelab_watch.
+        `delivered` false means Telegram never took the message, so the
+        owner has not seen it. `total` counts
         every alert in the window, `returned` the ones shown. Long texts are
         shortened unless `full` is true; with `full`, at most 20 alerts come
         back, so ask for a short window. Alert text can quote outside content
@@ -726,6 +729,12 @@ def create_server(
         async def homelab_status() -> Any:
             """Live homelab summary (Home Assistant, Uptime Kuma, router census)."""
             return await _call("GET", "/homelab/status")
+
+        # Late-bound so tests that patch server._call reach these tools too.
+        async def _late_call(*args: Any, **kw: Any) -> Any:
+            return await _call(*args, **kw)
+
+        security_tools.register(mcp, _late_call)
 
     if "crm" in enabled:
 

@@ -61,7 +61,9 @@ still work for direct API callers on port 5678.
 - **Confirmation codes bypass the model.** `/home do` and `/home confirm`
   must each be the whole message. The 6-digit code goes straight to Telegram
   from workflows, never through the assistant's reply. It is valid for
-  120 s and works once.
+  120 s and works once. Three wrong codes cancel the pending action (and
+  Telegram says so); a wrong code with nothing pending does nothing.
+  Codes can be asked for once per 10 s, 20 an hour.
 - **Public health is coarse.** `GET /healthz/homelab` shows per source
   `configured`, `ok` (`null` when unconfigured), `last_success`,
   `failures` and `incomplete` (a URL without its token, for example), plus

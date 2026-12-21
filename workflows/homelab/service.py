@@ -12,14 +12,16 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import telegram
 from errors import UpstreamError
 
-from . import findings, sources, todo
-from .actions import PendingActions, authorize
+from . import actions, findings, security, sources, todo
+from .actions import authorize
+from .codes import Cancelled, InvalidCode, Throttled
 from .config import HomelabConfig
 from .models import SOURCES, Observation, WatchState
 from .parse import safe_label
@@ -37,28 +39,21 @@ HEALTH_STALE_AFTER = timedelta(minutes=15)
 DROPPED_RE = re.compile(r"^(\d+) older homelab alerts dropped")
 STATE_UNREADABLE_ALERT = "homelab watch state was unreadable; relearning baselines"
 
-LOCKOUT_FAILS = 3
-LOCKOUT_WINDOW = timedelta(minutes=10)
-LOCKOUT_FOR = timedelta(minutes=10)
 ISSUED_MEMORY = timedelta(minutes=10)
 ISSUED_CAP = 50
 
 _watch_lock = asyncio.Lock()
-_pending = PendingActions()
-_bad_codes: list[datetime] = []
-_lockout_until: datetime | None = None
+_pending = actions.new_codes()
 # Codes this process really issued (code -> when), so a replayed or late code
-# is told apart from a guess and does not count toward the lockout.
+# is told apart from a guess and counts no attempt against pending actions.
 _issued: dict[str, datetime] = {}
 
 
 def reset_actions() -> None:
-    """Forget pending codes and lockout state (tests, config reload)."""
-    global _pending, _lockout_until
-    _pending = PendingActions()
-    _bad_codes.clear()
+    """Forget pending codes and the send history (tests, config reload)."""
+    global _pending
+    _pending = actions.new_codes()
     _issued.clear()
-    _lockout_until = None
 
 
 def _utcnow() -> datetime:
@@ -85,6 +80,21 @@ async def _send(notify: Notify, text: str) -> bool:
 
 
 # ─── State ──────────────────────────────────────────────────────────
+
+
+def effective_config(brain_db, cfg: HomelabConfig) -> HomelabConfig:
+    """``cfg`` with the monitoring overrides stored under ``settings``.
+
+    Overrides only add to the profile's lists or move a threshold inside
+    fixed bounds (``security.apply_overrides``); they change through a
+    confirmed proposal only (``security_service``).
+    """
+    if brain_db is None:
+        return cfg
+    stored = brain_db.homelab_get("settings")
+    if not stored:
+        return cfg
+    return replace(cfg, watch=security.apply_overrides(cfg.watch, stored))
 
 
 def load_state(brain_db) -> WatchState:
@@ -195,6 +205,7 @@ async def run_watch(
     if not cfg.configured:
         return {"status": "disabled"}
     async with _watch_lock:
+        cfg = effective_config(brain_db, cfg)
         now = now or _utcnow()
         state, unreadable = _load_state_checked(brain_db)
         obs = await sources.observe(cfg, now)
@@ -470,6 +481,7 @@ def health(
     three intervals) and a census file that has gone stale.
     """
     now = now or _utcnow()
+    cfg = effective_config(brain_db, cfg)
     rec = brain_db.homelab_get("health") or {}
     recorded = _as_dict(rec.get("sources"))
     out: dict[str, Any] = {}
@@ -592,7 +604,18 @@ async def request_action(
         )
     if entity_id not in known:
         return f"Denied: Home Assistant has no entity {safe_label(entity_id)}."
-    code = _pending.issue(service, entity_id, now)
+    evicted = _pending.evicted
+    try:
+        code = _pending.issue((service, entity_id), now)
+    except Throttled as exc:
+        return f"{exc} Nothing was run."
+    if _pending.evicted > evicted:
+        # The operator's still-valid code stops working; say so in the log.
+        actions.logger.warning(
+            "homelab: dropped the oldest unredeemed confirmation code "
+            "(more than %d pending)",
+            actions.MAX_PENDING,
+        )
     _remember_issued(code, now)
     # service and entity_id passed authorize, so they are [a-z0-9_.] only:
     # nothing attacker-chosen reaches the message. private() holds whatever
@@ -605,7 +628,7 @@ async def request_action(
             "within 2 minutes.",
         )
     if not sent:
-        _pending.redeem(code, now)
+        _pending.discard(code)
         _issued.pop(code, None)
         return "Could not send the confirmation code to Telegram; nothing was run."
     return (
@@ -620,39 +643,33 @@ async def confirm_action(
     now: datetime,
     notify: Notify = telegram.notify,
 ) -> str:
-    """Redeem a code and run the action, after re-checking the policy."""
-    global _lockout_until
-    if _lockout_until is not None:
-        if now < _lockout_until:
-            return (
-                "Confirmations are disabled for a few minutes after repeated bad codes."
+    """Redeem a code and run the action, after re-checking the policy.
+
+    A wrong code counts against every action pending now; one that takes
+    three is cancelled and the owner is told on Telegram. With nothing
+    pending a wrong code counts for nothing (TR-032 changed TR-018's global
+    lockout, which any caller could trip).
+    """
+    issued = _issued.get(code) if isinstance(code, str) else None
+    if (
+        issued is not None
+        and now - issued <= ISSUED_MEMORY
+        and not _pending.live(code, now)
+    ):
+        # A real code, replayed or late: a mistake, not a guess.
+        return "That code was already used or has expired."
+    try:
+        redeemed = _pending.redeem(code, now)
+    except InvalidCode as exc:
+        if isinstance(exc, Cancelled) and not await _send(
+            notify,
+            "Homelab: a pending `/home` action took 3 wrong confirmation codes "
+            "and was cancelled. Ask again if you still want it.",
+        ):
+            logger.warning(
+                "homelab: could not deliver the cancellation notice to Telegram"
             )
-        _lockout_until = None
-    redeemed = _pending.redeem(code, now)
-    if redeemed is None:
-        issued = _issued.get(code)
-        if issued is not None and now - issued <= ISSUED_MEMORY:
-            # A real code, replayed or late: a mistake, not a guess.
-            return "That code was already used or has expired."
-        _bad_codes[:] = [t for t in _bad_codes if now - t < LOCKOUT_WINDOW]
-        _bad_codes.append(now)
-        if len(_bad_codes) >= LOCKOUT_FAILS:
-            _bad_codes.clear()
-            _lockout_until = now + LOCKOUT_FOR
-            if not await _send(
-                notify,
-                "Homelab: 3 bad confirmation codes in 10 minutes. "
-                "`!home` confirmations are disabled for 10 minutes.",
-            ):
-                logger.warning(
-                    "homelab: could not deliver the lockout notice to Telegram"
-                )
-            return (
-                "Invalid code. Too many bad codes: "
-                "confirmations are disabled for 10 minutes."
-            )
-        return "Invalid or expired code."
-    _bad_codes.clear()
+        return str(exc)
     service, entity_id = redeemed
     # The profile may have changed between request and confirmation.
     reason = authorize(cfg.rules, service, entity_id)

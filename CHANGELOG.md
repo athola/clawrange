@@ -10,6 +10,12 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Upgrading
 
+- **Security check-ins from Claude (TR-032).** Update workflows before
+  the connector, or the new tools get 404. Then run
+  `make connector-start`, remove and re-add the connector in Claude, and
+  check that `security_status` is listed. Keep `FASTMCP_LOG_LEVEL` above
+  DEBUG on the connector: DEBUG logs tool arguments, confirmation codes
+  included.
 - **The connector gains the Telegram commands (TR-031).** Update
   workflows before the connector, or the new tools get 404 from
   `/commands/run`. In development the bind-mounted `./workflows`
@@ -54,6 +60,16 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Added
 
+- **Home network security from Claude Duet (TR-032).** `security_status`
+  gives a verdict and findings (new devices, router ports against the
+  baseline, MikroTik KEV entries to check, pending updates, monitors
+  down), and `hardening_plan` gives RouterOS commands with a rollback each,
+  for you to run; ClawRange still never logs in to the router.
+  `monitoring_change_propose` and `monitoring_change_confirm` mark a CVE
+  reviewed, ignore an entity, tighten a watch threshold, accept the
+  router's current ports or roll back, each applied only with a code sent
+  to Telegram. Routes: `/homelab/security`, `/homelab/security/plan`,
+  `/homelab/settings[/propose|/confirm]`.
 - **Claude Duet can do what the Telegram bot does.** New connector tools
   run schedules now, pause and resume them, bump and cancel queued
   tasks, read `/home` and `/net`, add to the to-do and shopping lists,
@@ -133,6 +149,14 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Changed
 
+- **`/home confirm` has no lockout any more (TR-032 changes TR-018).**
+  A wrong code counts against the actions pending at that moment; one
+  that takes 3 is cancelled and Telegram says so. A wrong code with
+  nothing pending counts for nothing, so a caller without a code can no
+  longer lock you out for 10 minutes. Asking for codes is limited to one
+  per 10 seconds and 20 an hour. Settings changes from Claude use the
+  same store (`homelab/codes.py`) and the same Telegram notice when wrong
+  codes cancel one.
 - The marketing profile describes `skrills` as what it is: a tool that
   syncs skills, commands, agents and MCP servers across coding agents,
   driven from its CLI or over MCP. It was listed as a trade-skill Chrome
