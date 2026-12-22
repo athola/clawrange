@@ -104,7 +104,8 @@ approval. Home Assistant actions run only with the Telegram code (TR-018).
 only ClawRange's own monitoring settings, never a device: the hardening
 plan is text, and ClawRange never logs in to the router (TR-020). For the
 security alerts already sent, use `alerts_recent` with
-`source=homelab_watch`.
+`source=homelab_watch`, and `source=homelab` for the notice sent when
+wrong codes cancel a monitoring change or a `/home` action.
 
 A settings change takes two steps. The proposal is a dry run unless
 `dry_run=false`; then workflows sends a 6-digit code to Telegram, valid

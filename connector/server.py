@@ -668,8 +668,8 @@ def create_server(
             Field(
                 description="Only one sender: a schedule id such as hot_pulse "
                 "or homelab_watch, or heartbeat, watchdog, balance-guard, "
-                "startup, tier, homelab (a /home confirm result) or other "
-                "(no sender named)",
+                "startup, tier, homelab (wrong codes cancelled a /home action "
+                "or a monitoring change) or other (no sender named)",
             ),
         ] = None,
         full: bool = False,
@@ -679,7 +679,8 @@ def create_server(
 
         Use it when asked what ClawRange alerted about, or when checking in
         on what needs the owner's attention. For security alerts (new
-        devices, router ports, KEV, monitors down) pass source=homelab_watch.
+        devices, router ports, KEV, monitors down) pass source=homelab_watch;
+        for requests cancelled by wrong codes pass source=homelab.
         `delivered` false means Telegram never took the message, so the
         owner has not seen it. `total` counts
         every alert in the window, `returned` the ones shown. Long texts are

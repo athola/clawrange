@@ -4,10 +4,12 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 import llm_proxy
+import telegram
 from app import create_app, init_profile
 from homelab import findings, security, security_service, service, sources
 from homelab.config import HomelabConfig
@@ -1179,3 +1181,28 @@ async def test_failed_settings_cancellation_notice_is_logged(brain_db, caplog):
                 )
     assert "cancellation notice" in caplog.text
     security_service.reset()
+
+
+def test_the_cancellation_notice_is_logged_as_homelab(api, telegram_sink, monkeypatch):
+    """It was recorded as "other", so asking Claude for homelab alerts missed
+    it. A cancelled /home action already carries "homelab"."""
+    rows = []
+
+    async def delivered(*args, **kwargs):
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(telegram, "BOT_TOKEN", "123:ABC")
+    monkeypatch.setattr(telegram, "CHAT_ID", "1")
+    monkeypatch.setattr(telegram, "_call", delivered)
+    monkeypatch.setattr(telegram, "_alert_sink", lambda *row: rows.append(row))
+    change = {"kind": "threshold", "name": "battery_low", "value": 30}
+    api.post(
+        "/homelab/settings/propose", headers=AUTH, json={**change, "dry_run": False}
+    )
+    code = _code(telegram_sink[-1])
+    wrong = "000000" if code != "000000" else "111111"
+    for _ in range(3):
+        api.post("/homelab/settings/confirm", headers=AUTH, json={"code": wrong})
+    [(source, text, sent)] = rows
+    assert (source, sent) == ("homelab", True)
+    assert "cancelled" in text and code not in text

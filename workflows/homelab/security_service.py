@@ -226,13 +226,15 @@ def _apply(brain_db, the_plan: dict[str, Any], now: datetime) -> dict[str, Any]:
 
 async def _announce_cancel(notify) -> None:
     try:
-        sent = bool(
-            await notify(
-                "ClawRange: a pending monitoring change took 3 wrong codes and "
-                "was cancelled. Nothing changed. Propose it again if you still "
-                "want it."
+        # The same sender name as a cancelled /home action in the alert log.
+        with telegram.alert_source("homelab"):
+            sent = bool(
+                await notify(
+                    "ClawRange: a pending monitoring change took 3 wrong codes "
+                    "and was cancelled. Nothing changed. Propose it again if you "
+                    "still want it."
+                )
             )
-        )
     except Exception:
         logger.exception("homelab security: notify raised")
         sent = False
