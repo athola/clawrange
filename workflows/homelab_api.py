@@ -13,18 +13,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
 import auth
 import telegram
 from homelab import security_service, service
 from homelab.config import HomelabConfig, warn_incomplete
-from homelab.findings import UNAVAILABLE_STATES
-from homelab.models import SOURCES, Observation
+from homelab.findings import split_watched
+from homelab.models import SOURCES, Observation, WatchConfig
 
 
-def _summarize(obs: Observation) -> dict[str, Any]:
+def _summarize(obs: Observation, watch: WatchConfig) -> dict[str, Any]:
     sources: dict[str, Any] = {}
     for source in SOURCES:
         configured = source in obs.configured
@@ -38,7 +38,10 @@ def _summarize(obs: Observation) -> dict[str, Any]:
     counts: dict[str, int] = {}
     if obs.ha is not None:
         counts["entities"] = len(obs.ha)
-        counts["unavailable"] = sum(1 for e in obs.ha if e.state in UNAVAILABLE_STATES)
+        split = split_watched(obs.ha, watch.ignore_entities)
+        counts["unavailable"] = len(split.unavailable)
+        counts["unknown"] = len(split.unknown)
+        counts["ignored"] = len(obs.ha) - len(split.watched)
     if obs.kuma is not None:
         counts["monitors"] = len(obs.kuma)
         counts["monitors_down"] = sum(1 for m in obs.kuma if m.status == 0)
@@ -76,17 +79,28 @@ class SettingsConfirm(BaseModel):
 def create_homelab_router(profile) -> APIRouter:
     """Build the homelab router bound to ``profile``'s ``homelab`` block."""
     router = APIRouter(tags=["homelab"])
-    cfg = HomelabConfig.from_profile(profile)
-    warn_incomplete(cfg)
+    warn_incomplete(HomelabConfig.from_profile(profile))
+
+    def current_config() -> HomelabConfig:
+        """Built per request, as the watch and /home do, so an edit to
+        ``local_file`` reaches every surface at once, with no restart."""
+        return HomelabConfig.from_profile(profile)
+
+    config = Depends(current_config)
 
     @router.get("/homelab/status")
-    async def status():
+    async def status(request: Request, cfg: HomelabConfig = config):
         if not cfg.configured:
             return {"status": "disabled"}
-        return _summarize(await service.live_observation(cfg))
+        eff = service.effective_config(request.app.state.brain_db, cfg)
+        return _summarize(await service.live_observation(cfg), eff.watch)
 
     @router.get("/homelab/security")
-    async def security_status(request: Request, new_days: int = Query(7, ge=1, le=90)):
+    async def security_status(
+        request: Request,
+        cfg: HomelabConfig = config,
+        new_days: int = Query(7, ge=1, le=90),
+    ):
         if not cfg.configured:
             return {"status": "disabled"}
         return await security_service.status(
@@ -94,17 +108,19 @@ def create_homelab_router(profile) -> APIRouter:
         )
 
     @router.get("/homelab/security/plan")
-    async def security_plan(request: Request):
+    async def security_plan(request: Request, cfg: HomelabConfig = config):
         if not cfg.configured:
             return {"status": "disabled"}
         return await security_service.plan(request.app.state.brain_db, cfg)
 
     @router.get("/homelab/settings")
-    def settings(request: Request):
+    def settings(request: Request, cfg: HomelabConfig = config):
         return security_service.settings_view(request.app.state.brain_db, cfg)
 
     @router.post("/homelab/settings/propose")
-    async def settings_propose(body: SettingsChange, request: Request):
+    async def settings_propose(
+        body: SettingsChange, request: Request, cfg: HomelabConfig = config
+    ):
         raw = body.model_dump(exclude={"dry_run"}, exclude_none=True)
         try:
             return await security_service.propose(
@@ -116,7 +132,9 @@ def create_homelab_router(profile) -> APIRouter:
             raise HTTPException(400, str(exc)) from exc
 
     @router.post("/homelab/settings/confirm")
-    async def settings_confirm(body: SettingsConfirm, request: Request):
+    async def settings_confirm(
+        body: SettingsConfirm, request: Request, cfg: HomelabConfig = config
+    ):
         try:
             return await security_service.confirm(
                 request.app.state.brain_db, cfg, body.code.strip()
@@ -127,13 +145,13 @@ def create_homelab_router(profile) -> APIRouter:
             raise HTTPException(409, str(exc)) from exc
 
     @router.post("/homelab/watch")
-    async def watch_now(request: Request):
+    async def watch_now(request: Request, cfg: HomelabConfig = config):
         with telegram.alert_source("homelab_watch"):
             return await service.run_watch(
                 request.app.state.brain_db, cfg, notify=telegram.notify
             )
 
-    def _need_config() -> None:
+    def _need_config(cfg: HomelabConfig) -> None:
         if not cfg.configured:
             raise HTTPException(status_code=409, detail="homelab is not configured")
 
@@ -153,8 +171,8 @@ def create_homelab_router(profile) -> APIRouter:
         return service.mutes_view(request.app.state.brain_db)
 
     @router.post("/homelab/snooze")
-    async def snooze(request: Request):
-        _need_config()
+    async def snooze(request: Request, cfg: HomelabConfig = config):
+        _need_config(cfg)
         body = await _body(request)
         try:
             return await service.snooze(
@@ -167,8 +185,8 @@ def create_homelab_router(profile) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/homelab/quiet")
-    async def quiet(request: Request):
-        _need_config()
+    async def quiet(request: Request, cfg: HomelabConfig = config):
+        _need_config(cfg)
         body = await _body(request)
         try:
             return await service.quiet(request.app.state.brain_db, body.get("minutes"))
@@ -176,7 +194,7 @@ def create_homelab_router(profile) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/healthz/homelab")
-    def healthz_homelab(request: Request):
+    def healthz_homelab(request: Request, cfg: HomelabConfig = config):
         return service.health(
             request.app.state.brain_db,
             cfg,

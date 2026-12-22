@@ -25,6 +25,8 @@ from dataclasses import dataclass, field, replace
 
 import httpx
 
+from errors import describe
+
 logger = logging.getLogger("clawrange.embeddings")
 
 DEFAULT_URL = "https://openrouter.ai/api/v1/embeddings"
@@ -93,7 +95,7 @@ async def _embed_batch(
     try:
         resp = await request(inputs, cfg)
     except httpx.HTTPError as exc:
-        logger.warning("embeddings request failed: %s", exc)
+        logger.warning("embeddings request failed: %s", describe(exc))
         return None, False
     if resp.status_code != 200:
         logger.warning("embeddings HTTP %s: %s", resp.status_code, resp.text[:200])

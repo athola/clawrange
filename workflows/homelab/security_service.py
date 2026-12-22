@@ -62,12 +62,13 @@ async def _observe(cfg: HomelabConfig, now: datetime):
     """A live observation, or the last one if it is under OBS_REUSE old.
 
     The sources read depends only on the profile's connection settings, never
-    on the overrides, so one observation serves any effective config.
+    on the overrides, so one observation serves any effective config. Configs
+    are compared by value: each request builds its own.
     """
     global _last_obs
     if _last_obs is not None:
         seen_cfg, obs = _last_obs
-        if seen_cfg is cfg and timedelta(0) <= now - obs.now < OBS_REUSE:
+        if seen_cfg == cfg and timedelta(0) <= now - obs.now < OBS_REUSE:
             return obs
     obs = await sources.observe(cfg, now)
     _last_obs = (cfg, obs)

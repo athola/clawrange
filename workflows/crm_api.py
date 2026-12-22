@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from connectors import run_connector
 from connectors.base import ConnectorNotConfigured
 from crm.query import answer, find_template, run_query
+from errors import describe
 
 logger = logging.getLogger("clawrange.crm.api")
 
@@ -109,7 +110,7 @@ def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
         except Exception as exc:
             # Log the detail server-side only: httpx errors embed the full
             # URL, which can carry a credential in its query string.
-            logger.warning("crm sync %s failed: %s", connector_id, exc)
+            logger.warning("crm sync %s failed: %s", connector_id, describe(exc))
             raise HTTPException(
                 502, f"connector '{connector_id}' sync failed; see server logs"
             )

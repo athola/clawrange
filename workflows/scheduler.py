@@ -26,6 +26,7 @@ import digest
 import telegram
 import tenant_profile
 import watchdog
+from errors import describe
 from generators import GENERATORS, _redact_urls
 from watchdog import register as register_watchdog
 
@@ -365,7 +366,7 @@ def _register_job(scheduler: AsyncIOScheduler, sched: dict, brain_db) -> bool:
             replace_existing=True,
         )
     except Exception as exc:
-        logger.warning("Failed to register job %s: %s", sched["id"], exc)
+        logger.warning("Failed to register job %s: %s", sched["id"], describe(exc))
         return False
     return True
 
@@ -571,7 +572,7 @@ async def run_schedule_now(
         await run_generator(kind, **_job_kwargs(sched, brain_db))
     except Exception as exc:
         now = datetime.now(UTC).isoformat()
-        status = _redact_urls(f"error: {exc}")
+        status = _redact_urls(f"error: {describe(exc)}")
         brain_db.update_schedule_status(sched["id"], now, status)
         return {"status": "error", "schedule_id": sched["id"], "error": status}
     # Generators that record their own outcome (e.g. morning_digest's

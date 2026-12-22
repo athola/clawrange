@@ -18,6 +18,8 @@ from contextvars import ContextVar
 
 import httpx
 
+from errors import describe
+
 logger = logging.getLogger("clawrange.telegram")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -84,7 +86,7 @@ async def _call(
                 f"{API_BASE}/{method}", json={"chat_id": CHAT_ID, **payload}
             )
     except httpx.HTTPError as exc:
-        logger.warning("Telegram %s failed: %s", method, exc)
+        logger.warning("Telegram %s failed: %s", method, describe(exc))
         return None
 
 

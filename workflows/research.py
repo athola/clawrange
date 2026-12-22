@@ -41,7 +41,7 @@ import llm_proxy
 import reddit_search
 import reddit_web
 import tenant_profile
-from errors import UpstreamError
+from errors import UpstreamError, describe
 from github_search import search_repos
 from reddit_search import search_subreddits
 
@@ -437,8 +437,8 @@ async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
                 resp.raise_for_status()
                 root = ET.fromstring(resp.text)
         except Exception as exc:
-            logger.warning("academic.arxiv failed: %s", exc)
-            raise UpstreamError(f"arxiv: {exc}") from exc
+            logger.warning("academic.arxiv failed: %s", describe(exc))
+            raise UpstreamError(f"arxiv: {describe(exc)}") from exc
 
         ns = {"atom": "http://www.w3.org/2005/Atom"}
         out: list[Finding] = []
@@ -485,8 +485,8 @@ async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            logger.warning("academic.s2 failed: %s", exc)
-            raise UpstreamError(f"semantic_scholar: {exc}") from exc
+            logger.warning("academic.s2 failed: %s", describe(exc))
+            raise UpstreamError(f"semantic_scholar: {describe(exc)}") from exc
 
         out: list[Finding] = []
         for item in data.get("data", []):

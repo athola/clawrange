@@ -10,6 +10,10 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Upgrading
 
+- **`GET /homelab/status` changed what `counts.unavailable` means.** It
+  was every entity in state `unavailable` or `unknown`; it is now only
+  watched entities in state `unavailable`. Read `counts.unknown` and
+  `counts.ignored` for the rest. The number will drop.
 - **Security check-ins from Claude (TR-032).** Update workflows before
   the connector, or the new tools get 404. Then run
   `make connector-start`, remove and re-add the connector in Claude, and
@@ -165,6 +169,19 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- **`homelab_status` counted ignored entities as unavailable.** It
+  reported 74 unavailable while the daily report said 8: it added
+  "unknown" to "unavailable" and skipped the ignore list. It now counts
+  as the report does (one shared helper), with `unavailable`, `unknown`
+  and `ignored` apart.
+- **An edit to `ha-local.yaml` reaches the `/homelab/*` routes without a
+  restart.** They kept the copy read at startup, so Claude saw the old
+  ignore list and actions while the watch and `/home` used the new ones.
+- **A failed fetch now logs the error type.** During the 2026-12-20 DNS
+  outage every Telegram failure read `sendMessage failed: ` with nothing
+  after it; it now names the error (`ConnectError`). The GitHub, Reddit,
+  deals, rundown, research, embeddings, CRM and OpenRouter balance logs do
+  the same.
 - `PATCH /sched/{id}` applies every field it is sent. A body with
   `paused` used to drop `cron` and `kwargs` and still answer 200, so
   `{"cron": "*/30 * * * *", "paused": false}` resumed the old cron. Now

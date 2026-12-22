@@ -51,8 +51,10 @@ Tailscale and Caddy gateway.
     profile's `auth` block into outbound request headers (connector
     sources and the REST CRM adapter)
   - `clock.py`: `utcnow_iso`, the timestamp format every store writes
-  - `errors.py`: `UpstreamError`, raised when a scanner, the LLM tiers or
-    a fetch failed, so callers never read an outage as an empty result
+  - `errors.py`: `describe` (names an exception's type, for logs) and
+    `http_reason` (URL-free fetch failure), plus `UpstreamError`, raised
+    when a scanner, the LLM tiers or a fetch failed, so callers never read
+    an outage as an empty result
   - `rundown.py`, `deals.py`, `deal_sources.py`: daily outreach and
     homelab deal rundowns
   - `brain.py`, `brain_db.py`: persistent knowledge store and task queue
@@ -392,7 +394,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   See `docs/multi-tenant-guide.md` for profile authoring.
 
 **Homelab watch (mounted only when the profile defines `homelab`)**
-- `GET  /homelab/status`: live observation summary per source
+- `GET  /homelab/status`: live observation summary per source; HA counts
+  match the daily report (`unavailable` and `unknown` exclude the
+  `ignored` entities)
 - `GET  /homelab/security` (`?new_days=` 1 to 90) and
   `GET /homelab/security/plan`: security summary and hardening plan
 - `GET  /homelab/settings`, `POST /homelab/settings/propose`

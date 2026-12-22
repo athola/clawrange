@@ -10,13 +10,16 @@ from __future__ import annotations
 import copy
 import fnmatch
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 
 from .models import (
     SOURCES,
     Alert,
     Census,
     Device,
+    EntityState,
     Observation,
     WatchConfig,
     WatchState,
@@ -43,6 +46,26 @@ KEV_NOTE = "KEV lists no affected versions; check MikroTik's advisory."
 
 def is_ignored(entity_id: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(entity_id, p) for p in patterns)
+
+
+class WatchedEntities(NamedTuple):
+    """Home Assistant entities the watch looks at, and those with no state."""
+
+    watched: list[EntityState]
+    unavailable: list[EntityState]
+    unknown: list[EntityState]
+
+
+def split_watched(
+    entities: Iterable[EntityState], ignore: tuple[str, ...]
+) -> WatchedEntities:
+    """The one place that counts states, so every surface gives one number."""
+    watched = [e for e in entities if not is_ignored(e.entity_id, ignore)]
+    return WatchedEntities(
+        watched,
+        [e for e in watched if e.state in ALERT_STATES],
+        [e for e in watched if e.state in UNAVAILABLE_STATES - ALERT_STATES],
+    )
 
 
 def _aware(value: datetime) -> datetime:

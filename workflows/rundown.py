@@ -27,7 +27,7 @@ import github_search
 import llm_proxy
 import tenant_profile
 from brain_db import project_list
-from errors import UpstreamError
+from errors import UpstreamError, describe
 from reddit_search import SearchHealth
 
 logger = logging.getLogger("clawrange.rundown")
@@ -486,7 +486,7 @@ async def synthesize(
     try:
         draft = await llm_proxy._llm_call(prompt, max_tokens=1500)
     except Exception as exc:
-        logger.warning("rundown: synthesis failed: %s", exc)
+        logger.warning("rundown: synthesis failed: %s", describe(exc))
         return None
     return await check_capabilities(projects, draft) if draft else draft
 
@@ -538,7 +538,7 @@ async def check_capabilities(projects: list[dict], draft: str) -> str:
     try:
         reply = await llm_proxy._llm_call(prompt, max_tokens=50)
     except Exception as exc:
-        logger.warning("rundown: capability check failed: %s", exc)
+        logger.warning("rundown: capability check failed: %s", describe(exc))
         return draft
     reply = reply or ""
     if _CHECK_NONE_RE.fullmatch(reply) or not _CHECK_LIST_RE.fullmatch(reply):

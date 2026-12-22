@@ -30,7 +30,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
-from errors import UpstreamError
+from errors import UpstreamError, describe
 
 logger = logging.getLogger("clawrange.reddit")
 
@@ -276,7 +276,7 @@ async def _feed_search(
                     "Reddit feed r/%s -> HTTP %d", sub_name, resp.status_code
                 )
         except Exception as exc:
-            logger.warning("Reddit feed r/%s failed: %s", sub_name, exc)
+            logger.warning("Reddit feed r/%s failed: %s", sub_name, describe(exc))
             health.record("error")
         health.feeds[key] = posts
     cached = health.feeds[key]
@@ -454,18 +454,20 @@ async def search_subreddits(
                 health.record(200)
                 looked += 1
             except Exception as exc:
-                logger.warning("Reddit search failed for r/%s: %s", sub_name, exc)
+                logger.warning(
+                    "Reddit search failed for r/%s: %s", sub_name, describe(exc)
+                )
                 health.record(getattr(exc, "status_code", None) or "error")
                 failed += 1
                 continue
     except Exception as exc:
-        logger.warning("Reddit API error: %s", exc)
+        logger.warning("Reddit API error: %s", describe(exc))
         health.record("error")
-        raise UpstreamError(f"Reddit API error: {exc}") from exc
+        raise UpstreamError(f"Reddit API error: {describe(exc)}") from exc
     try:
         await reddit.close()
     except Exception as exc:  # the searches already ran; keep their results
-        logger.warning("Reddit client close failed: %s", exc)
+        logger.warning("Reddit client close failed: %s", describe(exc))
 
     _raise_if_blind(looked, failed, health)
     results.sort(key=lambda p: p.score, reverse=True)
@@ -539,10 +541,10 @@ async def search_all(
             if health is not None:
                 health.record(resp.status_code)
         except Exception as exc:
-            logger.warning("Reddit all-search '%s' failed: %s", topic, exc)
+            logger.warning("Reddit all-search '%s' failed: %s", topic, describe(exc))
             if health is not None:
                 health.record("error")
-            raise UpstreamError(f"Reddit all-search failed: {exc}") from exc
+            raise UpstreamError(f"Reddit all-search failed: {describe(exc)}") from exc
         if resp.status_code != 200:
             logger.warning("Reddit all-search '%s' -> HTTP %d", topic, resp.status_code)
             raise UpstreamError(f"Reddit all-search: HTTP {resp.status_code}")
@@ -550,7 +552,9 @@ async def search_all(
             payload = resp.json()
         except ValueError as exc:
             logger.warning("Reddit all-search '%s': bad JSON: %s", topic, exc)
-            raise UpstreamError(f"Reddit all-search: bad JSON: {exc}") from exc
+            raise UpstreamError(
+                f"Reddit all-search: bad JSON: {describe(exc)}"
+            ) from exc
 
     for child in payload.get("data", {}).get("children", []):
         post = _post_from_json(child.get("data", {}) or {}, cutoff, seen_ids)
@@ -644,7 +648,9 @@ async def _public_search(
                     continue
                 payload = resp.json()
             except Exception as exc:
-                logger.warning("Reddit public search r/%s failed: %s", sub_name, exc)
+                logger.warning(
+                    "Reddit public search r/%s failed: %s", sub_name, describe(exc)
+                )
                 health.record("error")
                 failed += 1
                 continue

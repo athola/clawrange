@@ -33,7 +33,7 @@ import tenant_profile
 from brain_db import project_list
 from connectors import run_connector
 from crm import get_adapter
-from errors import UpstreamError
+from errors import UpstreamError, describe
 from homelab import report as homelab_report
 from homelab import service as homelab_service
 from homelab import sources as homelab_sources
@@ -824,7 +824,7 @@ async def _discover_emerging(
                 "morning_digest: discovery search failed for %s/%s: %s",
                 slug,
                 query,
-                exc,
+                describe(exc),
             )
             continue
 
@@ -1534,7 +1534,7 @@ async def pipeline_generator(
             run_connector, spec, adapter, http_client=http_client
         )
     except Exception as exc:
-        logger.warning("pipeline: connector %s failed: %s", connector, exc)
+        logger.warning("pipeline: connector %s failed: %s", connector, describe(exc))
         if schedule_id:
             _record_status(
                 brain_db, schedule_id, f"error ({_redact_urls(str(exc))})", now

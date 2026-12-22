@@ -13,7 +13,15 @@ import telegram
 import tenant_profile
 from app import create_app, init_profile
 from homelab import service, sources
-from homelab.models import Census, Device, EntityState, Monitor, Observation
+from homelab.models import (
+    Census,
+    Device,
+    EntityState,
+    Monitor,
+    Observation,
+    WatchConfig,
+)
+from homelab.report import render_home
 from tenant_profile import Profile
 
 TOKEN = "homelab-api-token"
@@ -99,6 +107,96 @@ def test_status_summarizes_without_hostnames(api, failing_ha):
     assert body["sources"]["kuma"] == {"configured": False, "ok": None}
     assert body["counts"] == {"devices": 1, "randomized_devices": 0}
     assert "printer" not in json.dumps(body) and "192.0.2" not in json.dumps(body)
+
+
+def _ha_obs(*entities):
+    async def fake(cfg, now, **kw):
+        return Observation(now=NOW, configured=frozenset({"ha"}), ha=tuple(entities))
+
+    return fake
+
+
+def test_status_counts_match_the_daily_report(api, monkeypatch, brain_db):
+    """Watched entities only, unavailable and unknown apart, like the report;
+    the ignore list (profile, local file and Claude overrides) is counted."""
+    monkeypatch.setattr(
+        sources,
+        "observe",
+        _ha_obs(
+            EntityState("sensor.a", "unavailable", "A"),
+            EntityState("sensor.b", "unknown", "B"),
+            EntityState("sensor.c", "on", "C"),
+            EntityState("sensor.dead", "unavailable", "Dead"),
+            EntityState("sensor.quiet", "unknown", "Quiet"),
+        ),
+    )
+    brain_db.homelab_put(
+        "settings", {"ignore_entities": ["sensor.dead", "sensor.quiet"]}
+    )
+    body = api.get("/homelab/status", headers=AUTH).json()
+    assert body["counts"] == {
+        "entities": 5,
+        "unavailable": 1,
+        "unknown": 1,
+        "ignored": 2,
+    }
+
+
+def test_status_and_daily_report_give_the_same_counts(api, monkeypatch):
+    """The 74-against-8 bug: two surfaces counted the same states apart."""
+    entities = (
+        EntityState("sensor.a", "unavailable", "A"),
+        EntityState("sensor.a2", "unavailable", "A2"),
+        EntityState("sensor.b", "unknown", "B"),
+        EntityState("sensor.c", "on", "C"),
+    )
+    monkeypatch.setattr(sources, "observe", _ha_obs(*entities))
+    counts = api.get("/homelab/status", headers=AUTH).json()["counts"]
+    obs = Observation(now=NOW, configured=frozenset({"ha"}), ha=entities)
+    line = render_home(obs, WatchConfig()).splitlines()[0]
+    assert line == (
+        f"Home Assistant: {counts['entities']} entities, "
+        f"{counts['unavailable']} unavailable, {counts['unknown']} unknown"
+    )
+
+
+def test_a_local_file_edit_reaches_the_api_without_a_restart(
+    brain_db, monkeypatch, tmp_path
+):
+    """The watch and /home re-read local_file on every use; on 2026-12-21 the
+    routes kept the copy from startup (60 ignores against the watch's 34)."""
+    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(
+        sources, "observe", _ha_obs(EntityState("sensor.x", "unavailable", "X"))
+    )
+    local = tmp_path / "ha-local.yaml"
+    local.write_text("ignore_entities: [sensor.x]\n")
+    block = {"home_assistant": {**BLOCK["home_assistant"], "local_file": str(local)}}
+    app = create_app(brain_db=brain_db)
+    init_profile(
+        app,
+        brain_db,
+        profile=Profile(name="t", raw={"homelab": block}),
+        soul_path=str(tmp_path / "soul.md"),
+    )
+    client = TestClient(app)
+
+    def seen():
+        counts = client.get("/homelab/status", headers=AUTH).json()["counts"]
+        settings = client.get("/homelab/settings", headers=AUTH).json()
+        return (
+            counts["unavailable"],
+            counts["ignored"],
+            settings["effective"]["ignore_entities"],
+        )
+
+    assert seen() == (0, 1, 1)
+    local.write_text("ignore_entities: []\n")
+    assert seen() == (1, 0, 0)
+    # a file broken after startup is named, not silently kept or dropped
+    local.write_text("ignore_entities: 5\n")
+    health = client.get("/healthz/homelab").json()
+    assert "ha_local_file" in health["problems"]
 
 
 def test_watch_runs_now(api, failing_ha, monkeypatch):

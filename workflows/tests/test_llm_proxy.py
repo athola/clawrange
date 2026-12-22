@@ -3917,6 +3917,12 @@ class TestEmbeddings:
         r = client.post("/v1/embeddings", json=EMBED_BODY, headers=AUTH_HEADER)
         assert r.status_code == 502
 
+    @patch("embeddings.request", new_callable=AsyncMock)
+    def test_transport_error_without_a_message_names_its_type(self, mock_req, client):
+        mock_req.side_effect = httpx.ConnectError("")
+        r = client.post("/v1/embeddings", json=EMBED_BODY, headers=AUTH_HEADER)
+        assert r.json()["detail"] == "embeddings upstream error: ConnectError"
+
 
 @patch.dict("os.environ", FAKE_ENV)
 @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
@@ -5665,3 +5671,18 @@ class TestPreferredTier:
         ):
             assert asyncio.run(llm_proxy._llm_call("hi"))
         assert calls == ["claude-sub"]
+
+
+@patch.dict("os.environ", FAKE_ENV)
+def test_tier_network_notice_names_an_error_without_a_message():
+    """In a DNS outage the owner's Telegram notice ended at the colon."""
+    tier = llm_proxy.CONFIG["tiers"][0]
+    with (
+        patch(
+            "llm_proxy._call_provider", AsyncMock(side_effect=httpx.ConnectError(""))
+        ),
+        patch("llm_proxy._background_notify") as notify,
+    ):
+        out = asyncio.run(llm_proxy._try_single_tier(tier, {"messages": []}))
+    assert out == (None, None)
+    assert notify.call_args.args[1].endswith(": ConnectError")

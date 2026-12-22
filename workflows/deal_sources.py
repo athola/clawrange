@@ -26,6 +26,7 @@ import httpx
 
 import reddit_search
 from deals import Listing, WatchTarget, parse_price
+from errors import describe
 from reddit_search import SearchHealth
 from rundown import SourceStatus, reddit_status
 
@@ -155,7 +156,7 @@ async def fetch_slickdeals(
             out.extend(parse_feed(text, "Slickdeals"))
         except Exception as exc:
             failures += 1
-            logger.warning("deals: slickdeals '%s' failed: %s", t.query, exc)
+            logger.warning("deals: slickdeals '%s' failed: %s", t.query, describe(exc))
     if targets and failures == len(targets):
         raise RuntimeError(f"all {failures} Slickdeals queries failed")
     return out
@@ -202,7 +203,7 @@ async def _reddit_oauth_new(
                     )
                 health.record(200)
             except Exception as exc:
-                logger.warning("deals: reddit r/%s failed: %s", sub, exc)
+                logger.warning("deals: reddit r/%s failed: %s", sub, describe(exc))
                 health.record(getattr(exc, "status_code", None) or "error")
     finally:
         await reddit.close()
@@ -419,7 +420,9 @@ async def gather(
                 statuses.append(SourceStatus(name, False, str(exc), EBAY_FIX))
             except Exception as exc:
                 logger.warning("deals: %s failed: %r", name, exc)
-                statuses.append(SourceStatus(name, False, f"failed: {exc}"[:120]))
+                statuses.append(
+                    SourceStatus(name, False, f"failed: {describe(exc)}"[:120])
+                )
         if "reddit" in sources:
             subs = list((sources.get("reddit") or {}).get("subreddits") or [])
             try:
@@ -429,7 +432,9 @@ async def gather(
                 statuses.append(status)
             except Exception as exc:
                 logger.warning("deals: reddit failed: %r", exc)
-                statuses.append(SourceStatus("Reddit", False, f"failed: {exc}"[:120]))
+                statuses.append(
+                    SourceStatus("Reddit", False, f"failed: {describe(exc)}"[:120])
+                )
 
     unique: dict[tuple[str, str], Listing] = {}
     for listing in listings:
