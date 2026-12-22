@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel
 
-from errors import UpstreamError
+from errors import UpstreamError, describe
 
 logger = logging.getLogger("clawrange.github")
 
@@ -121,8 +121,8 @@ async def search_repos(
             for item in resp.parsed_data.items
         ]
     except Exception as exc:
-        logger.warning("GitHub repo search failed: %s", exc)
-        raise UpstreamError(f"GitHub repo search failed: {exc}") from exc
+        logger.warning("GitHub repo search failed: %s", describe(exc))
+        raise UpstreamError(f"GitHub repo search failed: {describe(exc)}") from exc
 
 
 async def search_issues(
@@ -149,8 +149,8 @@ async def search_issues(
             for item in resp.parsed_data.items
         ]
     except Exception as exc:
-        logger.warning("GitHub issue search failed: %s", exc)
-        raise UpstreamError(f"GitHub issue search failed: {exc}") from exc
+        logger.warning("GitHub issue search failed: %s", describe(exc))
+        raise UpstreamError(f"GitHub issue search failed: {describe(exc)}") from exc
 
 
 async def get_self_traffic(owner: str, repo: str) -> GitHubTrafficSnapshot | None:
@@ -177,7 +177,9 @@ async def get_self_traffic(owner: str, repo: str) -> GitHubTrafficSnapshot | Non
             fetched_at=datetime.now(UTC).isoformat(),
         )
     except Exception as exc:
-        logger.warning("GitHub traffic fetch failed for %s/%s: %s", owner, repo, exc)
+        logger.warning(
+            "GitHub traffic fetch failed for %s/%s: %s", owner, repo, describe(exc)
+        )
         return None
 
 
@@ -202,5 +204,7 @@ async def check_awesome_list(
         content = base64.b64decode(resp.parsed_data.content).decode()
         return {url: url in content for url in target_urls}
     except Exception as exc:
-        logger.warning("Failed to fetch %s/%s README: %s", list_owner, list_repo, exc)
+        logger.warning(
+            "Failed to fetch %s/%s README: %s", list_owner, list_repo, describe(exc)
+        )
         return None

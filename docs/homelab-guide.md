@@ -209,8 +209,8 @@ checkout.
    them in `config/homelab/ha-local.yaml` (gitignored, mounted read-only),
    set `HOMELAB_HA_LOCAL=/config/homelab/ha-local.yaml` in `.env`, and
    recreate workflows once (`docker compose up -d --no-deps workflows`).
-   After that the watch and the chat commands re-read the file on every
-   use. The file may hold only `ignore_entities` and `actions`, which are
+   After that the watch, the chat commands and the `/homelab/*` routes
+   (so Claude too) re-read the file on every use, with no restart. The file may hold only `ignore_entities` and `actions`, which are
    added to the profile's lists and checked by the same rules,
    `todo_lists` (step 8), and `kev_reviewed`, a list of CVE ids you have checked against the running
    RouterOS (they are counted, not listed, and never alert; re-check them

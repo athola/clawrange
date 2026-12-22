@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 import httpx
 
-from errors import UpstreamError
+from errors import UpstreamError, http_reason
 
 from .config import HomelabConfig
 from .models import Census, EntityState, Monitor, Observation
@@ -42,22 +42,6 @@ TIMEOUT = httpx.Timeout(10.0)
 
 class NotPublished(UpstreamError):
     """HTTP 404: the file or page is not there (an optional census part)."""
-
-
-def _reason(exc: Exception) -> str:
-    """A short, URL-free description of an httpx failure."""
-    if isinstance(exc, httpx.TimeoutException):
-        return "timed out"
-    if isinstance(exc, httpx.HTTPStatusError):
-        return f"HTTP {exc.response.status_code}"
-    if isinstance(exc, httpx.ConnectError):
-        cause = str(exc).lower()
-        if "certificate" in cause or "ssl" in cause or "tls" in cause:
-            return "TLS verification failed"
-        return "connection failed"
-    if isinstance(exc, ValueError):
-        return "response was not valid JSON"
-    return f"request failed ({type(exc).__name__})"
 
 
 def _kuma_verify(cfg: HomelabConfig) -> ssl.SSLContext | bool:
@@ -86,8 +70,8 @@ async def _get_json(
             return resp.json()
     except (httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
-            raise NotPublished(_reason(exc)) from None
-        raise UpstreamError(_reason(exc)) from None
+            raise NotPublished(http_reason(exc)) from None
+        raise UpstreamError(http_reason(exc)) from None
 
 
 async def _optional_json(
@@ -154,7 +138,7 @@ async def call_ha_service(
             resp.raise_for_status()
             return resp.json() if return_response else None
     except (httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise UpstreamError(_reason(exc)) from None
+        raise UpstreamError(http_reason(exc)) from None
 
 
 async def add_todo_item(
@@ -332,7 +316,7 @@ async def observe(
     for source, result in zip(fetchers, results, strict=True):
         if isinstance(result, UpstreamError):
             errors[source] = str(result)
-            # Reasons are URL-free by construction (see _reason).
+            # Reasons are URL-free by construction (see http_reason).
             logger.warning("homelab %s failed: %s", source, result)
         elif isinstance(result, BaseException):
             if not isinstance(result, Exception):

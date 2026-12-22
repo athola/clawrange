@@ -26,6 +26,7 @@ import digest
 import telegram
 import tenant_profile
 import watchdog
+from errors import describe
 from generators import GENERATORS, _redact_urls
 from watchdog import register as register_watchdog
 
@@ -365,7 +366,7 @@ def _register_job(scheduler: AsyncIOScheduler, sched: dict, brain_db) -> bool:
             replace_existing=True,
         )
     except Exception as exc:
-        logger.warning("Failed to register job %s: %s", sched["id"], exc)
+        logger.warning("Failed to register job %s: %s", sched["id"], describe(exc))
         return False
     return True
 

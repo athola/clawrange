@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from errors import UpstreamError
+from errors import UpstreamError, http_reason
 from paper.models import KRAKEN_PAIRS, Bar, Daily
 from paper.rules import weekly_from_daily
 
@@ -37,18 +37,6 @@ _ONE = Decimal("1.00")
 
 class NotConfigured(UpstreamError):
     """The source needs a key that is not set (AC-3.5)."""
-
-
-def _reason(exc: Exception) -> str:
-    if isinstance(exc, httpx.TimeoutException):
-        return "timed out"
-    if isinstance(exc, httpx.HTTPStatusError):
-        return f"HTTP {exc.response.status_code}"
-    if isinstance(exc, httpx.ConnectError):
-        return "connection failed"
-    if isinstance(exc, ValueError):
-        return "response was not valid JSON"
-    return f"request failed ({type(exc).__name__})"
 
 
 async def _get(
@@ -64,7 +52,7 @@ async def _get(
             resp.raise_for_status()
             return json.loads(resp.text, parse_float=Decimal)
     except (httpx.HTTPError, ValueError) as exc:
-        raise UpstreamError(_reason(exc)) from None
+        raise UpstreamError(http_reason(exc)) from None
 
 
 def _dec(value: Any) -> Decimal:

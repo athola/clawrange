@@ -51,8 +51,10 @@ Tailscale and Caddy gateway.
     profile's `auth` block into outbound request headers (connector
     sources and the REST CRM adapter)
   - `clock.py`: `utcnow_iso`, the timestamp format every store writes
-  - `errors.py`: `UpstreamError`, raised when a scanner, the LLM tiers or
-    a fetch failed, so callers never read an outage as an empty result
+  - `errors.py`: `describe` (names an exception's type, for logs) and
+    `http_reason` (URL-free fetch failure), plus `UpstreamError`, raised
+    when a scanner, the LLM tiers or a fetch failed, so callers never read
+    an outage as an empty result
   - `rundown.py`, `deals.py`, `deal_sources.py`: daily outreach and
     homelab deal rundowns
   - `brain.py`, `brain_db.py`: persistent knowledge store and task queue

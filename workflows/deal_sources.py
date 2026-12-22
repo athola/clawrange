@@ -26,6 +26,7 @@ import httpx
 
 import reddit_search
 from deals import Listing, WatchTarget, parse_price
+from errors import describe
 from reddit_search import SearchHealth
 from rundown import SourceStatus, reddit_status
 
@@ -155,7 +156,7 @@ async def fetch_slickdeals(
             out.extend(parse_feed(text, "Slickdeals"))
         except Exception as exc:
             failures += 1
-            logger.warning("deals: slickdeals '%s' failed: %s", t.query, exc)
+            logger.warning("deals: slickdeals '%s' failed: %s", t.query, describe(exc))
     if targets and failures == len(targets):
         raise RuntimeError(f"all {failures} Slickdeals queries failed")
     return out
@@ -202,7 +203,7 @@ async def _reddit_oauth_new(
                     )
                 health.record(200)
             except Exception as exc:
-                logger.warning("deals: reddit r/%s failed: %s", sub, exc)
+                logger.warning("deals: reddit r/%s failed: %s", sub, describe(exc))
                 health.record(getattr(exc, "status_code", None) or "error")
     finally:
         await reddit.close()

@@ -103,7 +103,7 @@ class TestNotify:
             patch("telegram.httpx.AsyncClient", return_value=mock_client),
         ):
             assert await telegram.notify("test") is False
-        assert "ConnectError" in caplog.text
+        assert caplog.messages == ["Telegram sendMessage failed: ConnectError"]
         assert "123:ABC" not in caplog.text
 
 

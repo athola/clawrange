@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from .findings import KEV_NOTE, SOURCE_LABELS, UNAVAILABLE_STATES, is_ignored
+from .findings import KEV_NOTE, SOURCE_LABELS, UNAVAILABLE_STATES, split_watched
 from .models import SOURCES, EntityState, Observation, WatchConfig, WatchState
 from .parse import safe_label
 
@@ -75,16 +75,12 @@ def render_home(obs: Observation, cfg: WatchConfig) -> str:
         lines.append(line)
     else:
         assert obs.ha is not None
-        live = [e for e in obs.ha if not is_ignored(e.entity_id, cfg.ignore_entities)]
+        split = split_watched(obs.ha, cfg.ignore_entities)
+        live = split.watched
+        down = sorted(split.unavailable, key=lambda e: e.entity_id)
         # "unknown" is routine in HA (a button never pressed, a sensor with
         # no reading yet): counted, never listed by name.
-        down = sorted(
-            (e for e in live if e.state == "unavailable"),
-            key=lambda e: e.entity_id,
-        )
-        unknown = sum(
-            1 for e in live if e.state in UNAVAILABLE_STATES - {"unavailable"}
-        )
+        unknown = len(split.unknown)
         summary = f"Home Assistant: {len(obs.ha)} entities, {len(down)} unavailable"
         lines.append(summary + (f", {unknown} unknown" if unknown else ""))
         if down:

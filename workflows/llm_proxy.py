@@ -30,6 +30,7 @@ import telegram
 import tenant_profile
 from commands import REGISTRY
 from commands.registry import Ctx
+from errors import describe
 from homelab import HOMELAB_REPLY_MARKER
 from ledger import LEDGER_REPLY_MARKER
 
@@ -236,7 +237,7 @@ async def _check_openrouter_balance() -> float | None:
             logger.warning("openrouter credits lookup: HTTP %s", resp.status_code)
             _balance_status["error"] = f"HTTP {resp.status_code}"
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-        logger.warning("openrouter credits lookup failed: %s", exc)
+        logger.warning("openrouter credits lookup failed: %s", describe(exc))
         _balance_status["error"] = f"{type(exc).__name__}: {str(exc)[:80]}"
 
     # Back off instead of re-hitting a failing API on every request: stamp
@@ -2010,7 +2011,7 @@ async def chat_completions(
             try:
                 await asyncio.wait_for(telegram.delete_message(status_msg_id), 5)
             except Exception as exc:
-                logger.warning("status message delete failed: %s", exc)
+                logger.warning("status message delete failed: %s", describe(exc))
 
     if is_stream and isinstance(result, JSONResponse):
         return _wrap_json_as_sse(result)

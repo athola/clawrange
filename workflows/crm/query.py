@@ -20,6 +20,8 @@ from datetime import UTC, datetime, timedelta
 
 from pytimeparse import parse as _parse_duration
 
+from errors import describe
+
 logger = logging.getLogger("clawrange.crm.query")
 
 
@@ -154,7 +156,7 @@ async def route_nl(prompt: str, templates: list[dict], *, llm=_default_llm) -> d
     try:
         raw = await llm(instruction)
     except Exception as exc:
-        logger.warning("route_nl: LLM call failed: %s", exc)
+        logger.warning("route_nl: LLM call failed: %s", describe(exc))
         return {"template": None, "params": {}, "llm_unavailable": True}
     if not raw:
         # _default_llm turns an outage into "": not a reply to parse.

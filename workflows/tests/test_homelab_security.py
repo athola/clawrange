@@ -1095,7 +1095,10 @@ async def test_status_then_plan_reuse_one_observation(monkeypatch, brain_db):
     monkeypatch.setattr(sources, "observe", observe)
     cfg = HomelabConfig.from_block(BLOCK)
     await security_service.status(brain_db, cfg, new_days=7, now=NOW)
-    await security_service.plan(brain_db, cfg, now=NOW + timedelta(seconds=30))
+    # each request builds its own config, so equal must be enough to reuse
+    again = HomelabConfig.from_block(BLOCK)
+    assert again is not cfg
+    await security_service.plan(brain_db, again, now=NOW + timedelta(seconds=30))
     assert len(calls) == 1
     await security_service.status(
         brain_db, cfg, new_days=7, now=NOW + security_service.OBS_REUSE
