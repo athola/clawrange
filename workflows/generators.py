@@ -824,7 +824,7 @@ async def _discover_emerging(
                 "morning_digest: discovery search failed for %s/%s: %s",
                 slug,
                 query,
-                exc,
+                describe(exc),
             )
             continue
 

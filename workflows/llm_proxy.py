@@ -1537,7 +1537,9 @@ async def _try_single_tier(
     except httpx.HTTPError as exc:
         _record_failure(tier_name)
         reasons[tier_name] = f"network error ({type(exc).__name__})"
-        _background_notify(tier_name, f"*Network error* on `{tier_name}`: {exc}")
+        _background_notify(
+            tier_name, f"*Network error* on `{tier_name}`: {describe(exc)}"
+        )
         return None, None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         # A 200 with a non-JSON body, an empty/odd `choices`, or a non-dict
@@ -1598,7 +1600,9 @@ async def create_embeddings(
     try:
         resp = await embeddings.request(batch, cfg)
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"embeddings upstream error: {exc}")
+        raise HTTPException(
+            status_code=502, detail=f"embeddings upstream error: {describe(exc)}"
+        )
 
     if resp.status_code != 200:
         raise HTTPException(

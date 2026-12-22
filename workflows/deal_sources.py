@@ -420,7 +420,9 @@ async def gather(
                 statuses.append(SourceStatus(name, False, str(exc), EBAY_FIX))
             except Exception as exc:
                 logger.warning("deals: %s failed: %r", name, exc)
-                statuses.append(SourceStatus(name, False, f"failed: {exc}"[:120]))
+                statuses.append(
+                    SourceStatus(name, False, f"failed: {describe(exc)}"[:120])
+                )
         if "reddit" in sources:
             subs = list((sources.get("reddit") or {}).get("subreddits") or [])
             try:
@@ -430,7 +432,9 @@ async def gather(
                 statuses.append(status)
             except Exception as exc:
                 logger.warning("deals: reddit failed: %r", exc)
-                statuses.append(SourceStatus("Reddit", False, f"failed: {exc}"[:120]))
+                statuses.append(
+                    SourceStatus("Reddit", False, f"failed: {describe(exc)}"[:120])
+                )
 
     unique: dict[tuple[str, str], Listing] = {}
     for listing in listings:
