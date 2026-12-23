@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+import telegram
 from errors import UpstreamError
 from homelab import actions, service, sources
 from homelab.config import HomelabConfig
@@ -699,3 +700,22 @@ async def test_eviction_of_a_pending_code_is_logged(caplog):
         for i in range(6):
             await _issue(at=T0 + timedelta(seconds=10 * i))
     assert "dropped the oldest unredeemed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_actions_are_counted_and_logged_as_homelab(monkeypatch):
+    """The label is set where the notice is sent, not left to the caller."""
+    rows = []
+
+    async def delivered(text):
+        return True
+
+    monkeypatch.setattr(telegram, "_send", delivered)
+    monkeypatch.setattr(telegram, "_alert_sink", lambda *row: rows.append(row))
+    codes = [await _issue(at=T0 + timedelta(seconds=10 * i)) for i in range(2)]
+    wrong = next(c for c in ("000000", "111111", "222222") if c not in codes)
+    for _ in range(3):
+        await service.confirm_action(CFG, wrong, T0 + timedelta(seconds=20))
+    [(source, text, sent)] = rows
+    assert (source, sent) == ("homelab", True)
+    assert "2 pending `/home` actions" in text and "were cancelled" in text

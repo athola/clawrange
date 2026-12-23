@@ -1173,7 +1173,7 @@ async def test_failed_settings_cancellation_notice_is_logged(brain_db, caplog):
     brain_db.homelab_put("watch", _state().to_dict())
     cfg = HomelabConfig.from_block(BLOCK)
     await _real_proposal(brain_db, cfg)
-    with caplog.at_level("WARNING", logger="clawrange.homelab.security"):
+    with caplog.at_level("WARNING", logger="clawrange.homelab"):
         for i in range(3):
             with pytest.raises(security_service.InvalidCode):
                 await security_service.confirm(
@@ -1206,3 +1206,38 @@ def test_the_cancellation_notice_is_logged_as_homelab(api, telegram_sink, monkey
     [(source, text, sent)] = rows
     assert (source, sent) == ("homelab", True)
     assert "cancelled" in text and code not in text
+
+
+@pytest.mark.asyncio
+async def test_the_notice_counts_every_cancelled_change(brain_db):
+    """A wrong code counts against every pending change, so three can cancel
+    several at once; the notice used to say one."""
+    security_service.reset()
+    brain_db.homelab_put("watch", _state().to_dict())
+    cfg = HomelabConfig.from_block(BLOCK)
+    codes = [
+        await _real_proposal(brain_db, cfg, at=NOW + timedelta(seconds=31 * i))
+        for i in range(2)
+    ]
+    wrong = next(c for c in ("000000", "111111", "222222") if c not in codes)
+    notes = _Notes()
+    for _ in range(3):
+        with pytest.raises(security_service.InvalidCode):
+            await security_service.confirm(
+                brain_db, cfg, wrong, now=NOW + timedelta(seconds=60), notify=notes
+            )
+    [notice] = notes.sent
+    assert "2 pending monitoring changes" in notice and "were cancelled" in notice
+    security_service.reset()
+
+
+@pytest.mark.parametrize(
+    ("dropped", "text"),
+    [
+        (1, "a pending change took 4 wrong codes and was cancelled"),
+        (3, "3 pending changes took 4 wrong codes and were cancelled"),
+    ],
+)
+def test_cancelled_says_how_many_and_the_real_limit(dropped, text):
+    exc = codes_mod.Cancelled(dropped, attempts=4)
+    assert exc.sentence("change") == text

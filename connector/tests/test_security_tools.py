@@ -67,7 +67,9 @@ def test_security_alerts_go_through_alerts_recent():
 
     found = asyncio.run(tools())
     assert "security_alerts" not in found
-    assert "source=homelab_watch" in found["alerts_recent"].description
+    text = " ".join(found["alerts_recent"].description.split())
+    assert "monitors down) pass source=homelab_watch;" in text
+    assert "cancelled by wrong codes pass source=homelab." in text
 
 
 def test_security_status_passes_the_window(monkeypatch):

@@ -36,9 +36,20 @@ class InvalidCode(Exception):
 class Cancelled(InvalidCode):
     """A wrong code used up the last attempt of one or more pending codes."""
 
-    def __init__(self, message: str, dropped: int) -> None:
-        super().__init__(message)
+    def __init__(self, dropped: int, attempts: int) -> None:
         self.dropped = dropped
+        self.attempts = attempts
+        super().__init__(
+            f"Invalid code: {self.sentence('request')}; ask again for a new code."
+        )
+
+    def sentence(self, noun: str) -> str:
+        """What happened, for the owner. A wrong code counts against every
+        pending code, so one guess can cancel several at once."""
+        took = f"took {self.attempts} wrong codes and"
+        if self.dropped == 1:
+            return f"a pending {noun} {took} was cancelled"
+        return f"{self.dropped} pending {noun}s {took} were cancelled"
 
 
 @dataclass
@@ -131,9 +142,5 @@ class ConfirmationCodes:
                 del self._pending[key]
                 dropped += 1
         if dropped:
-            raise Cancelled(
-                f"Invalid code. {dropped} pending request(s) took {self.attempts} "
-                "wrong codes and were cancelled; ask again for a new code.",
-                dropped,
-            )
+            raise Cancelled(dropped, self.attempts)
         raise InvalidCode("Invalid or expired code.")

@@ -11,7 +11,6 @@ forgets them.
 
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -22,8 +21,6 @@ from . import security, service, sources
 from .codes import Cancelled, ConfirmationCodes, InvalidCode, Throttled
 from .config import HomelabConfig
 from .models import WatchState
-
-logger = logging.getLogger("clawrange.homelab.security")
 
 CODE_TTL = timedelta(minutes=5)
 MAX_PENDING = 5
@@ -178,17 +175,12 @@ async def propose(
     code = _codes.issue(the_plan, now)
     # The summary is built from validated, length-capped values and fixed text.
     with telegram.private():
-        try:
-            sent = bool(
-                await notify(
-                    "ClawRange monitoring change: "
-                    f"{the_plan['summary']}\nTo apply it, give Claude this code "
-                    f"within 5 minutes: {code}\nIgnore this if you did not ask for it."
-                )
-            )
-        except Exception:
-            logger.exception("homelab security: notify raised")
-            sent = False
+        sent = await service._send(
+            notify,
+            f"ClawRange monitoring change: {the_plan['summary']}\n"
+            f"To apply it, give Claude this code within 5 minutes: {code}\n"
+            "Ignore this if you did not ask for it.",
+        )
     if not sent:
         _codes.discard(code)
         out["code_sent"] = False
@@ -224,26 +216,6 @@ def _apply(brain_db, the_plan: dict[str, Any], now: datetime) -> dict[str, Any]:
     return {"done": the_plan["summary"], "settings": the_plan["settings"]["after"]}
 
 
-async def _announce_cancel(notify) -> None:
-    try:
-        # The same sender name as a cancelled /home action in the alert log.
-        with telegram.alert_source("homelab"):
-            sent = bool(
-                await notify(
-                    "ClawRange: a pending monitoring change took 3 wrong codes "
-                    "and was cancelled. Nothing changed. Propose it again if you "
-                    "still want it."
-                )
-            )
-    except Exception:
-        logger.exception("homelab security: notify raised")
-        sent = False
-    if not sent:
-        logger.warning(
-            "homelab security: could not deliver the cancellation notice to Telegram"
-        )
-
-
 async def confirm(
     brain_db,
     cfg: HomelabConfig,
@@ -262,8 +234,12 @@ async def confirm(
     now = now or _utcnow()
     try:
         proposed = _codes.redeem(code, now)
-    except Cancelled:
-        await _announce_cancel(notify or telegram.notify)
+    except Cancelled as exc:
+        await service.announce_cancel(
+            notify or telegram.notify,
+            f"ClawRange: {exc.sentence('monitoring change')}. Nothing changed. "
+            "Propose it again if you still want it.",
+        )
         raise
     # Hold the watch lock: accept_ports and rollback rewrite the watch state.
     async with service._watch_lock:

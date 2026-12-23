@@ -657,18 +657,6 @@ def test_home_do_hands_the_service_the_private_notifier(monkeypatch, log, sent):
     assert sent and log == []
 
 
-def test_home_confirm_records_as_homelab(monkeypatch, log, sent):
-    async def confirm_action(cfg, code, now, notify):
-        await notify("Locked out after 3 wrong codes")
-        return "locked"
-
-    assert (
-        _home(monkeypatch, ("confirm", "000000"), confirm_action=confirm_action)
-        == "locked"
-    )
-    assert log == [("homelab", "Locked out after 3 wrong codes", True)]
-
-
 def test_the_homelab_watch_route_records_as_homelab_watch(
     monkeypatch, brain_db, log, sent
 ):
