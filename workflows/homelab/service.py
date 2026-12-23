@@ -79,6 +79,15 @@ async def _send(notify: Notify, text: str) -> bool:
         return False
 
 
+async def announce_cancel(notify: Notify, text: str) -> None:
+    """Tell the owner wrong codes cancelled a request, for HA actions and
+    settings alike. The text carries no code, so it goes on the alert log."""
+    with telegram.alert_source("homelab"):
+        sent = await _send(notify, text)
+    if not sent:
+        logger.warning("homelab: could not deliver the cancellation notice to Telegram")
+
+
 # ─── State ──────────────────────────────────────────────────────────
 
 
@@ -660,15 +669,14 @@ async def confirm_action(
         return "That code was already used or has expired."
     try:
         redeemed = _pending.redeem(code, now)
-    except InvalidCode as exc:
-        if isinstance(exc, Cancelled) and not await _send(
+    except Cancelled as exc:
+        await announce_cancel(
             notify,
-            "Homelab: a pending `/home` action took 3 wrong confirmation codes "
-            "and was cancelled. Ask again if you still want it.",
-        ):
-            logger.warning(
-                "homelab: could not deliver the cancellation notice to Telegram"
-            )
+            f"Homelab: {exc.sentence('`/home` action')}. "
+            "Ask again if you still want it.",
+        )
+        return str(exc)
+    except InvalidCode as exc:
         return str(exc)
     service, entity_id = redeemed
     # The profile may have changed between request and confirmation.

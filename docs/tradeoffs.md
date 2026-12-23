@@ -272,8 +272,8 @@ is not built.
     `scheduler.run_generator` names every scheduled, caught-up and manual
     run after its schedule id, and the heartbeat digest, watchdog,
     balance guard, homelab (`homelab_watch` for a watch run, `homelab`
-    for a `/home confirm` result), startup and `/tier/notify` name
-    themselves. A send outside any of these is recorded as `other`.
+    when wrong codes cancel a `/home` action or a monitoring change),
+    startup and `/tier/notify` name themselves. A send outside any of these is recorded as `other`.
   - A failed send retried with the same text within 24 hours (the
     watchdog's recovery notice, a buffered digest line) updates its row
     and counts the attempts. A later, separate send of the same text

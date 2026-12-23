@@ -947,10 +947,9 @@ async def _handle_home_command(cmd: tuple[str, ...], *, brain_db, profile) -> st
                 cfg, cmd[1], cmd[2], now, telegram.notify_private
             )
         if kind == "confirm":
-            with telegram.alert_source("homelab"):
-                return await homelab_service.confirm_action(
-                    cfg, cmd[1], now, telegram.notify
-                )
+            return await homelab_service.confirm_action(
+                cfg, cmd[1], now, telegram.notify
+            )
         obs = await homelab_service.live_observation(cfg, now)
         if kind == "net":
             return homelab_service.render_net_full(

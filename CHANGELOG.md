@@ -169,6 +169,11 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- **A monitoring change cancelled by wrong codes is logged as `homelab`.**
+  The notice reached Telegram but the alert log filed it under `other`,
+  so `alerts_recent` with a homelab source missed it. The notice, for
+  `/home` actions too, also says how many requests were cancelled: one
+  wrong code counts against every pending one.
 - **`homelab_status` counted ignored entities as unavailable.** It
   reported 74 unavailable while the daily report said 8: it added
   "unknown" to "unavailable" and skipped the ignore list. It now counts
