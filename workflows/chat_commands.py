@@ -6,9 +6,9 @@ Shared helpers and state are read from `llm_proxy` at call time, so this
 module never touches `llm_proxy` at import time.
 
 The dispatchers llm_proxy calls (`_dispatch_task_command`,
-`_dispatch_marketing_command`, `_dispatch_persona_command`) take `is_stream`
-and wrap the reply as SSE exactly once; the handlers below them return
-plain text or a synthetic response.
+`_dispatch_marketing_command`, `_dispatch_persona_command`) return a
+synthetic response, which llm_proxy wraps as SSE for a streaming client; the
+handlers below them return plain text or a synthetic response.
 """
 
 import asyncio
@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 import github_search
 import heartbeat
@@ -43,10 +43,9 @@ from tasks_api import TaskCreate
 logger = logging.getLogger("clawrange.chat_commands")
 
 
-def _reply(text: str, is_stream: bool) -> JSONResponse | StreamingResponse:
+def _reply(text: str) -> JSONResponse:
     """The one place a chat command's text becomes a response."""
-    resp = llm_proxy._synthetic_response(text)
-    return llm_proxy._wrap_json_as_sse(resp) if is_stream else resp
+    return llm_proxy._synthetic_response(text)
 
 
 async def _handle_tier_command() -> JSONResponse:
@@ -242,8 +241,8 @@ def _extract_marketing_command(msg: str) -> dict | None:
 
 
 async def _dispatch_marketing_command(
-    cmd: dict, is_stream: bool = False, *, brain_db, scheduler=None
-) -> JSONResponse | StreamingResponse:
+    cmd: dict, *, brain_db, scheduler=None
+) -> JSONResponse:
     """Route parsed marketing commands to handlers.
 
     ``scheduler`` is the live APScheduler (None outside the app lifespan)."""
@@ -266,7 +265,7 @@ async def _dispatch_marketing_command(
         logger.exception("chat command /%s %s failed", verb, subcmd)
         text = f"Error: {exc}"
 
-    return _reply(text, is_stream)
+    return _reply(text)
 
 
 async def _handle_sched_command(
@@ -652,9 +651,7 @@ def _extract_task_command(msg: str) -> dict | None:
     return None
 
 
-async def _dispatch_task_command(
-    cmd: dict, is_stream: bool = False, *, brain_db
-) -> JSONResponse | StreamingResponse:
+async def _dispatch_task_command(cmd: dict, *, brain_db) -> JSONResponse:
     """Route parsed task commands to handlers."""
     if cmd["type"] == "list":
         text = _handle_tasks_list(brain_db)
@@ -666,7 +663,7 @@ async def _dispatch_task_command(
         text = _handle_task_action(cmd["action"], cmd["args"], brain_db)
     else:
         text = "Unknown task command. Try: !task <description> or !tasks"
-    return _reply(text, is_stream)
+    return _reply(text)
 
 
 def _handle_task_command(description: str, brain_db) -> str:
@@ -861,13 +858,12 @@ async def _handle_persona_command(
 
 
 async def _dispatch_persona_command(
-    args: str, is_stream: bool = False, *, brain_db, profile_provider
-) -> JSONResponse | StreamingResponse:
-    """Run a !persona / !learn command and wrap the reply as SSE once."""
-    resp = await _handle_persona_command(
+    args: str, *, brain_db, profile_provider
+) -> JSONResponse:
+    """Run a !persona / !learn command."""
+    return await _handle_persona_command(
         args, brain_db=brain_db, profile_provider=profile_provider
     )
-    return llm_proxy._wrap_json_as_sse(resp) if is_stream else resp
 
 
 # ─── !home / !net Commands ──────────────────────────────────────
@@ -964,12 +960,12 @@ async def _handle_home_command(cmd: tuple[str, ...], *, brain_db, profile) -> st
 
 
 async def _dispatch_home_command(
-    cmd: tuple[str, ...], is_stream: bool = False, *, brain_db, profile
-) -> JSONResponse | StreamingResponse:
+    cmd: tuple[str, ...], *, brain_db, profile
+) -> JSONResponse:
     text = await _handle_home_command(cmd, brain_db=brain_db, profile=profile)
     # The marker leads every reply (usage and denials too) so llm_proxy can
     # keep these turns out of the history it forwards upstream.
-    return _reply(f"{HOMELAB_REPLY_MARKER}\n{text}", is_stream)
+    return _reply(f"{HOMELAB_REPLY_MARKER}\n{text}")
 
 
 # ─── /ledger (TR-022) ────────────────────────────────────────────────
@@ -1017,9 +1013,9 @@ def _handle_ledger_command(cmd: tuple[str, str], *, brain_db, profile) -> str:
 
 
 async def _dispatch_ledger_command(
-    cmd: tuple[str, str], is_stream: bool = False, *, brain_db, profile
-) -> JSONResponse | StreamingResponse:
+    cmd: tuple[str, str], *, brain_db, profile
+) -> JSONResponse:
     text = _handle_ledger_command(cmd, brain_db=brain_db, profile=profile)
     # The marker leads every reply so llm_proxy drops these turns (and the
     # /ledger user turns) from the history it forwards upstream.
-    return _reply(f"{LEDGER_REPLY_MARKER}\n{text}", is_stream)
+    return _reply(f"{LEDGER_REPLY_MARKER}\n{text}")

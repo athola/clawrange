@@ -4601,7 +4601,7 @@ class TestGenericOperatorWording:
             patch.object(llm_proxy, "_llm_call", AsyncMock(return_value="")),
             patch.object(heartbeat, "_build_work_prompt", AsyncMock(return_value="P")),
         ):
-            asyncio.run(heartbeat._handle_heartbeat(False, brain_db=brain_db))
+            asyncio.run(heartbeat._handle_heartbeat(brain_db=brain_db))
         result = brain_db.get_task(task["id"])["result"]
         # The starter profile's placeholder owner.name is "Operator".
         assert "Operator should handle it manually" in result

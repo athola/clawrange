@@ -25,7 +25,7 @@ def ok_reply(text: str = "Here is a proper answer to the question.") -> httpx.Re
 
 def beat(*, brain_db) -> None:
     """Run one heartbeat cycle."""
-    asyncio.run(heartbeat._handle_heartbeat(False, brain_db=brain_db))
+    asyncio.run(heartbeat._handle_heartbeat(brain_db=brain_db))
 
 
 def pending_descs(*, brain_db) -> list[str]:
