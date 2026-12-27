@@ -97,7 +97,7 @@ def test_heartbeat_gets_the_apps_brain_and_profile(two_apps, monkeypatch):
     spy = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(heartbeat, "_handle_heartbeat", spy)
     assert _chat(client_b, "ClawRange heartbeat: check in").status_code == 200
-    spy.assert_awaited_once_with(False, brain_db=db_b, profile=profile)
+    spy.assert_awaited_once_with(brain_db=db_b, profile=profile)
 
 
 # `uvicorn --factory app:create_app` serves the app: importing the module

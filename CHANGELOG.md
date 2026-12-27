@@ -162,6 +162,11 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Changed
 
+- Internal cleanup with no change in behaviour: duplicated helpers have one
+  home each, command replies are turned into a stream in one place, and
+  `init_db` is split into named steps. The marketing profile no longer
+  lists `!remember`, `!recall` and `!page`, which had no handler; run
+  `make persona PROFILE=marketing` to pick that up.
 - **`/home confirm` has no lockout any more (TR-032 changes TR-018).**
   A wrong code counts against the actions pending at that moment; one
   that takes 3 is cancelled and Telegram says so. A wrong code with
