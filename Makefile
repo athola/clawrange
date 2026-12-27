@@ -376,7 +376,7 @@ connector-logs: ## Tail the Claude connector logs
 	@$(CONNECTOR_COMPOSE) logs -f connector
 
 connector-test: ## Offline tests for the Claude connector (auth over HTTP included)
-	@uv run --with-requirements connector/requirements.txt pytest -q connector/tests
+	@uv run --with-requirements connector/requirements.txt python -m pytest -q connector/tests
 
 # The image installs with --require-hashes, so every indirect dependency is
 # pinned and hashed here. Edit connector/requirements.in, then run this.
