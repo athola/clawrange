@@ -12,19 +12,10 @@ import pytest
 
 import deal_sources
 from deals import WatchTarget
-from tests.test_deal_sources import ATOM
+from tests.test_deal_sources import ATOM, _client, _ebay_env
 
 T1 = WatchTarget(name="A", query="rtx 3090", category="gpu", great_price=750.0)
 T2 = WatchTarget(name="B", query="r740", category="server", great_price=500.0)
-
-
-def _client(handler):
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-
-def _ebay_env(monkeypatch):
-    monkeypatch.setenv("EBAY_CLIENT_ID", "id")
-    monkeypatch.setenv("EBAY_CLIENT_SECRET", "secret")
 
 
 def _is_token(request: httpx.Request) -> bool:

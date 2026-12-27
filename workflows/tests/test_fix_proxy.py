@@ -19,6 +19,7 @@ import chat_commands
 import llm_proxy
 import persona_api
 from persona_api import Proposal
+from tests.helpers import ok_reply, patch_balance
 
 TOKEN = "k1-test-token"
 GOOD = {"Authorization": f"Bearer {TOKEN}"}
@@ -142,10 +143,10 @@ class TestPersonaInProcess:
             patch.object(
                 chat_commands, "_handle_persona_command", AsyncMock()
             ) as handler,
-            _balance(50.0),
+            patch_balance(50.0),
         ):
             with patch.object(
-                llm_proxy, "_call_provider", AsyncMock(return_value=_ok())
+                llm_proxy, "_call_provider", AsyncMock(return_value=ok_reply())
             ):
                 _chat(client, text)
         assert not handler.called
@@ -193,18 +194,6 @@ def keys(monkeypatch):
     monkeypatch.setattr(llm_proxy, "_balance_status", {"ok_at": None, "error": None})
 
 
-def _ok(text: str = "Here is a proper answer to the question.") -> httpx.Response:
-    return httpx.Response(
-        200, json={"choices": [{"message": {"role": "assistant", "content": text}}]}
-    )
-
-
-def _balance(value):
-    return patch.object(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=value)
-    )
-
-
 def _text(resp) -> str:
     return json.loads(bytes(resp.body))["choices"][0]["message"]["content"]
 
@@ -217,8 +206,8 @@ FLOOR = llm_proxy.OPENROUTER_BALANCE_FLOOR
 class TestPaidFloor:
     @pytest.mark.parametrize("balance", [None, 4.0, FLOOR])
     def test_paid_denied_when_unknown_or_at_floor(self, keys, balance):
-        call = AsyncMock(return_value=_ok())
-        with _balance(balance), patch.object(llm_proxy, "_call_provider", call):
+        call = AsyncMock(return_value=ok_reply())
+        with patch_balance(balance), patch.object(llm_proxy, "_call_provider", call):
             resp = asyncio.run(llm_proxy._handle_non_streaming(BODY, "openrouter-paid"))
         assert not call.called
         text = _text(resp)
@@ -227,8 +216,8 @@ class TestPaidFloor:
         assert "!paid" not in text
 
     def test_paid_allowed_above_floor(self, keys):
-        call = AsyncMock(return_value=_ok())
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        call = AsyncMock(return_value=ok_reply())
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             resp = asyncio.run(llm_proxy._handle_non_streaming(BODY, "openrouter-paid"))
         assert call.called
         assert json.loads(bytes(resp.body))["_clawrange_tier"] == "openrouter-paid"
@@ -240,19 +229,19 @@ class TestPaidFloor:
 class TestSearchGuard:
     @pytest.mark.parametrize("balance", [None, 3.0, FLOOR])
     def test_search_denied_when_unknown_or_at_floor(self, keys, balance):
-        call = AsyncMock(return_value=_ok())
-        with _balance(balance), patch.object(llm_proxy, "_call_provider", call):
+        call = AsyncMock(return_value=ok_reply())
+        with patch_balance(balance), patch.object(llm_proxy, "_call_provider", call):
             assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) is None
         assert not call.called
 
     def test_search_allowed_above_floor(self, keys):
-        call = AsyncMock(return_value=_ok("Found it."))
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        call = AsyncMock(return_value=ok_reply("Found it."))
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) == "Found it."
 
     def test_search_failures_trip_the_breaker(self, keys):
         call = AsyncMock(return_value=httpx.Response(500, text="boom"))
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             for _ in range(llm_proxy.CIRCUIT_FAILURE_THRESHOLD + 2):
                 asyncio.run(llm_proxy._llm_call("q", web_search=True))
         assert call.call_count == llm_proxy.CIRCUIT_FAILURE_THRESHOLD
@@ -263,7 +252,7 @@ class TestSearchGuard:
         async def hang(*args):
             await asyncio.sleep(5)
 
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", hang):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", hang):
             assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) is None
         assert llm_proxy._circuit_state[llm_proxy.SEARCH_TIER]["failures"] == 1
 
@@ -290,9 +279,12 @@ class TestBackgroundAttemptTimeout:
         async def first_hangs(provider, models, body, api_key, deadline=None):
             if provider == "claude-sub":
                 await asyncio.sleep(5)
-            return _ok("from openrouter")
+            return ok_reply("from openrouter")
 
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", first_hangs):
+        with (
+            patch_balance(50.0),
+            patch.object(llm_proxy, "_call_provider", first_hangs),
+        ):
             assert asyncio.run(llm_proxy._llm_call("q")) == "from openrouter"
         assert llm_proxy._circuit_state["claude-sub"]["failures"] == 1
 
@@ -302,7 +294,7 @@ class TestBackgroundAttemptTimeout:
         async def hang(*args):
             await asyncio.sleep(5)
 
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", hang):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", hang):
             assert asyncio.run(llm_proxy._llm_call("q")) is None
         assert llm_proxy._circuit_state["openrouter-free"]["failures"] == 1
 
@@ -311,7 +303,7 @@ class TestBackgroundAttemptTimeout:
 
         async def hang(*args):
             await asyncio.sleep(2)
-            return _ok()
+            return ok_reply()
 
         tier = llm_proxy.CONFIG["tiers"][1]
         with patch.object(llm_proxy, "_call_provider", hang):
@@ -327,7 +319,7 @@ class TestFailureReporting:
     def test_llm_call_logs_tier_status_and_body(self, keys, caplog):
         caplog.set_level(logging.INFO, logger="clawrange.llm_proxy")
         call = AsyncMock(return_value=httpx.Response(503, text="upstream overloaded"))
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             assert asyncio.run(llm_proxy._llm_call("q")) is None
         log = caplog.text
         assert "openrouter-free" in log and "claude-sub" in log
@@ -335,8 +327,8 @@ class TestFailureReporting:
 
     def test_llm_call_logs_empty_reply(self, keys, caplog):
         caplog.set_level(logging.INFO, logger="clawrange.llm_proxy")
-        call = AsyncMock(return_value=_ok(""))
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        call = AsyncMock(return_value=ok_reply(""))
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             assert asyncio.run(llm_proxy._llm_call("q")) is None
         assert "empty" in caplog.text
 
@@ -349,7 +341,7 @@ class TestFailureReporting:
 
     def test_exhausted_reply_names_the_real_failures(self, keys):
         call = AsyncMock(return_value=httpx.Response(500, text="boom"))
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             text = _text(asyncio.run(llm_proxy._handle_non_streaming(BODY)))
         assert "HTTP 500" in text
         assert "rate-limited" not in text
@@ -358,14 +350,14 @@ class TestFailureReporting:
 
     def test_exhausted_reply_when_rate_limited(self, keys):
         call = AsyncMock(return_value=httpx.Response(429, text="slow down"))
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             text = _text(asyncio.run(llm_proxy._handle_non_streaming(BODY)))
         assert "rate-limited" in text
 
     def test_chat_reply_lists_reasons_end_to_end(self, keys, monkeypatch, app):
         monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
         call = AsyncMock(return_value=httpx.Response(404, text="no such model"))
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             r = _chat(TestClient(app), "hello")
         assert "HTTP 404" in _reply(r)
 
@@ -404,9 +396,9 @@ class TestToolCallHistory:
 
         async def capture(provider, models, body, api_key, deadline=None):
             sent.append(body["messages"])
-            return _ok()
+            return ok_reply()
 
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", capture):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", capture):
             r = TestClient(app).post(
                 "/v1/chat/completions", json={"messages": messages}, headers=GOOD
             )
@@ -446,7 +438,7 @@ class TestPaidFlag:
             seen.append(list(models))
             return httpx.Response(500, text="boom")
 
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", fail):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", fail):
             assert asyncio.run(llm_proxy._llm_call("q")) is None
             asyncio.run(llm_proxy._handle_non_streaming(BODY))
         assert seen

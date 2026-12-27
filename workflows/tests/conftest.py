@@ -90,6 +90,16 @@ def client(app):
     return TestClient(app)
 
 
+@pytest.fixture()
+def db(tmp_path):
+    """A bare brain, without the app's profile seeding."""
+    from brain_db import BrainDB
+
+    bare = BrainDB(str(tmp_path / "bare.db"))
+    bare.init_db()
+    return bare
+
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver", ""}
 _real_getaddrinfo = socket.getaddrinfo
 

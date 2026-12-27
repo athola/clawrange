@@ -4,13 +4,6 @@ import persona_learning as pl
 from brain_db import BrainDB
 
 
-@pytest.fixture
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "b.db"))
-    d.init_db()
-    return d
-
-
 def test_propose_rejects_bad_kind(db):
     with pytest.raises(ValueError):
         pl.propose(db, "cos", "nonsense", "x", "y", "feedback")

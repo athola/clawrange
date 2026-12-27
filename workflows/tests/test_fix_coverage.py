@@ -27,6 +27,7 @@ import research_router
 import scheduler as sch
 import tenant_profile
 from errors import UpstreamError
+from tests.helpers import beat, ok_reply, patch_balance
 
 TOKEN = "k43-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -56,18 +57,6 @@ def keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     monkeypatch.setenv("CLAUDE_BRIDGE_TOKEN", "bridge-token")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
-
-
-def _balance(value):
-    return patch.object(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=value)
-    )
-
-
-def _ok(text: str = "Here is a proper answer to the question.") -> httpx.Response:
-    return httpx.Response(
-        200, json={"choices": [{"message": {"role": "assistant", "content": text}}]}
-    )
 
 
 # ─── llm_proxy: tool-call responses through the single-tier path ─────
@@ -117,7 +106,7 @@ class TestToolCallSingleTier:
     def test_tool_call_reaches_a_streaming_client(self, keys, monkeypatch, app):
         monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
         call = AsyncMock(return_value=_tool_call_reply())
-        with _balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
             r = TestClient(app).post(
                 "/v1/chat/completions",
                 json={
@@ -145,7 +134,7 @@ class TestToolCallSingleTier:
 def _recording_provider(calls: list[tuple[str, list[str]]]):
     async def provider(name, models, body, api_key, deadline=None):
         calls.append((name, list(models)))
-        return _ok()
+        return ok_reply()
 
     return provider
 
@@ -159,7 +148,7 @@ class TestPaidRouting:
     def test_paid_hint_calls_only_the_paid_tier(self, keys, chat):
         calls: list = []
         with (
-            _balance(50.0),
+            patch_balance(50.0),
             patch.object(llm_proxy, "_call_provider", _recording_provider(calls)),
         ):
             chat("!paid summarise the release notes")
@@ -168,7 +157,7 @@ class TestPaidRouting:
     def test_no_hint_never_calls_the_paid_tier(self, keys, chat):
         calls: list = []
         with (
-            _balance(50.0),
+            patch_balance(50.0),
             patch.object(llm_proxy, "_call_provider", _recording_provider(calls)),
         ):
             chat("summarise the release notes")
@@ -179,7 +168,7 @@ class TestPaidRouting:
         calls: list = []
         below = llm_proxy.OPENROUTER_BALANCE_FLOOR - 1
         with (
-            _balance(below),
+            patch_balance(below),
             patch.object(llm_proxy, "_call_provider", _recording_provider(calls)),
         ):
             text = chat("!claude summarise the release notes")
@@ -206,17 +195,13 @@ def quiet(monkeypatch):
     monkeypatch.setattr("telegram.notify", AsyncMock(return_value=True))
 
 
-def _beat(*, brain_db) -> None:
-    asyncio.run(heartbeat._handle_heartbeat(False, brain_db=brain_db))
-
-
 @pytest.mark.usefixtures("quiet")
 class TestHeartbeatBlocked:
     def test_needs_input_result_closes_the_task_as_blocked(self, monkeypatch, brain_db):
         task = brain_db.create_task("Draft the onboarding email for new clients")
         answer = "Status: BLOCKED - need your preferred sender name first."
         monkeypatch.setattr(heartbeat, "_llm_work_task", AsyncMock(return_value=answer))
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         done = brain_db.get_task(task["id"])
         assert done["status"] == "blocked"
         assert done["result"] == answer
@@ -231,7 +216,7 @@ class TestHeartbeatBlocked:
         monkeypatch.setattr(
             heartbeat, "_llm_work_task", AsyncMock(return_value="Subject: Welcome")
         )
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         assert brain_db.get_task(task["id"])["status"] == "completed"
 
 
@@ -249,7 +234,7 @@ class TestLowBalanceAlert:
         monkeypatch.setattr(
             llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=value)
         )
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
 
     def test_below_floor_creates_one_priority_one_alert(self, monkeypatch, brain_db):
         self._beat_with_balance(monkeypatch, 3.0, brain_db=brain_db)
@@ -276,7 +261,7 @@ class TestTierRecovery:
         monkeypatch.setattr(
             llm_proxy, "_circuit_open", lambda name, probe=True: name == "claude-sub"
         )
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         alerts = [
             t
             for t in brain_db.list_tasks()
@@ -289,7 +274,7 @@ class TestTierRecovery:
         monkeypatch.setattr(
             llm_proxy, "_circuit_open", lambda name, probe=True: name == "claude-sub"
         )
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         done = brain_db.get_task(task["id"])
         assert done["status"] == "completed"
         assert "TRIPPED (circuit open)" in done["result"]
@@ -297,7 +282,7 @@ class TestTierRecovery:
     def test_alert_after_recovery_says_recovered(self, monkeypatch, brain_db):
         task = brain_db.create_task("Investigate tier recovery: claude-sub", 2)
         monkeypatch.setattr(llm_proxy, "_circuit_open", lambda name, probe=True: False)
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         assert "recovered (circuit closed)" in brain_db.get_task(task["id"])["result"]
 
 

@@ -20,24 +20,11 @@ import heartbeat
 import llm_proxy
 import scheduler as sch
 import telegram
-from brain_db import BrainDB
 from reddit_search import SearchHealth
 from tenant_profile import Profile
+from tests.helpers import patch_balance
 
 FLOOR = llm_proxy.OPENROUTER_BALANCE_FLOOR
-
-
-@pytest.fixture()
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "mop.db"))
-    d.init_db()
-    return d
-
-
-def _balance(value):
-    return patch.object(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=value)
-    )
 
 
 # ─── #21.g: a crashed schedule leaves a digest line ─────────────────
@@ -114,17 +101,17 @@ def keys(monkeypatch):
 class TestSearchAllowed:
     @pytest.mark.parametrize("balance", [None, 3.0, FLOOR])
     def test_denied_when_unknown_or_at_floor(self, keys, balance):
-        with _balance(balance):
+        with patch_balance(balance):
             assert asyncio.run(llm_proxy.search_allowed()) is False
 
     def test_allowed_above_floor(self, keys):
-        with _balance(FLOOR + 40):
+        with patch_balance(FLOOR + 40):
             assert asyncio.run(llm_proxy.search_allowed()) is True
 
     def test_missing_key_is_not_a_floor_denial(self, monkeypatch):
         # No key: the search fails as an outage, not as the floor.
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        with _balance(None):
+        with patch_balance(None):
             assert asyncio.run(llm_proxy.search_allowed()) is True
 
 

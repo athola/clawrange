@@ -73,6 +73,11 @@ def _client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
+def _ebay_env(monkeypatch):
+    monkeypatch.setenv("EBAY_CLIENT_ID", "id")
+    monkeypatch.setenv("EBAY_CLIENT_SECRET", "secret")
+
+
 class TestRedditFeeds:
     @pytest.mark.asyncio
     async def test_retries_once_on_429_then_reports_health(self, monkeypatch):

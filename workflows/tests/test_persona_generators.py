@@ -5,14 +5,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import generators
-from brain_db import BrainDB
-
-
-@pytest.fixture
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "b.db"))
-    d.init_db()
-    return d
 
 
 class TestPersonaReflectGenerator:

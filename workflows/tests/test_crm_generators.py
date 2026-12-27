@@ -14,13 +14,7 @@ import pytest
 import generators
 import telegram
 from crm.sqlite_adapter import SQLiteCRM
-from tenant_profile import Profile
-
-CSV = (
-    "Full Name,Email Address,Lead Source,Created\n"
-    "Ada Lovelace,ada@x.com,portal,2026-01-01\n"
-    "Grace Hopper,grace@x.com,referral,2026-01-03\n"
-)
+from tests.test_crm_api import CSV, _profile
 
 
 class FakeBrain:
@@ -38,51 +32,6 @@ def crm(tmp_path):
     c = SQLiteCRM(str(tmp_path / "crm.db"))
     c.init()
     return c
-
-
-def _profile() -> Profile:
-    raw = {
-        "profile": "t",
-        "connectors": [
-            {
-                "id": "portal-leads",
-                "source": {
-                    "kind": "http_csv",
-                    "url": "https://p/e",
-                    "auth": {"kind": "none"},
-                },
-                "transform": {
-                    "kind": "leads_clean",
-                    "mapping": {
-                        "Full Name": "name",
-                        "Email Address": "email",
-                        "Lead Source": "source",
-                        "Created": "created_at",
-                    },
-                    "required": ["email"],
-                    "dedup_key": "email",
-                },
-                "sink": {"kind": "crm", "object": "leads", "upsert_key": "email"},
-            }
-        ],
-        "crm": {
-            "adapter": "sqlite",
-            "query_templates": [
-                {
-                    "name": "new_leads_count",
-                    "params": {"window": {"type": "duration", "default": "7d"}},
-                    "sql": "SELECT COUNT(*) AS n FROM leads WHERE created_at >= :since",
-                },
-                {
-                    "name": "leads_by_status",
-                    "params": {},
-                    "sql": "SELECT status, COUNT(*) AS n FROM leads "
-                    "GROUP BY status ORDER BY n DESC",
-                },
-            ],
-        },
-    }
-    return Profile(name="t", raw=raw)
 
 
 def test_crm_generators_registered():

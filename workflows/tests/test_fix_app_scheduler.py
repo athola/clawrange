@@ -27,18 +27,10 @@ import auth
 import generators
 import llm_proxy
 import scheduler as sch
-from brain_db import BrainDB
 from errors import UpstreamError
 from tenant_profile import load_profile
 
 APP_SRC = Path(app_module.__file__).read_text()
-
-
-@pytest.fixture()
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "k4.db"))
-    d.init_db()
-    return d
 
 
 @pytest.fixture()
