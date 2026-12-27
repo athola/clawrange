@@ -2076,6 +2076,8 @@ async def homelab_watch_generator(
     if out.get("delivered") is False:
         status = f"FAILED telegram alert delivery ({status})"
     status = _homelab_outage_status(cfg, errors, status)
+    if out.get("offline"):
+        status += "; this machine is offline"
     _record_status(brain_db, schedule_id, status)
     logger.info("homelab_watch: %s", status)
 

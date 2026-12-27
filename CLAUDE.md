@@ -112,6 +112,10 @@ Tailscale and Caddy gateway.
     named by `alert_source` (`scheduler.run_generator` names schedules);
     `private()`/`notify_private` keep a message off the log (homelab
     confirmation codes). `alerts_api.py` serves `GET /alerts`
+  - `alert_catchup.py`: every 5 minutes, sums up messages Telegram never
+    took in one message once it is reachable (TR-033); `connectivity.py`:
+    the "is this machine online" probe the homelab watch asks before
+    calling Home Assistant or Kuma unreachable
   - `tenant_profile.py`: declarative profile loader/validator/env-resolver
   - `persona.py`: render `soul.md` and `identity.md` from a profile's
     persona/identity blocks. Compose the non-destructive `## Learned`
@@ -454,7 +458,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   `undelivered_hours` (default `hours`). `hours` and `undelivered_hours`
   1 to 720, `limit` 1 to 200. Bearer only. Rows are
   pruned 30 days after their last attempt; homelab confirmation codes are
-  never recorded.
+  never recorded. `caught_up_at` is set on a row that reached the owner
+  through a catch-up summary or its sender's later message (TR-033); it
+  counts as delivered.
 
 **Canary**
 - `POST /webhook/test`: echo payload back

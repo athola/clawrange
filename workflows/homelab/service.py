@@ -16,7 +16,10 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import connectivity
 import telegram
+import tenant_profile
+from clock import local_label, local_time
 from errors import UpstreamError
 
 from . import actions, findings, security, sources, todo
@@ -197,6 +200,48 @@ def _outbox_lines(brain_db) -> list[str]:
     return [str(x) for x in _as_dict(value).get("lines", [])]
 
 
+OFFLINE_KEY = "offline"
+
+
+def _load_offline(brain_db) -> findings.Offline | None:
+    raw = _as_dict(brain_db.homelab_get(OFFLINE_KEY))
+    since = _parse_until(raw.get("since"))
+    if since is None:
+        return None
+    checks = raw.get("checks")
+    return findings.Offline(
+        since,
+        checks if isinstance(checks, int) else 1,
+        _parse_until(raw.get("ended")),
+    )
+
+
+def _offline_row(off: findings.Offline | None) -> dict[str, Any]:
+    if off is None:
+        return {}
+    return {
+        "since": off.since.isoformat(),
+        "checks": off.checks,
+        "ended": off.ended.isoformat() if off.ended else None,
+    }
+
+
+def _offline_text(off: findings.Offline, cfg: HomelabConfig) -> str:
+    tz = tenant_profile.operator_timezone(fallback="UTC")
+    names = " and ".join(
+        findings.SOURCE_LABELS[s]
+        for s in SOURCES
+        if s in findings.NETWORK_SOURCES and s in cfg.configured
+    )
+    ended = off.ended or off.since
+    same_day = ended - off.since < timedelta(hours=12)
+    until = local_time(ended, tz) if same_day else local_label(ended, tz)
+    return (
+        f"This machine was offline from about {local_label(off.since, tz)} to "
+        f"{until}. {names} checks that got no answer then are not counted."
+    )
+
+
 async def run_watch(
     brain_db,
     cfg: HomelabConfig,
@@ -219,8 +264,25 @@ async def run_watch(
         state, unreadable = _load_state_checked(brain_db)
         obs = await sources.observe(cfg, now)
         muted = active_mutes(brain_db, now)
-        new_state, alerts = findings.evaluate(state, obs, cfg.watch, muted)
+        was_offline = _load_offline(brain_db)
+        # Asked only when it matters: a source did not answer, or an offline
+        # stretch is still open.
+        online = True
+        if findings.unanswered(obs) or (was_offline and not was_offline.ended):
+            online = await connectivity.online()
+        offline, over = findings.track_offline(
+            was_offline,
+            online,
+            now,
+            cfg.watch.source_down_after,
+            findings.MUTE_ALL in muted,
+        )
+        new_state, alerts = findings.evaluate(
+            state, obs, cfg.watch, muted, offline=not online
+        )
         texts = [a.text for a in alerts]
+        if over:
+            texts.insert(0, _offline_text(over, cfg))
         suppressed = 0
         if findings.MUTE_ALL in muted:
             # Quiet mode: nothing goes out. Entities and monitors still down
@@ -237,6 +299,7 @@ async def run_watch(
                 "watch": new_state.to_dict(),
                 "health": _health_record(brain_db, cfg, obs, new_state, now),
                 "outbox": {"lines": lines},
+                OFFLINE_KEY: _offline_row(offline),
             }
         )
         delivered: bool | None = None
@@ -253,6 +316,7 @@ async def run_watch(
         "dropped": dropped,
         "suppressed": suppressed,
         "errors": dict(obs.errors),
+        "offline": not online,
     }
 
 
@@ -518,6 +582,9 @@ def health(
             problems.append(source)
         out[source] = item
     if cfg.configured:
+        off = _load_offline(brain_db)
+        if off and not off.ended:
+            problems.append("offline")
         last_run = rec.get("last_run")
         if last_run is not None and _age_exceeds(last_run, now, HEALTH_STALE_AFTER):
             problems.append("watch_stalled")

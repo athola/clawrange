@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-033 | execute | accepted | Messages Telegram never took are summed up once it is reachable; an offline machine is named instead of blaming Home Assistant and Kuma |
 | TR-032 | execute | accepted | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
 | TR-031 | execute | accepted | Connector runs Telegram's commands through `POST /commands/run`; HA actions keep the Telegram code; snooze and quiet mode |
 | TR-030 | execute | accepted | Every message workflows sends to Telegram is recorded in the brain's `alerts` table; the connector reads it with `alerts_recent` |
@@ -58,6 +59,53 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
+
+## TR-033: Missed messages are caught up, and an offline machine says so
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of a stack on a laptop that
+  loses its network, facing one-off messages that were sent once and never
+  seen, and "Home Assistant is unreachable" alerts that only meant the
+  laptop was offline, we decided to **send one summary of undelivered
+  messages once Telegram takes it, and to probe this machine's own
+  connection before calling a LAN source down**, to achieve alerts the
+  owner can trust, accepting a summary that is late and shortened.
+- **How it works**:
+  - `alert_catchup.catch_up` runs every 5 minutes over the alert log
+    (TR-030): undelivered rows from the last 7 days whose last try is over
+    11 minutes old, at most 10 per message, 300 characters each, as plain
+    text. The send is the connection test. A failed one changes and records
+    nothing. A caught-up row counts as delivered, with `caught_up_at` set.
+  - The homelab watch (outbox) and the heartbeat digest (buffer) already
+    resend, so their rows are never summed up. A failed homelab watch row
+    is settled once a later message from it got through: the outbox adds
+    lines, so the retry is its own row. The watchdog's rows, one per pass,
+    are settled the same way or collapse to the newest. Digest rows are not
+    settled this way: a digest is several messages and one can fail alone.
+  - The summary is recorded under the source `catch-up`.
+  - Home Assistant and Kuma both going silent while the internet works is
+    one alert, not two. From inside a container, another network and a dead
+    shared host look the same, so the alert names both.
+  - When Home Assistant or Kuma does not answer (timeout or no
+    connection), `connectivity.online` tries a TCP connect to Telegram and
+    OpenRouter. If neither accepts, the failure is not counted. After the
+    connection returns, one line gives the stretch, if it lasted
+    `source_down_after` checks. A source still down then alerts after the
+    usual count. An answer (HTTP error, TLS failure) is never excused, nor
+    is the census, which is on an internal Docker network.
+- **Options weighed**: resending each message in full (a burst of old
+  reports; rejected), retrying inside `notify` (holds the caller, and lost
+  on restart; rejected), inferring offline from Telegram failures (Telegram
+  can be down alone; rejected).
+- **Negative consequences**: with only one of the two configured, being
+  on another network still reads as that source being unreachable. With the internet
+  down but the LAN up, a real Home Assistant outage is held until the
+  internet is back (Telegram could not carry it before then). A crash between the
+  summary and its bookkeeping repeats one summary.
+- **Evidence**: `workflows/tests/test_alert_catchup.py`,
+  `workflows/tests/test_homelab_offline.py`,
+  `workflows/tests/test_homelab_away.py`.
 
 ## TR-032: Security check-ins and monitoring changes from Claude, no router login
 
@@ -273,7 +321,7 @@ is not built.
     run after its schedule id, and the heartbeat digest, watchdog,
     balance guard, homelab (`homelab_watch` for a watch run, `homelab`
     when wrong codes cancel a `/home` action or a monitoring change),
-    startup and `/tier/notify` name themselves. A send outside any of these is recorded as `other`.
+    startup, `/tier/notify` and the catch-up summary (`catch-up`, TR-033) name themselves. A send outside any of these is recorded as `other`.
   - A failed send retried with the same text within 24 hours (the
     watchdog's recovery notice, a buffered digest line) updates its row
     and counts the attempts. A later, separate send of the same text

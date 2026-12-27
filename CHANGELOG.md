@@ -64,6 +64,15 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Added
 
+- **Missed messages are caught up (TR-033).** A message Telegram never
+  took is sent again in one summary once Telegram is reachable (last 7
+  days, 10 per message). `GET /alerts` rows gain `caught_up_at`. Run
+  `make connector-start` for the new `alerts_recent` description.
+- **The homelab watch knows when this machine is the problem (TR-033).**
+  With no internet here, Home Assistant and Uptime Kuma are not reported
+  as down; you get one "This machine was offline" line afterwards. If both
+  go silent while the internet works, one alert says the machine is
+  probably on another network, or their host is down.
 - **Home network security from Claude Duet (TR-032).** `security_status`
   gives a verdict and findings (new devices, router ports against the
   baseline, MikroTik KEV entries to check, pending updates, monitors

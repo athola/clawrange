@@ -75,6 +75,14 @@ still work for direct API callers on port 5678.
   without heartbeats, or an HTTP 401 count as a failing source (the down
   alert says "rejected the credentials" for 401/403), never as an empty
   house. Alerts are stored before sending and retried from an outbox.
+- **Offline machine.** When this machine has no internet, a Home Assistant
+  or Kuma that does not answer is not counted as failing. Once back online
+  you get one line, "This machine was offline from about ...", if it
+  lasted 3 checks (TR-033).
+- **Away from home.** When Home Assistant and Kuma both stop answering while
+  this machine's internet works, you get one alert that says it is probably
+  on another network, or their host or network is down, and one line when
+  both are back.
 - **Census network.** `scanjson` joins `clawrange-homelab`, an internal
   network that only the workflows container is on. OpenClaw (whose agents
   have `web_fetch`) and DeerFlow are not, so the census never reaches a model.

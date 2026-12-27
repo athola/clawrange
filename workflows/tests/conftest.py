@@ -145,6 +145,13 @@ def _reset_proxy_globals(monkeypatch):
     # one must not leave every later test writing into its brain.
     monkeypatch.setattr("telegram._alert_sink", None)
 
+    # The network is blocked here, so the real probe would call every test
+    # machine offline and hold back the outage alerts tests expect.
+    async def online(timeout: float = 0) -> bool:
+        return True
+
+    monkeypatch.setattr("connectivity.online", online)
+
 
 @pytest.fixture(autouse=True)
 def _isolate_digest_state(tmp_path, monkeypatch):

@@ -128,6 +128,21 @@ async def notify_private(text: str) -> bool:
         return await notify(text)
 
 
+async def notify_if_up(text: str) -> bool:
+    """Send plain text, and record it only if Telegram took it.
+
+    For a sender that keeps trying until it gets through: each failed try
+    would otherwise add to the undelivered alerts it is there to clear.
+    """
+    r = await _call("sendMessage", {"text": text})
+    if r is None or not r.is_success:
+        if r is not None:
+            logger.error("Telegram API error: %s %s", r.status_code, r.text)
+        return False
+    await _record(text, True)
+    return True
+
+
 async def _send(text: str) -> bool:
     """Deliver one message to Telegram: Markdown, then plain on a parse error."""
     if not BOT_TOKEN or not CHAT_ID:

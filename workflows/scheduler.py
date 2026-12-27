@@ -22,6 +22,7 @@ from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+import alert_catchup
 import digest
 import telegram
 import tenant_profile
@@ -195,6 +196,11 @@ def prune_alerts_job(brain_db) -> None:
     logger.info("maintenance: pruned %d alerts", removed)
 
 
+async def alert_catch_up_job(brain_db) -> None:
+    """Sum up messages Telegram never took, once it is reachable (TR-033)."""
+    await alert_catchup.catch_up(brain_db)
+
+
 async def embed_backfill_job(brain_db) -> None:
     """Embed brain chunks that lack a vector for the configured model."""
     import embeddings
@@ -221,6 +227,14 @@ def register_maintenance(scheduler, brain_db) -> None:
         hour=4,
         minute=20,
         id="maintenance_prune_alerts",
+        kwargs={"brain_db": brain_db},
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        alert_catch_up_job,
+        "interval",
+        minutes=5,
+        id="maintenance_alert_catch_up",
         kwargs={"brain_db": brain_db},
         replace_existing=True,
     )
