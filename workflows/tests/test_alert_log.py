@@ -289,7 +289,7 @@ def test_a_schedule_run_records_under_its_schedule_id(monkeypatch, brain_db, sen
     monkeypatch.setitem(sch.GENERATORS, "fake_pulse", gen)
     monkeypatch.setattr(telegram, "_alert_sink", brain_db.record_alert)
     brain_db.upsert_schedule("evening_pulse", "Pulse", "fake_pulse", "0 9 * * *")
-    asyncio.run(sch.run_schedule_now(None, brain_db, "evening_pulse"))
+    asyncio.run(sch.run_schedule_now(brain_db, "evening_pulse"))
     assert [r["source"] for r in brain_db.list_alerts()] == ["evening_pulse"]
 
 

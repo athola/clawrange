@@ -234,7 +234,6 @@ async def awesome_lists_watch_generator(
 async def custom_scan_generator(
     brain_db,
     topic: str = "",
-    kind: str = "web",
     project_slug: str | None = None,
     **kwargs,
 ) -> None:

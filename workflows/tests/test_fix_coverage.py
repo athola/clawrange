@@ -360,12 +360,12 @@ class TestCatchUpSkips:
 class TestRunScheduleNowErrors:
     async def test_unknown_schedule_raises(self, brain_db):
         with pytest.raises(ValueError, match="Schedule not found"):
-            await sch.run_schedule_now(None, brain_db, "missing")
+            await sch.run_schedule_now(brain_db, "missing")
 
     async def test_unknown_kind_raises(self, brain_db):
         brain_db.upsert_schedule("odd", "Odd", "no_such_kind", "0 9 * * *")
         with pytest.raises(ValueError, match="Unknown generator kind"):
-            await sch.run_schedule_now(None, brain_db, "odd")
+            await sch.run_schedule_now(brain_db, "odd")
 
     async def test_generator_error_is_recorded_as_error(self, monkeypatch, brain_db):
         async def boom(brain_db, **kw):
@@ -373,7 +373,7 @@ class TestRunScheduleNowErrors:
 
         monkeypatch.setitem(sch.GENERATORS, "k43_boom", boom)
         brain_db.upsert_schedule("b", "B", "k43_boom", "0 9 * * *")
-        out = await sch.run_schedule_now(None, brain_db, "b")
+        out = await sch.run_schedule_now(brain_db, "b")
         assert out["status"] == "error"
         assert "feed down" in brain_db.get_schedule("b")["last_status"]
 

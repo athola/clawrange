@@ -2672,5 +2672,5 @@ class TestRunNowKeepsGeneratorStatus:
             )
 
         monkeypatch.setitem(sched_mod.GENERATORS, "morning_digest", gen)
-        await sched_mod.run_schedule_now(None, brain_db, "rs")
+        await sched_mod.run_schedule_now(brain_db, "rs")
         assert brain_db.get_schedule("rs")["last_status"] == "delivered 2/2 msgs"

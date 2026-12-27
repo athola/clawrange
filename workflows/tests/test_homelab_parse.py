@@ -9,8 +9,8 @@ from homelab.parse import (
     devices_from_census,
     entities_from_states,
     kev_entries,
+    mgmt_ports_skipping,
     monitors_from_kuma,
-    parse_mgmt_ports,
     parse_routeros_tables,
     parse_system_resource,
     router_version,
@@ -146,19 +146,18 @@ def test_system_resource_and_version():
 
 def test_mgmt_ports_sorted_unique():
     scan = {"open": ["192.0.2.1 -> [8291,22,53,22]"]}
-    assert parse_mgmt_ports(scan) == (22, 53, 8291)
+    assert mgmt_ports_skipping(scan) == ((22, 53, 8291), 0)
 
 
 def test_mgmt_ports_empty_open_list_is_valid():
-    assert parse_mgmt_ports({"open": []}) == ()
+    assert mgmt_ports_skipping({"open": []}) == ((), 0)
 
 
-def test_mgmt_ports_malformed_is_none():
-    assert parse_mgmt_ports({}) is None
-    assert parse_mgmt_ports({"open": "22"}) is None
-    assert parse_mgmt_ports({"open": ["192.0.2.1 22 53"]}) is None
-    assert parse_mgmt_ports({"open": ["192.0.2.1 -> [22,99999]"]}) is None
-    assert parse_mgmt_ports("nope") is None
+def test_mgmt_ports_malformed():
+    assert mgmt_ports_skipping({}) == (None, 0)
+    assert mgmt_ports_skipping({"open": ["192.0.2.1 22 53"]}) == ((), 1)
+    assert mgmt_ports_skipping({"open": ["192.0.2.1 -> [22,99999]"]}) == ((), 1)
+    assert mgmt_ports_skipping("nope") == (None, 0)
 
 
 KEV_ROWS = [
@@ -327,12 +326,9 @@ def test_kev_entries_accepts_scanner_file_shape():
 
 
 def test_mgmt_ports_skipping_counts_malformed_entries():
-    from homelab.parse import mgmt_ports_skipping
-
     scan = {"open": ["192.0.2.1 -> [22,53]", "junk", "192.0.2.1 -> [99999]"]}
     assert mgmt_ports_skipping(scan) == ((22, 53), 2)
     assert mgmt_ports_skipping({"open": "22"}) == (None, 0)
-    assert parse_mgmt_ports(scan) is None  # strict form unchanged
 
 
 def test_has_mac_table():

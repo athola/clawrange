@@ -409,7 +409,7 @@ def _note_failure(tier_name: str, reason: str) -> None:
 
 def describe_last_failure() -> str:
     """'tier: cause; ...' for the last background call that got no answer."""
-    return "; ".join(f"{t}: {r}" for t, r in _last_call_failures.items())
+    return _failure_summary(_last_call_failures)
 
 
 def tier_failure(tier_name: str) -> str:
@@ -2191,5 +2191,5 @@ async def _handle_non_streaming(
 
 
 def _failure_summary(failures: dict[str, str]) -> str:
-    """``tier: reason; tier: reason`` for a user-facing failure line."""
+    """``tier: reason; tier: reason`` for a failure line."""
     return "; ".join(f"{name}: {why}" for name, why in failures.items())

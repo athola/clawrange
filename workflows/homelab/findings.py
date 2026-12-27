@@ -11,7 +11,7 @@ import copy
 import fnmatch
 import re
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import NamedTuple
 
 from .models import (
@@ -24,7 +24,7 @@ from .models import (
     WatchConfig,
     WatchState,
 )
-from .parse import safe_label
+from .parse import aware, parse_time, safe_label
 
 SOURCE_LABELS = {
     "ha": "Home Assistant",
@@ -66,17 +66,6 @@ def split_watched(
         [e for e in watched if e.state in ALERT_STATES],
         [e for e in watched if e.state in UNAVAILABLE_STATES - ALERT_STATES],
     )
-
-
-def _aware(value: datetime) -> datetime:
-    return value if value.tzinfo else value.replace(tzinfo=UTC)
-
-
-def _parse_iso(value: str, fallback: datetime) -> datetime:
-    try:
-        return _aware(datetime.fromisoformat(value))
-    except ValueError:
-        return fallback
 
 
 def _ports_text(ports: list[int] | tuple[int, ...] | set[int]) -> str:
@@ -186,7 +175,7 @@ def evaluate(
         if source == "ha":
             _ha(new, obs, cfg, alerts, muted)
         elif source == "kuma":
-            _kuma(new, obs, cfg, alerts, muted)
+            _kuma(new, obs, alerts, muted)
         elif not quiet:
             _census(new, obs, cfg, alerts)
     return new, alerts
@@ -323,7 +312,7 @@ def _ha(
         for e in bad
         if e not in st.ha_alerted
         and not _is_muted(muted, "ha", e)
-        and obs.now - _parse_iso(st.ha_unavailable_since[e], obs.now) >= limit
+        and obs.now - (parse_time(st.ha_unavailable_since[e]) or obs.now) >= limit
     )
     if not crossed:
         return
@@ -359,7 +348,6 @@ def _ha(
 def _kuma(
     st: WatchState,
     obs: Observation,
-    cfg: WatchConfig,
     alerts: list[Alert],
     muted: frozenset[str] = frozenset(),
 ):
@@ -448,8 +436,8 @@ def _census(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Ale
         st.kev_learned = True
         st.seen_kev = sorted(seen | {e.cve_id for e in cen.kev})
 
-    age = obs.now - _aware(cen.when)
-    when_iso = _aware(cen.when).isoformat()
+    age = obs.now - aware(cen.when)
+    when_iso = aware(cen.when).isoformat()
     if age > timedelta(hours=cfg.census_max_age_hours) and (
         st.stale_alerted_when != when_iso
     ):
@@ -478,8 +466,8 @@ def _stale_parts(
         when = getattr(cen, f"{part}_when")
         if when is None:
             continue
-        when_iso = _aware(when).isoformat()
-        age = now - _aware(when)
+        when_iso = aware(when).isoformat()
+        age = now - aware(when)
         if age <= limit or st.stale_parts.get(part) == when_iso:
             continue
         st.stale_parts[part] = when_iso

@@ -570,9 +570,7 @@ async def resume_schedule(
     return sched
 
 
-async def run_schedule_now(
-    scheduler: AsyncIOScheduler | None, brain_db, schedule_id: str
-) -> dict:
+async def run_schedule_now(brain_db, schedule_id: str) -> dict:
     """Force-run a schedule immediately."""
     sched = brain_db.get_schedule(schedule_id)
     if not sched:

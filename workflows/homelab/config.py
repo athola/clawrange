@@ -17,6 +17,7 @@ import yaml
 
 from .actions import ActionRule, parse_rules
 from .models import WatchConfig
+from .parse import as_dict
 from .todo import parse_todo_lists
 
 DEFAULT_KUMA_SLUG = "home"
@@ -32,10 +33,6 @@ def _int(value: Any, default: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return default
     return value
-
-
-def _map(value: Any) -> dict:
-    return value if isinstance(value, dict) else {}
 
 
 def _str_list(value: Any) -> tuple[str, ...]:
@@ -155,10 +152,10 @@ class HomelabConfig:
     @classmethod
     def from_block(cls, block: Any) -> HomelabConfig:
         """Build from a validated block; a missing block configures nothing."""
-        block = _map(block)
-        ha = _map(block.get("home_assistant"))
-        kuma = _map(block.get("kuma"))
-        census = _map(block.get("census"))
+        block = as_dict(block)
+        ha = as_dict(block.get("home_assistant"))
+        kuma = as_dict(block.get("kuma"))
+        census = as_dict(block.get("census"))
         defaults = WatchConfig()
         ignore_entities = _str_list(ha.get("ignore_entities"))
         local_path = _text(ha.get("local_file"))

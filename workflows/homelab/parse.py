@@ -190,15 +190,6 @@ def mgmt_ports_skipping(scan: Any) -> tuple[tuple[int, ...] | None, int]:
     return tuple(sorted(ports)), skipped
 
 
-def parse_mgmt_ports(scan: Any) -> tuple[int, ...] | None:
-    """Sorted unique open ports from ``{"open": ["<ip> -> [22,53]"]}``.
-
-    None when the payload or any entry is malformed.
-    """
-    ports, skipped = mgmt_ports_skipping(scan)
-    return None if skipped else ports
-
-
 def kev_entries(feed: Any) -> tuple[KevEntry, ...]:
     """MikroTik entries of a CISA KEV feed (or a list of entries).
 
@@ -230,17 +221,24 @@ def kev_entries(feed: Any) -> tuple[KevEntry, ...]:
     return tuple(sorted(out, key=lambda e: e.cve_id))
 
 
-def _parse_time(value: Any) -> datetime | None:
+def as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def aware(value: datetime) -> datetime:
+    """``value`` with a timezone; one without is taken as UTC."""
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def parse_time(value: Any) -> datetime | None:
+    """An ISO timestamp as an aware datetime, None when it is not one."""
     if not isinstance(value, str):
         return None
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-
-
-parse_time = _parse_time
+    return aware(parsed)
 
 
 ATTENTION_CAP = 20
@@ -286,7 +284,7 @@ def entities_from_states(states: Any) -> tuple[EntityState, ...]:
                 name=str(attrs.get("friendly_name") or entity_id),
                 device_class=device_class if isinstance(device_class, str) else None,
                 unit=unit if isinstance(unit, str) else None,
-                last_changed=_parse_time(item.get("last_changed")),
+                last_changed=parse_time(item.get("last_changed")),
                 items=items,
                 items_ok=isinstance(attrs.get("items"), list),
                 items_hidden=hidden,

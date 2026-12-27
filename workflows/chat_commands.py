@@ -381,7 +381,7 @@ async def _handle_sched_command(
             await run_generator(target, brain_db=brain_db)
             return f"Ran generator {target} once (no schedule by that name)."
         try:
-            result = await run_schedule_now(scheduler, brain_db, target)
+            result = await run_schedule_now(brain_db, target)
         except ValueError as e:
             return str(e)
         status = result.get("status", "unknown")

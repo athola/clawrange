@@ -19,12 +19,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from .findings import SOURCE_LABELS, STALE_PARTS
 from .models import SOURCES, Observation, WatchConfig, WatchState
-from .parse import plain_label, safe_label
+from .parse import aware, parse_time, plain_label, safe_label
 
 DEVICE_CAP = 25
 KEV_CAP = 20
@@ -87,17 +87,6 @@ _ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+", re.ASCII)
 _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}", re.IGNORECASE | re.ASCII)
 _HEX2 = re.compile(r"[0-9A-Fa-f]{2}")
 KINDS = ("kev_reviewed", "ignore_entity", "threshold", "accept_ports", "rollback")
-
-
-def _aware(value: datetime) -> datetime:
-    return value if value.tzinfo else value.replace(tzinfo=UTC)
-
-
-def _iso(value: str) -> datetime | None:
-    try:
-        return _aware(datetime.fromisoformat(value))
-    except (TypeError, ValueError):
-        return None
 
 
 def _finding(level: str, key: str, text: str) -> dict[str, str]:
@@ -345,7 +334,7 @@ def history_entry(
 def _new_devices(
     obs: Observation, state: WatchState, now: datetime, days: int
 ) -> dict[str, Any]:
-    base = _iso(state.census_baseline_at or "")
+    base = parse_time(state.census_baseline_at or "")
     if base is None:
         return {"baseline_learned": False}
     since = now - timedelta(days=days)
@@ -354,7 +343,7 @@ def _new_devices(
     randomized = 0
     total = 0
     for mac, seen_raw in sorted(state.known_macs.items(), key=lambda kv: kv[1]):
-        seen = _iso(seen_raw)
+        seen = parse_time(seen_raw)
         if seen is None or seen <= base:
             continue
         total += 1
@@ -436,7 +425,7 @@ def security_summary(
     nothing warns; ``partial`` when there is no router data to judge;
     ``unknown`` when nothing is configured.
     """
-    now = _aware(obs.now)
+    now = aware(obs.now)
     findings: list[dict[str, str]] = []
     sources: dict[str, str] = {}
     for source in SOURCES:
@@ -458,7 +447,7 @@ def security_summary(
 
     cen = obs.census
     if cen is not None:
-        age_h = (now - _aware(cen.when)).total_seconds() / 3600
+        age_h = (now - aware(cen.when)).total_seconds() / 3600
         network: dict[str, Any] = {
             "census_age_hours": round(age_h, 1),
             "devices": len(cen.devices),
