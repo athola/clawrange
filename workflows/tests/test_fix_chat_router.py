@@ -558,7 +558,7 @@ class TestTaskHandlersEndToEnd:
         [
             "/tier",
             "!help",
-            "Read HEARTBEAT.md if it exists. Reply HEARTBEAT_OK.",
+            "ClawRange heartbeat: check in",
             "!tasks",
             "/projects list",
             "!persona",
@@ -583,6 +583,16 @@ class TestTaskHandlersEndToEnd:
         for key in ("stale_tasks", "llm_thinking"):
             monkeypatch.setitem(heartbeat._proactive_state, key, now)
 
+        by_code: list[bool] = []
+        answer = llm_proxy._answer_by_code
+
+        async def spy(*args, **kwargs):
+            reply = await answer(*args, **kwargs)
+            by_code.append(reply is not None)
+            return reply
+
+        monkeypatch.setattr(llm_proxy, "_answer_by_code", spy)
+
         def ask(stream: bool):
             return client.post(
                 "/v1/chat/completions",
@@ -594,6 +604,7 @@ class TestTaskHandlersEndToEnd:
             )
 
         plain, streamed = ask(False), ask(True)
+        assert by_code == [True, True]
         assert plain.status_code == streamed.status_code == 200
         assert plain.headers["content-type"].startswith("application/json")
         assert streamed.headers["content-type"].startswith("text/event-stream")
