@@ -123,7 +123,8 @@ def _circuit_open(tier_name: str, probe: bool = True) -> bool:
     through as a probe (``probe=True`` claims it). A failure during the probe
     re-trips immediately (the failure count is still at threshold); a success
     closes the breaker. ``probe=False`` is a read-only status check that
-    never claims the probe slot.
+    never claims the probe slot. Claim only right before the call, and give
+    the slot back with ``_release_probe`` when the call ends.
     """
     state = _circuit_state.get(tier_name)
     if not state:
@@ -141,6 +142,18 @@ def _circuit_open(tier_name: str, probe: bool = True) -> bool:
     if probe:
         state["probe_at"] = now
     return False
+
+
+def _release_probe(tier_name: str) -> None:
+    """Give back a claimed probe whose call said nothing about the tier.
+
+    A lost race, a cancelled request, a busy bridge and a non-answer record
+    neither success nor failure; without this the slot stays taken for a
+    whole cooldown and a recovered tier is skipped. After a recorded result
+    there is no slot left, so calling it then changes nothing.
+    """
+    if state := _circuit_state.get(tier_name):
+        state.pop("probe_at", None)
 
 
 def _record_failure(tier_name: str) -> None:
@@ -978,6 +991,12 @@ async def _llm_call(
                 )
                 _last_call_failures[tier_name] = f"{env_key} not set"
                 continue
+            # If the overall deadline fires first instead, the handler below
+            # charges the in-flight tier, so a hang always reaches the breaker.
+            budget = min(BACKGROUND_ATTEMPT_TIMEOUT, deadline_at - time.monotonic())
+            if budget <= 0:
+                logger.warning("background LLM: deadline reached before %s", tier_name)
+                return None
             # Last gate, so a claimed half-open probe is always really used.
             if _circuit_open(tier_name):
                 logger.info("background LLM: skip %s: breaker open", tier_name)
@@ -986,13 +1005,6 @@ async def _llm_call(
                     f"{cause} (breaker open)" if cause else "breaker open"
                 )
                 continue
-
-            # If the overall deadline fires first instead, the handler below
-            # charges the in-flight tier, so a hang always reaches the breaker.
-            budget = min(BACKGROUND_ATTEMPT_TIMEOUT, deadline_at - time.monotonic())
-            if budget <= 0:
-                logger.warning("background LLM: deadline reached before %s", tier_name)
-                return None
             inflight[:] = [tier_name]
             text = await _background_attempt(
                 tier_name, provider, tier["models"], prompt, max_tokens, budget
@@ -1072,6 +1084,9 @@ async def _background_attempt(
         _record_failure(tier_name)
         _note_failure(tier_name, f"no reply within {timeout:.0f}s")
         return None
+    except asyncio.CancelledError:
+        _release_probe(tier_name)
+        raise
     except Exception as exc:
         logger.warning("background LLM: %s: %s: %s", tier_name, type(exc).__name__, exc)
         _record_failure(tier_name)
@@ -1082,6 +1097,7 @@ async def _background_attempt(
         _note_failure(tier_name, _classify_failure(resp))
         if _bridge_skip(resp):
             logger.warning("background LLM: %s: %s", tier_name, resp.text[:200])
+            _release_probe(tier_name)
             return None
         if _is_rate_limited(resp):
             _record_rate_limit(tier_name)
@@ -1384,6 +1400,10 @@ async def _try_single_tier(
 
     When ``failures`` is given, a failed attempt stores a short reason under
     the tier name, so the caller can say what actually went wrong.
+
+    The half-open breaker probe is claimed here, right before the call: a
+    tier that waits behind the preferred one must not hold it, and another
+    request may have taken it in the meantime.
     """
     tier_name = tier["name"]
     provider = tier["provider"]
@@ -1391,6 +1411,10 @@ async def _try_single_tier(
     provider_config = CONFIG["providers"][provider]
     api_key = os.getenv(provider_config["env_key"], "")
     reasons = failures if failures is not None else {}
+
+    if _circuit_open(tier_name):
+        reasons[tier_name] = "breaker open after repeated failures"
+        return None, None
 
     if status_msg_id:
         _spawn_background(telegram.send_typing())
@@ -1544,6 +1568,8 @@ async def _try_single_tier(
         _record_failure(tier_name)
         reasons[tier_name] = "malformed reply"
         return None, None
+    finally:
+        _release_probe(tier_name)
 
 
 # ─── Proxy Endpoint ───────────────────────────────────────────────
@@ -2058,9 +2084,8 @@ async def _handle_non_streaming(
                     f"the ${OPENROUTER_BALANCE_FLOOR:.2f} paid floor"
                 )
                 continue
-        # Last gate: claiming the half-open probe slot must mean the tier
-        # really is going to be called.
-        if _circuit_open(tier_name):
+        # Read-only: _try_single_tier claims the half-open probe when it calls.
+        if _circuit_open(tier_name, probe=False):
             failures[tier_name] = "breaker open after repeated failures"
             continue
         available.append(tier)

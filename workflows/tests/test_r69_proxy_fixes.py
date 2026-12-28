@@ -1,13 +1,15 @@
 """Proxy bugs found in the whole-codebase review of PR #69."""
 
+import asyncio
 import json
 import time
 
+import httpx
 import pytest
 from fastapi.responses import JSONResponse
 
 import llm_proxy
-from tests.helpers import patch_balance
+from tests.helpers import ok_reply, patch_balance
 
 FREE, SUB = "openrouter-free", "claude-sub"
 BODY = {"messages": [{"role": "user", "content": "hi"}]}
@@ -87,3 +89,85 @@ def test_a_tier_word_in_metadata_does_not_route(prefix):
 @pytest.mark.parametrize("prefix", META.values(), ids=META.keys())
 def test_a_tier_word_the_user_typed_behind_metadata_routes(prefix):
     assert llm_proxy._detect_tier_hint(_user(prefix + "!sub hello")) == SUB
+
+
+# ─── The half-open probe ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_preferred_answer_leaves_the_free_probe_unclaimed(monkeypatch):
+    """The free tier recovered, but the subscription answered this message:
+    the next message must still be able to use the free tier."""
+    answers = {"claude-sub": ok_reply("sub"), "openrouter": ok_reply("free")}
+    calls = _provider(monkeypatch, answers)
+    _trip(FREE)
+    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "sub"
+    assert calls == ["claude-sub"] and _probe_free(FREE)
+
+    answers["claude-sub"] = httpx.Response(500, text="down")
+    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
+
+
+@pytest.mark.asyncio
+async def test_two_requests_at_once_send_one_probe(monkeypatch):
+    async def slow():
+        await asyncio.sleep(0.02)
+        return httpx.Response(500, text="down")
+
+    calls = _provider(monkeypatch, {"claude-sub": slow, "openrouter": slow})
+    _trip(FREE)
+    replies = await asyncio.gather(
+        *(llm_proxy._handle_non_streaming(dict(BODY)) for _ in range(2))
+    )
+    assert calls.count("openrouter") == 1
+    # The request that did not get the probe names both tiers, and does not
+    # call the outage a rate limit.
+    texts = [_text(r) for r in replies]
+    assert all(FREE in t and SUB in t for t in texts), texts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.Response(503, json={"error": {"message": "x", "code": "busy"}}),
+        ok_reply("Hold on, first let me read my context, then I'll prepare."),
+    ],
+    ids=["bridge busy", "non-answer"],
+)
+async def test_a_probe_that_proves_nothing_is_given_back(monkeypatch, reply):
+    _provider(monkeypatch, {"claude-sub": reply, "openrouter": ok_reply("free")})
+    _trip(SUB)
+    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
+    assert _probe_free(SUB)
+
+
+@pytest.mark.asyncio
+async def test_a_probe_cancelled_by_the_deadline_is_given_back(monkeypatch):
+    async def hang():
+        await asyncio.sleep(30)
+
+    _provider(monkeypatch, {"claude-sub": hang, "openrouter": hang})
+    _trip(SUB)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(llm_proxy._handle_non_streaming(dict(BODY)), 0.05)
+    assert _probe_free(SUB)
+
+
+@pytest.mark.asyncio
+async def test_a_background_probe_that_proves_nothing_is_given_back(monkeypatch):
+    busy = httpx.Response(503, json={"error": {"message": "x", "code": "busy"}})
+    _provider(monkeypatch, {"claude-sub": busy, "openrouter": ok_reply("free")})
+    _trip(SUB)
+    assert await llm_proxy._llm_call("q") == "free"
+    assert _probe_free(SUB)
+
+
+@pytest.mark.asyncio
+async def test_a_background_call_out_of_time_claims_no_probe(monkeypatch):
+    calls = _provider(monkeypatch, {"claude-sub": ok_reply(), "openrouter": ok_reply()})
+    _trip(SUB)
+    monkeypatch.setattr(llm_proxy, "LLM_CALL_DEADLINE", -1)
+    monkeypatch.setattr(asyncio, "wait_for", lambda coro, timeout: coro)
+    assert await llm_proxy._llm_call("q") is None
+    assert calls == [] and _probe_free(SUB)
