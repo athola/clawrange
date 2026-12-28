@@ -143,11 +143,16 @@ async def fetch_slickdeals(
     targets: list[WatchTarget],
     pace: float = 1.0,
     _sleep: Sleep | None = None,
+    failed: list[str] | None = None,
 ) -> list[Listing]:
-    """One search feed per target; fails only if every query fails."""
+    """One search feed per target; raises only if every query fails.
+
+    Queries that failed are appended to ``failed`` so the caller can report
+    a partial outage.
+    """
     sleep = _sleep or asyncio.sleep
+    failed = failed if failed is not None else []
     out: list[Listing] = []
-    failures = 0
     for i, t in enumerate(targets):
         if i and pace:
             await sleep(pace)
@@ -155,10 +160,10 @@ async def fetch_slickdeals(
             text = await _get_feed(client, SLICKDEALS_RSS.format(q=quote_plus(t.query)))
             out.extend(parse_feed(text, "Slickdeals"))
         except Exception as exc:
-            failures += 1
+            failed.append(t.query)
             logger.warning("deals: slickdeals '%s' failed: %s", t.query, describe(exc))
-    if targets and failures == len(targets):
-        raise RuntimeError(f"all {failures} Slickdeals queries failed")
+    if targets and len(failed) == len(targets):
+        raise RuntimeError(f"all {len(failed)} Slickdeals queries failed")
     return out
 
 
@@ -408,6 +413,8 @@ async def gather(
                 failed: list[str] = []
                 if key == "ebay":
                     kwargs = {"config": sources.get(key) or {}, "failed": failed}
+                elif key == "slickdeals":
+                    kwargs = {"failed": failed}
                 found = await fn(client, targets, pace=pace, **kwargs)
                 if failed and len(failed) >= len(targets):
                     raise RuntimeError(f"all {len(targets)} target searches failed")
