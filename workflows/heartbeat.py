@@ -916,11 +916,15 @@ def _reap_stale_active(brain_db) -> None:
         )
 
 
+SCAN_REPORT_RESULT = "The scan already ran; its posts went to the API caller."
+
+
 async def _run_heartbeat_task(task: dict, brain_db, remaining: float | None) -> str:
     """Do one claimed task's work and return its result text.
 
     Structured interception, in order: self-created status alerts (closed
-    with live facts, never the LLM), then marketing scans, then
+    with live facts, never the LLM), reports of a scan that already ran
+    (`POST /scan/reddit`), then marketing scans, then
     research-shaped tasks (web-capable orchestrator), then the LLM.
     """
     description = task["description"]
@@ -928,6 +932,10 @@ async def _run_heartbeat_task(task: dict, brain_db, remaining: float | None) -> 
         return _status_alert_result(description, remaining)
     if description.startswith(STALE_NUDGE_PREFIX):
         return _stale_queue_result(brain_db.list_tasks())
+    if task.get("source") == "scan":
+        # Its text reads like a research request; working it would pay for
+        # a second search.
+        return SCAN_REPORT_RESULT
     scan_result = await research_router._try_marketing_scan(description, brain_db)
     if scan_result is not None:
         return scan_result
@@ -1184,6 +1192,14 @@ async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
         except TimeoutError:
             result = ""
             failure = f"timed out after {deadline:g}s"
+        except asyncio.CancelledError:
+            # A shutdown mid-work. Put the task back, or it stays active
+            # until the reaper fails it hours later.
+            try:
+                brain_db.release_task(task["id"])
+            except ValueError as exc:
+                logger.warning("could not release task #%s: %s", task["id"], exc)
+            raise
         except LLMUnavailable as exc:
             result = ""
             failure = None
