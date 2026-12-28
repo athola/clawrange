@@ -14,7 +14,7 @@ import pytest
 import generators
 import telegram
 from crm.sqlite_adapter import SQLiteCRM
-from tests.test_crm_api import CSV, _profile
+from tests.helpers import LEADS_CSV, crm_profile
 
 
 class FakeBrain:
@@ -49,14 +49,14 @@ async def test_pipeline_generator_writes_and_reports(crm, monkeypatch):
 
     monkeypatch.setattr(telegram, "notify", fake_notify)
     client = httpx.Client(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=CSV))
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=LEADS_CSV))
     )
     fb = FakeBrain()
 
     counts = await generators.pipeline_generator(
         fb,
         connector="portal-leads",
-        profile=_profile(),
+        profile=crm_profile(),
         crm=crm,
         schedule_id="lead-sync",
         http_client=client,
@@ -79,7 +79,7 @@ async def test_pipeline_generator_unknown_connector(crm, monkeypatch):
     counts = await generators.pipeline_generator(
         fb,
         connector="does-not-exist",
-        profile=_profile(),
+        profile=crm_profile(),
         crm=crm,
         schedule_id="lead-sync",
     )
@@ -108,7 +108,7 @@ async def test_crm_digest_generator_formats_and_delivers(crm, monkeypatch):
     digest = await generators.crm_digest_generator(
         fb,
         queries=["new_leads_count", "leads_by_status"],
-        profile=_profile(),
+        profile=crm_profile(),
         crm=crm,
         schedule_id="crm-digest",
     )
@@ -136,12 +136,12 @@ async def test_pipeline_runs_connector_off_the_event_loop(crm, monkeypatch):
 
     monkeypatch.setattr(telegram, "notify", ok)
     client = httpx.Client(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=CSV))
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=LEADS_CSV))
     )
     await generators.pipeline_generator(
         FakeBrain(),
         connector="portal-leads",
-        profile=_profile(),
+        profile=crm_profile(),
         crm=crm,
         http_client=client,
     )
@@ -159,13 +159,13 @@ async def test_pipeline_status_records_failed_delivery(crm, monkeypatch):
     monkeypatch.setattr(telegram, "notify", down)
     monkeypatch.setattr("asyncio.sleep", no_sleep)
     client = httpx.Client(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=CSV))
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=LEADS_CSV))
     )
     fb = FakeBrain()
     await generators.pipeline_generator(
         fb,
         connector="portal-leads",
-        profile=_profile(),
+        profile=crm_profile(),
         crm=crm,
         schedule_id="lead-sync",
         http_client=client,
@@ -193,7 +193,7 @@ async def test_crm_digest_splits_and_records_delivery(crm, monkeypatch):
     await generators.crm_digest_generator(
         fb,
         queries=["new_leads_count"],
-        profile=_profile(),
+        profile=crm_profile(),
         crm=crm,
         schedule_id="crm-digest",
     )

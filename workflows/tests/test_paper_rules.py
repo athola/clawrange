@@ -7,9 +7,9 @@ from fractions import Fraction
 
 from paper import models, rules
 from paper.models import Bar, Daily
-from tests.test_paper_models import BLOCK
+from tests.helpers import PAPER_BLOCK
 
-_CFG = models.parse_config(BLOCK)
+_CFG = models.parse_config(PAPER_BLOCK)
 assert _CFG is not None
 CFG = _CFG
 CRYPTO, ETF = CFG.sleeves

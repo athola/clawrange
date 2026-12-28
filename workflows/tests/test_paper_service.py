@@ -12,14 +12,14 @@ from paper import models, service, store
 from paper.models import Bar
 from paper.rules import months_back
 from paper.sources import NotConfigured
-from tests.test_paper_models import BLOCK
+from tests.helpers import PAPER_BLOCK
 
 D = Decimal
 TODAY = date(2026, 11, 30)  # a Monday, US/Eastern
 
 
 def _cfg():
-    cfg = models.parse_config(BLOCK)
+    cfg = models.parse_config(PAPER_BLOCK)
     assert cfg is not None
     return cfg
 
@@ -176,7 +176,7 @@ def test_summary_marks_too_early_and_retired(brain_db):
     cfg = _cfg()
     sl = cfg.sleeves[0]
     _marks(brain_db, sl, [(5000, 5000), (5100, 5000)])
-    other = models.parse_config({**BLOCK, "fee_bps": 11})
+    other = models.parse_config({**PAPER_BLOCK, "fee_bps": 11})
     assert other is not None
     (line,) = service.summary_lines(brain_db, other)
     assert "retired" in line and "too early (2 marks)" in line

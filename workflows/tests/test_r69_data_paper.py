@@ -15,13 +15,13 @@ from paper import models, service, store
 from paper.models import Daily
 from paper.rules import weekly_from_daily
 from paper.sources import fetch_kraken, fetch_tiingo
-from tests.test_paper_models import BLOCK
+from tests.helpers import PAPER_BLOCK
 
 D = Decimal
 
 
 def _cfg():
-    cfg = models.parse_config(BLOCK)
+    cfg = models.parse_config(PAPER_BLOCK)
     assert cfg is not None
     return replace(cfg, sleeves=cfg.sleeves[1:])  # the Tiingo sleeve only
 
@@ -200,14 +200,14 @@ async def test_tiingo_refuses_an_impossible_number(field, bad):
 @pytest.mark.parametrize("coin", sorted(models.KRAKEN_PAIRS))
 def test_a_traded_coin_cannot_be_declared_stable(coin):
     with pytest.raises(models.PaperError, match=coin):
-        models.parse_config({**BLOCK, "stable_assets": ["USDC", coin]})
+        models.parse_config({**PAPER_BLOCK, "stable_assets": ["USDC", coin]})
 
 
 # ─── stored data ────────────────────────────────────────────────────
 
 
 def test_rule_hashes_of_registered_sleeves_are_unchanged():
-    cfg = models.parse_config(BLOCK)
+    cfg = models.parse_config(PAPER_BLOCK)
     assert cfg is not None
     assert {s.name: s.rule_hash for s in cfg.sleeves} == PINNED_RULES
 
