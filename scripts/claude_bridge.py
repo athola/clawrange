@@ -327,6 +327,11 @@ _BLOCK = re.compile(r"<tool_calls>\s*(.*?)\s*</tool_calls>", re.DOTALL)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 
+def _bad_reply(message: str) -> BridgeError:
+    """A reply the proxy should skip without a breaker hit."""
+    return BridgeError(502, message, "bad_reply")
+
+
 def parse_reply(text: str, tool_names: set[str]) -> tuple[dict, str]:
     """Turn reply text into an OpenAI message and finish_reason."""
     blocks = _BLOCK.findall(text)
@@ -334,49 +339,37 @@ def parse_reply(text: str, tool_names: set[str]) -> tuple[dict, str]:
     # asks for one block; a model that sends two means every call in them.
     rest = _BLOCK.sub("", text).strip()
     if "<tool_calls" in rest:
-        raise BridgeError(502, "claude: unterminated <tool_calls> block", "bad_reply")
+        raise _bad_reply("claude: unterminated <tool_calls> block")
     if not blocks:
         if not rest:
-            raise BridgeError(502, "claude: empty reply", "bad_reply")
+            raise _bad_reply("claude: empty reply")
         return {"role": "assistant", "content": rest}, "stop"
     if not tool_names:
-        raise BridgeError(
-            502, "claude: called a function none were offered", "bad_reply"
-        )
+        raise _bad_reply("claude: called a function none were offered")
     calls: list[Any] = []
     for block in blocks:
         try:
             parsed = json.loads(_FENCE.sub("", block))
         except ValueError as exc:
-            raise BridgeError(
-                502, f"claude: malformed <tool_calls> JSON ({exc})", "bad_reply"
-            ) from exc
+            raise _bad_reply(f"claude: malformed <tool_calls> JSON ({exc})") from exc
         if isinstance(parsed, dict):
             parsed = [parsed]
         if not isinstance(parsed, list) or not parsed:
-            raise BridgeError(
-                502, "claude: <tool_calls> is not a list of calls", "bad_reply"
-            )
+            raise _bad_reply("claude: <tool_calls> is not a list of calls")
         calls += parsed
     out = []
     for call in calls:
         name = call.get("name") if isinstance(call, dict) else None
         if not isinstance(name, str) or name not in tool_names:
-            raise BridgeError(
-                502, f"claude: called unknown function {name!r}", "bad_reply"
-            )
+            raise _bad_reply(f"claude: called unknown function {name!r}")
         args = call.get("arguments", {})
         if isinstance(args, str):
             try:
                 args = json.loads(args or "{}")
             except ValueError as exc:
-                raise BridgeError(
-                    502, f"claude: bad arguments for {name}", "bad_reply"
-                ) from exc
+                raise _bad_reply(f"claude: bad arguments for {name}") from exc
         if not isinstance(args, dict):
-            raise BridgeError(
-                502, f"claude: arguments for {name} are not an object", "bad_reply"
-            )
+            raise _bad_reply(f"claude: arguments for {name} are not an object")
         out.append(
             {
                 "id": "call_" + uuid.uuid4().hex[:24],

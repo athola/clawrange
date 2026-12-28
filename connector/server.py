@@ -391,13 +391,17 @@ async def _call(
         raise ToolError("ClawRange returned a reply that is not JSON") from exc
 
 
+def _shorten(row: dict[str, Any], key: str, limit: int, hint: str) -> dict[str, Any]:
+    """Cut one long text field of a listed row and say how to get all of it."""
+    text = row.get(key)
+    if not isinstance(text, str) or len(text) <= limit:
+        return row
+    return {**row, key: f"{text[:limit]}… [shortened, {hint}]"}
+
+
 def _shorten_alert(alert: dict[str, Any]) -> dict[str, Any]:
     """A pulse or digest alert runs to thousands of characters."""
-    text = alert.get("text")
-    if not isinstance(text, str) or len(text) <= ALERT_PREVIEW_CHARS:
-        return alert
-    preview = text[:ALERT_PREVIEW_CHARS]
-    return {**alert, "text": f"{preview}… [shortened, call again with full=true]"}
+    return _shorten(alert, "text", ALERT_PREVIEW_CHARS, "call again with full=true")
 
 
 async def _alert_digest() -> dict[str, Any]:
@@ -456,11 +460,7 @@ async def _alert_digest() -> dict[str, Any]:
 
 def _shorten_result(task: dict[str, Any]) -> dict[str, Any]:
     """A closed task carries its whole report, so a list of them runs to megabytes."""
-    result = task.get("result")
-    if not isinstance(result, str) or len(result) <= RESULT_PREVIEW_CHARS:
-        return task
-    preview = result[:RESULT_PREVIEW_CHARS]
-    return {**task, "result": f"{preview}… [shortened, use task_get]"}
+    return _shorten(task, "result", RESULT_PREVIEW_CHARS, "use task_get")
 
 
 # Tools whose workflows routes exist only when the profile defines the

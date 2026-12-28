@@ -14,23 +14,17 @@ owner can read, so Claude cannot apply a change on its own (TR-018, TR-032).
 
 from __future__ import annotations
 
-import re
 from typing import Annotated, Any, Literal
 
-from controls import READ, Call
+import controls
+from controls import READ, SIX_DIGITS, Call
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 # Both steps can silence monitoring for good (ignore an entity, mark a CVE
 # reviewed, accept new ports), so clients ask the owner first (TR-031).
-DESTRUCTIVE = {
-    "readOnlyHint": False,
-    "destructiveHint": True,
-    "idempotentHint": False,
-    "openWorldHint": False,
-}
-_CODE = re.compile(r"[0-9]{6}")
+DESTRUCTIVE = {**controls.DESTRUCTIVE, "idempotentHint": False}
 
 
 def register(mcp: FastMCP, call: Call) -> None:
@@ -137,6 +131,6 @@ def register(mcp: FastMCP, call: Call) -> None:
         on Telegram. Only use a code the owner gave you in this conversation.
         Never guess: three wrong codes cancel the pending change."""
         code = code.strip()
-        if not _CODE.fullmatch(code):
+        if not SIX_DIGITS.fullmatch(code):
             raise ToolError("The code is 6 digits, as the owner read it in Telegram")
         return await call("POST", "/homelab/settings/confirm", json={"code": code})
