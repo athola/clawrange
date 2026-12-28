@@ -1,6 +1,6 @@
 """The watcher: ``evaluate`` turns an observation into alerts. Pure.
 
-Rules (see docs/homelab-integration-plan.md, "Watch"): the first successful
+Rules (see docs/homelab-guide.md, "What It Does"): the first successful
 observation of a source only learns a baseline; a failed source never
 changes what was learned; alerts fire on transitions, once.
 """
@@ -149,7 +149,8 @@ def evaluate(
 
     With ``offline`` (this machine has no internet) a network source that
     did not answer is not counted as failing: nothing was learned about it.
-    Network sources that all go silent, or all return, share one alert.
+    Network sources that all go silent share one alert, and so do ones that
+    all return in the same pass; one that returns alone gets its own line.
     """
     new = copy.deepcopy(state)
     alerts: list[Alert] = []

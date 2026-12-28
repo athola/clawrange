@@ -593,7 +593,8 @@ def health(
     """Per-source health; never URLs or the token, error text only on detail.
 
     ``degraded`` also covers a watch that stopped running (no pass for
-    three intervals) and a census file that has gone stale.
+    three intervals), a census file that has gone stale and a machine with
+    no internet (``offline``), which cannot tell how its sources are doing.
     """
     now = now or utcnow()
     cfg = effective_config(brain_db, cfg)
