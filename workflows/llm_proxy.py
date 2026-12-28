@@ -1,11 +1,12 @@
 """OpenAI-compatible LLM proxy with tiered routing (models.json).
 
-Sits between OpenClaw and the LLM providers. Chat requests race every
-available free tier concurrently and return the first good reply
-(streaming or not); a paid tier is used only when the message asks for it
-(!paid / !claude) and the OpenRouter balance is above the floor.
-Background calls (_llm_call) try the free tiers in order. Tier events
-are logged, not sent to Telegram.
+Sits between OpenClaw and the LLM providers. A chat request goes to the
+preferred tier (the claude-sub subscription) alone first, unless its
+breaker is open; when it does not answer, the remaining free tiers race
+and the first good reply wins (streaming or not). A paid tier is used only
+when the message asks for it (!paid / !claude) and the OpenRouter balance
+is above the floor. Background calls (_llm_call) try the free tiers one at
+a time, preferred first. Tier events are logged, not sent to Telegram.
 """
 
 import asyncio
