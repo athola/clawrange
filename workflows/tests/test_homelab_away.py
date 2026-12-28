@@ -3,8 +3,10 @@ alert that names the likely causes, instead of one outage per source."""
 
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 
+from errors import http_reason
 from homelab import findings
 from homelab.models import EntityState, Monitor, Observation, WatchConfig, WatchState
 
@@ -95,3 +97,47 @@ def test_quiet_mode_puts_the_joint_alert_off(state):
     assert texts == []
     _, texts = look(state, GONE, GONE)
     assert len(texts) == 1 and "another network" in texts[0]
+
+
+def test_one_blip_does_not_turn_an_outage_into_a_joint_alert(state):
+    """Home Assistant's streak alone must not speak for Kuma as well."""
+    state, _ = passes(state, 2, GONE)
+    state, first = look(state, GONE, GONE)
+    state, second = look(state, GONE)
+    assert first == []
+    assert len(second) == 1 and "Home Assistant is unreachable" in second[0]
+
+
+def test_the_joint_alert_waits_for_both_streaks(state):
+    state, _ = look(state, GONE)
+    state, early = passes(state, 2, GONE, GONE)
+    _, due = look(state, GONE, GONE)
+    assert early == [] and "(3 failed checks in a row)" in due[0]
+
+
+def test_an_offline_machine_raises_no_joint_alert(state):
+    _, texts = passes(state, 6, GONE, GONE, offline=True)
+    assert texts == []
+
+
+def test_a_silent_census_never_means_this_machine_is_offline():
+    """It is on an internal Docker network, which needs no internet."""
+    obs = Observation(now=T0, configured=frozenset({"census"}), errors={"census": GONE})
+    assert findings.unanswered(obs) is False
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectTimeout("x"),
+        httpx.ConnectError("x"),
+        httpx.ReadError("x"),
+        httpx.RemoteProtocolError("x"),
+    ],
+)
+def test_the_reasons_for_no_answer_are_recognised(exc):
+    """``unanswered`` reads the wording ``http_reason`` writes."""
+    obs = Observation(
+        now=T0, configured=frozenset({"ha"}), errors={"ha": http_reason(exc)}
+    )
+    assert findings.unanswered(obs) is True

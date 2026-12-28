@@ -2,18 +2,18 @@
 
 Most messages are sent once. When the machine is offline they end up in the
 alert log as undelivered and nobody sees them. This job sends them as one
-summary. The send is its own test of the connection: while it fails, nothing
-changes and nothing is recorded.
+summary. The send is its own test of the connection: while it fails, no message
+is marked as caught up and no attempt is recorded.
 """
 
 import logging
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import telegram
 import tenant_profile
-from clock import local_label
+from clock import local_label, utcnow
 
 logger = logging.getLogger("clawrange.catchup")
 
@@ -21,10 +21,13 @@ SOURCE = "catch-up"
 # Senders that keep a failed message and send it again themselves.
 SELF_RETRYING = ("homelab_watch", "heartbeat")
 # The watchdog tries again only while a stall lasts, with new minutes in the
-# text each pass. Its newest row says it all.
+# text each pass, so each try is a row. Its newest row says it all, and also
+# tells whether it is still trying.
 COLLAPSED = ("watchdog",)
-# A later message from these carries what the failed one said. Not so for the
-# heartbeat: a digest is several messages, and one can fail alone.
+# A later message from these carries what the failed one said. Alerts that fall
+# out of the homelab outbox, and the watchdog's one-time report that it is
+# broken itself, are not repeated: those have sources of their own. Nor is the
+# heartbeat here: a digest is several messages, and one can fail alone.
 CUMULATIVE = ("homelab_watch", "watchdog")
 
 WINDOW = timedelta(days=7)
@@ -34,6 +37,18 @@ MAX_ITEMS = 10
 ITEM_CHARS = 300
 # Written for Markdown, shown here as plain text.
 _ESCAPE = re.compile(r"\\([_*`\[])")
+
+
+def _settled_down(rows: list[dict[str, Any]], before: datetime) -> list[dict[str, Any]]:
+    """The rows whose sender has stopped trying: none newer than ``before``."""
+    cutoff = before.isoformat()
+    trying = {r["source"] for r in rows if r["updated_at"] > cutoff}
+    return [
+        r
+        for r in rows
+        if r["updated_at"] <= cutoff
+        and not (r["source"] in COLLAPSED and r["source"] in trying)
+    ]
 
 
 def _collapse(rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], list[int]]]:
@@ -66,11 +81,10 @@ def render(rows: list[dict[str, Any]], more: int, tz_name: str) -> str:
 
 async def catch_up(brain_db, now: datetime | None = None) -> int:
     """Send one summary of missed messages; returns how many it settled."""
-    now = now or datetime.now(UTC)
+    now = now or utcnow()
     brain_db.settle_superseded_alerts(CUMULATIVE)
-    rows = brain_db.missed_alerts(
-        since=now - WINDOW, before=now - MIN_AGE, exclude=SELF_RETRYING
-    )
+    missed = brain_db.missed_alerts(since=now - WINDOW, exclude=SELF_RETRYING)
+    rows = _settled_down(missed, now - MIN_AGE)
     if not rows:
         return 0
     items = _collapse(rows)

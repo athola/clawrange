@@ -221,11 +221,14 @@ async def _check_pass() -> None:
         _failed_passes += 1
         if _failed_passes == FAILED_PASS_ALERT:
             try:
-                await telegram.notify(
-                    f"Heartbeat watchdog: {_failed_passes} passes in a row "
-                    f"failed ({type(exc).__name__}: {str(exc)[:120]}). "
-                    "Stalls are not being detected; check the workflows logs."
-                )
+                # Said once, so it has its own name: the catch-up takes a
+                # later "watchdog" message as a repeat of the earlier ones.
+                with telegram.alert_source("watchdog-error"):
+                    await telegram.notify(
+                        f"Heartbeat watchdog: {_failed_passes} passes in a row "
+                        f"failed ({type(exc).__name__}: {str(exc)[:120]}). "
+                        "Stalls are not being detected; check the workflows logs."
+                    )
             except Exception:
                 logger.exception("watchdog failure alert could not be sent")
         return
