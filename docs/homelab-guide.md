@@ -56,8 +56,9 @@ still work for direct API callers on port 5678.
   service domain and the entity domain: `lock`, `cover`,
   `alarm_control_panel`, `valve`, `siren`, `camera`, `homeassistant`,
   `hassio`, `shell_command`, `rest_command`, `python_script`, `pyscript`,
-  `recorder`, `system_log`. `script.*` and `automation.*` globs fail profile
-  validation, so name scripts by exact entity id.
+  `recorder`, `system_log`. `script.*`, `automation.*` and `scene.*` globs
+  fail validation, because each can act on a lock or cover: name those by
+  exact entity id.
 - **Confirmation codes bypass the model.** `/home do` and `/home confirm`
   must each be the whole message. The 6-digit code goes straight to Telegram
   from workflows, never through the assistant's reply. It is valid for

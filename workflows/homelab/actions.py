@@ -36,8 +36,9 @@ HARD_DENY_DOMAINS = frozenset(
     }
 )
 
-# Domains whose entities may only be allow-listed by exact id.
-EXACT_ONLY_DOMAINS = frozenset({"script", "automation"})
+# Domains whose entities may only be allow-listed by exact id: each can act on
+# entities of the hard-denied domains.
+EXACT_ONLY_DOMAINS = frozenset({"script", "automation", "scene"})
 
 CODE_TTL = timedelta(seconds=120)
 MAX_PENDING = 5

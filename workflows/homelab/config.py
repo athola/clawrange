@@ -71,12 +71,17 @@ def _read_local(path: str) -> _Local:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:
         return _Local(error="local_file cannot be read")
+    except UnicodeDecodeError:
+        return _Local(error="local_file is not UTF-8 text")
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f" (line {mark.line + 1})" if mark is not None else ""
         return _Local(error=f"local_file is not valid YAML{where}")
+    except ValueError:
+        # An impossible date (2026-13-45) is no YAMLError.
+        return _Local(error="local_file is not valid YAML")
     if data is None:
         data = {}
     if not isinstance(data, dict):
@@ -123,7 +128,7 @@ def _read_local(path: str) -> _Local:
 @dataclass(frozen=True)
 class HomelabConfig:
     ha_url: str = ""
-    ha_token: str = ""
+    ha_token: str = field(default="", repr=False)
     kuma_url: str = ""
     kuma_slug: str = DEFAULT_KUMA_SLUG
     kuma_ca_cert: str = ""
