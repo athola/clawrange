@@ -39,7 +39,7 @@ DESTRUCTIVE = {**WRITE, "destructiveHint": True}
 
 # The same shapes workflows accepts (chat_commands._HOME_DO_RE and friends).
 _ENTITY = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+", re.ASCII)
-_CODE = re.compile(r"[0-9]{6}", re.ASCII)
+SIX_DIGITS = re.compile(r"[0-9]{6}", re.ASCII)
 _LEDGER = re.compile(r"[!/]ledger\b", re.ASCII | re.IGNORECASE)
 _WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", re.ASCII)
 # A free-text argument: one line, no command hiding at its start.
@@ -220,7 +220,7 @@ def register(mcp: FastMCP, call: Call, enabled: set[str]) -> None:
         """Step 2: run the requested action with the code the owner read in
         Telegram (Telegram /home confirm). One use, 2 minutes."""
         digits = code.strip()
-        if not _CODE.fullmatch(digits):
+        if not SIX_DIGITS.fullmatch(digits):
             raise ToolError("The code is 6 digits")
         return await command(f"/home confirm {digits}")
 

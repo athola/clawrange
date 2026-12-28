@@ -23,14 +23,16 @@ for arg in "$@"; do
   esac
 done
 
+FAILED=false
+
 compose_down() {
   # The Claude connector runs from its own overlay file, so a plain
   # `docker compose down` would leave it running on the network it removes.
   docker rm -f msp-connector >/dev/null 2>&1 || true
   if [ "$REMOVE_ALL" = true ]; then
-    docker compose down -v --remove-orphans 2>/dev/null || true
+    docker compose down -v --remove-orphans || FAILED=true
   else
-    docker compose down 2>/dev/null || true
+    docker compose down || FAILED=true
   fi
 }
 
@@ -46,11 +48,15 @@ if [ -d deer-flow ] && [ -f deer-flow/docker/docker-compose.yaml ]; then
   echo "Stopping DeerFlow..."
   # Upstream deploy.sh started it and exports the paths its compose file
   # interpolates; a bare `docker compose down` fails with "invalid spec".
-  (cd deer-flow && ./scripts/deploy.sh down) || true
+  (cd deer-flow && ./scripts/deploy.sh down) || FAILED=true
   if [ "$REMOVE_ALL" = true ]; then
     docker volume ls -q --filter label=com.docker.compose.project=deer-flow \
       | xargs -r docker volume rm >/dev/null 2>&1 || true
   fi
 fi
 
+if [ "$FAILED" = true ]; then
+  echo "ERROR: could not stop everything (see above); services may still be running." >&2
+  exit 1
+fi
 echo "All services stopped."

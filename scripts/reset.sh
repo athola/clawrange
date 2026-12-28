@@ -22,7 +22,10 @@ if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
 fi
 
 # Stop everything
-./scripts/stop.sh --all
+if ! ./scripts/stop.sh --all; then
+  echo "Reset stopped: nothing was deleted." >&2
+  exit 1
+fi
 
 # Remove DeerFlow clone
 if [ -d deer-flow ]; then

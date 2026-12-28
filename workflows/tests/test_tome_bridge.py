@@ -98,6 +98,53 @@ class TestRunTomeResearch:
         assert "not found" in out
 
 
+class TestUnusableRun:
+    """A run that gave no answer must fail its task, never close it as done
+    or leave it active."""
+
+    def _run_one(self, monkeypatch, fake_run):
+        done = {}
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr(tome_bridge, "claim_task", lambda *a: None)
+        monkeypatch.setattr(
+            tome_bridge,
+            "complete_task",
+            lambda base, tid, result, status: done.update(result=result, status=status),
+        )
+        tome_bridge.process_one_task(
+            "http://x",
+            "claude",
+            {"id": "t1", "description": "research:tome: topic"},
+            60,
+            dry_run=False,
+        )
+        return done
+
+    @pytest.mark.parametrize("stderr", ["", "warning: plugin not loaded"])
+    def test_an_empty_answer_fails_the_task(self, monkeypatch, stderr):
+        result = subprocess.CompletedProcess([], 0, stdout=" \n", stderr=stderr)
+        done = self._run_one(monkeypatch, lambda cmd, **kw: result)
+        assert done["status"] == "failed"
+        assert "no output" in done["result"] and stderr in done["result"]
+
+    def test_a_binary_that_cannot_run_fails_the_task(self, monkeypatch):
+        def denied(cmd, **kwargs):
+            raise PermissionError(13, "Permission denied", cmd[0])
+
+        done = self._run_one(monkeypatch, denied)
+        assert done["status"] == "failed"
+        assert "Permission denied" in done["result"]
+
+    def test_a_long_answer_says_it_was_cut(self, monkeypatch):
+        limit = tome_bridge.MAX_RESULT_CHARS
+        for size, cut in ((limit, False), (limit + 1, True)):
+            result = subprocess.CompletedProcess([], 0, stdout="x" * size, stderr="")
+            done = self._run_one(monkeypatch, lambda cmd, r=result, **kw: r)
+            assert done["status"] == "completed"
+            assert len(done["result"]) <= limit
+            assert (f"cut, {size} characters in all" in done["result"]) is cut
+
+
 class TestProcessOneTask:
     """End-to-end of the per-task path with HTTP and subprocess mocked."""
 

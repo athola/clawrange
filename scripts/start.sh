@@ -86,6 +86,14 @@ if [ -z "${PROXY_AUTH_TOKEN:-}" ] || [ "${PROXY_AUTH_TOKEN}" = "generate-a-token
   exit 1
 fi
 
+# The gateway token guards the OpenClaw API. An .env copied from an older
+# .env.example holds the example value, which anyone can read on GitHub.
+if [ -z "${OPENCLAW_GATEWAY_TOKEN:-}" ] || [ "${OPENCLAW_GATEWAY_TOKEN}" = "testbed-token-change-me" ]; then
+  echo "ERROR: OPENCLAW_GATEWAY_TOKEN is empty or the old .env.example value."
+  echo "  Generate one with 'openssl rand -hex 32' and set it in .env."
+  exit 1
+fi
+
 # ─── Persona (openclaw/soul.md) ────────────────────────────────────
 # soul.md is rendered per operator and gitignored, so a fresh clone has
 # none. Docker would then create the bind-mount source as an empty
@@ -152,6 +160,22 @@ if [ "$WITH_DEERFLOW" = true ]; then
     git -C deer-flow.tmp checkout -q FETCH_HEAD
     rm -rf deer-flow
     mv deer-flow.tmp deer-flow
+  elif [ ! -d deer-flow/.git ]; then
+    # git would walk up and act on this repository instead.
+    echo "WARNING: deer-flow/ is not a git clone; DEERFLOW_REF is not applied." >&2
+  else
+    # Move an existing clone in place: it holds runtime data (partly owned by
+    # root), so it is never deleted to change the revision.
+    DEERFLOW_HAVE=$(git -C deer-flow rev-parse HEAD)
+    if [ "$DEERFLOW_HAVE" != "$DEERFLOW_REF" ]; then
+      echo "Updating DeerFlow to ${DEERFLOW_REF}..."
+      if ! git -C deer-flow fetch -q --depth 1 "$DEERFLOW_REPO" "$DEERFLOW_REF" \
+        || ! git -C deer-flow checkout -q --detach FETCH_HEAD; then
+        echo "ERROR: could not move deer-flow/ to ${DEERFLOW_REF}." >&2
+        echo "  To start the revision you have, set DEERFLOW_REF=${DEERFLOW_HAVE}" >&2
+        exit 1
+      fi
+    fi
   fi
 
   # Copy our OpenRouter config into DeerFlow, substituting the API key
@@ -187,7 +211,12 @@ EOF
 
   # Connect DeerFlow containers to msp-network if not already
   for container in $(docker ps --filter "name=deer-flow" --format '{{.Names}}' 2>/dev/null); do
-    docker network connect msp-network "$container" 2>/dev/null || true
+    if ! CONNECT_ERR=$(docker network connect msp-network "$container" 2>&1); then
+      case "$CONNECT_ERR" in
+        *"already exists in network"*) ;;
+        *) echo "WARNING: $container did not join msp-network: $CONNECT_ERR" >&2 ;;
+      esac
+    fi
   done
 fi
 
@@ -199,7 +228,8 @@ MAX_TRIES=30
 
 while [ $TRIES -lt $MAX_TRIES ]; do
   OPENCLAW_OK=$(curl -sf --connect-timeout 5 --max-time 10 "http://localhost:${OPENCLAW_PORT:-3000}/healthz" >/dev/null 2>&1 && echo "1" || echo "0")
-  WORKFLOWS_OK=$(curl -sf --connect-timeout 5 --max-time 10 "http://localhost:${WORKFLOWS_PORT:-5678}/healthz" >/dev/null 2>&1 && echo "1" || echo "0")
+  WORKFLOWS_OK="1"
+  WORKFLOWS_HEALTH=$(curl -sf --connect-timeout 5 --max-time 10 "http://localhost:${WORKFLOWS_PORT:-5678}/healthz" 2>/dev/null) || WORKFLOWS_OK="0"
 
   DEERFLOW_OK="1"
   if [ "$WITH_DEERFLOW" = true ]; then
@@ -208,7 +238,15 @@ while [ $TRIES -lt $MAX_TRIES ]; do
 
   if [ "$OPENCLAW_OK" = "1" ] && [ "$WORKFLOWS_OK" = "1" ] && [ "$DEERFLOW_OK" = "1" ]; then
     echo ""
-    echo "Stack is healthy!"
+    # /healthz answers 200 while the process serves, even with parts broken.
+    case "$WORKFLOWS_HEALTH" in
+      '{"status":"degraded"'*)
+        echo "WARNING: the stack is up, but workflows is degraded. Broken parts:"
+        echo "  $(sed -n 's/.*"problems":\[\([^]]*\)\].*/\1/p' <<<"$WORKFLOWS_HEALTH")"
+        echo "  See: docker compose logs workflows"
+        ;;
+      *) echo "Stack is healthy!" ;;
+    esac
     echo "  OpenClaw: http://localhost:${OPENCLAW_PORT:-3000}"
     echo "  Workflows: http://localhost:${WORKFLOWS_PORT:-5678}"
     if [ "$WITH_DEERFLOW" = true ]; then

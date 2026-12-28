@@ -1,0 +1,255 @@
+"""Makefile, hooks, secret scanning and CI: fixes from the PR #69 review."""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+# ─── Makefile ─────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def make(tmp_path):
+    """Run a make target in a temp dir whose uv and scripts only log argv."""
+    bin_dir = tmp_path / "bin"
+    log = tmp_path / "argv.log"
+    work = tmp_path / "work"
+    (work / "scripts" / "tests").mkdir(parents=True)
+    bin_dir.mkdir()
+    body = f'#!/bin/sh\nfor a in "$@"; do printf "[%s]\\n" "$a"; done >> "{log}"\n'
+    for path in (
+        bin_dir / "uv",
+        work / "scripts" / "grant.sh",
+        work / "scripts" / "tests" / "research.sh",
+    ):
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def run(*args: str, **env: str):
+        proc = subprocess.run(
+            ["make", "-s", "-f", str(ROOT / "Makefile"), *args],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", **env},
+        )
+        return proc, log.read_text() if log.exists() else ""
+
+    return run, work
+
+
+HOSTILE = [
+    'a"; touch PWNED; "b.md',
+    "$(touch PWNED).md",
+    "`touch PWNED`.md",
+    "$(shell touch PWNED).md",
+    "price $5.md",
+]
+
+
+@pytest.mark.parametrize("value", HOSTILE)
+@pytest.mark.parametrize("source", ["command line", "environment"])
+@pytest.mark.parametrize(
+    ("target", "var"), [("grant", "P"), ("test-research", "TOPIC")]
+)
+def test_make_hands_over_the_text_it_was_given(make, target, var, source, value):
+    run, work = make
+    if source == "command line":
+        proc, argv = run(target, f"{var}={value}")
+    else:
+        proc, argv = run(target, **{var: value})
+    assert proc.returncode == 0, proc.stderr
+    assert f"[{value}]" in argv
+    assert not (work / "PWNED").exists()
+
+
+@pytest.mark.parametrize("value", [*HOSTILE, "a/../b", "x&y"])
+@pytest.mark.parametrize("target", ["persona", "profile", "persona-export"])
+def test_make_refuses_a_profile_that_is_not_a_name(make, target, value):
+    run, work = make
+    (work / ".env").write_text("CLAWRANGE_PROFILE=old\n")
+    proc, argv = run(target, f"PROFILE={value}")
+    assert proc.returncode != 0 and argv == ""
+    assert not (work / "PWNED").exists()
+    assert (work / ".env").read_text() == "CLAWRANGE_PROFILE=old\n"
+
+
+def test_make_profile_still_renders_and_sets_env(make):
+    run, work = make
+    (work / ".env").write_text("A=1\nCLAWRANGE_PROFILE=old\nPROFILE=stray\n")
+    proc, argv = run("profile", "PROFILE=lead-crm.v2_x")
+    assert proc.returncode == 0, proc.stderr
+    assert "[lead-crm.v2_x]" in argv
+    assert "CLAWRANGE_PROFILE=lead-crm.v2_x\n" in (work / ".env").read_text()
+    assert run("persona-export")[0].returncode != 0  # no PROFILE: usage
+
+
+def test_make_persona_demo_takes_a_profile_or_the_default(make):
+    run, _ = make
+    assert "[chief-of-staff]" in run("persona-demo")[1]
+    assert "[acme]" in run("persona-demo", "PROFILE=acme")[1]
+
+
+def test_setup_creates_a_private_env_file(make):
+    run, work = make
+    shutil.copy(ROOT / ".env.example", work / ".env.example")
+    (work / ".env.example").chmod(0o644)
+    old = os.umask(0o022)
+    try:
+        proc, _ = run(".env")
+    finally:
+        os.umask(old)
+    assert proc.returncode == 0, proc.stderr
+    assert (work / ".env").stat().st_mode & 0o777 == 0o600
+    assert re.search(
+        r"^OPENCLAW_GATEWAY_TOKEN=\w{30,}$", (work / ".env").read_text(), re.M
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "word"),
+    [("", "WARN"), ("testbed-token-change-me", "WARN"), ("a-real-one", "OK")],
+)
+def test_env_check_reports_a_missing_gateway_token(make, value, word):
+    run, work = make
+    (work / ".env").write_text(
+        f"OPENROUTER_API_KEY=x\nOPENCLAW_GATEWAY_TOKEN={value}\n"
+    )
+    proc, _ = run("env-check")
+    assert f"{word}: OPENCLAW_GATEWAY_TOKEN" in proc.stdout
+
+
+# ─── Pre-commit hooks ─────────────────────────────────────────────
+
+
+def _hook(hook_id: str) -> dict:
+    config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+    return next(h for r in config["repos"] for h in r["hooks"] if h["id"] == hook_id)
+
+
+@pytest.mark.parametrize(
+    ("path", "blocked"),
+    [
+        (".env", True),
+        ("flasharb/.env", True),
+        (".env.bak", True),
+        ("openclaw/soul.md", True),
+        ("openclaw/soul-ops.md", True),
+        ("openclaw/identity.md", True),
+        ("config/profiles/local-me/profile.yaml", True),
+        ("config/homelab/ha-local.yaml", True),
+        (".env.example", False),
+        ("flasharb/.env.example", False),
+        ("config/homelab/README.md", False),
+        ("workflows/persona_templates/identity.template.md", False),
+        ("workflows/persona.py", False),
+    ],
+)
+def test_private_files_cannot_be_committed(path, blocked):
+    assert bool(re.search(_hook("forbid-operator-private")["files"], path)) is blocked
+
+
+def test_no_tracked_file_trips_the_private_guard():
+    files = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    pattern = _hook("forbid-operator-private")["files"]
+    assert not [f for f in files if re.search(pattern, f)]
+
+
+def test_the_telegram_id_hook_matches_json_over_several_lines():
+    hook = _hook("forbid-hardcoded-telegram-id")
+    assert "--multiline" in hook["args"]
+    # pygrep's --multiline: the whole file, with DOTALL and MULTILINE.
+    pattern = re.compile(hook["entry"].encode(), re.MULTILINE | re.DOTALL)
+    assert pattern.search(b'{"allowFrom": [\n  "123456789"\n]}')
+    shipped = (ROOT / "openclaw" / "config" / "openclaw.json").read_bytes()
+    assert not pattern.search(shipped)
+
+
+# ─── gitleaks ─────────────────────────────────────────────────────
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks missing")
+def test_a_real_key_in_env_example_is_found(tmp_path):
+    shutil.copy(ROOT / ".env.example", tmp_path / ".env.example")
+
+    def leaks() -> int:
+        return subprocess.run(
+            ["gitleaks", "detect", "--no-git", "--redact", "-s", str(tmp_path)]
+            + ["-c", str(ROOT / ".gitleaks.toml")],
+            capture_output=True,
+            check=False,
+        ).returncode
+
+    assert leaks() == 0
+    # Pasted over the placeholder, as a hurried owner would.
+    path = tmp_path / ".env.example"
+    fake = "sk-or-v1-9f3c71e2b8a64d05" + "c7e1f29a3b8d4c6075e2f1a9b3c8d7e6"
+    text = path.read_text()
+    assert "sk-or-v1-your-key-here" in text
+    path.write_text(text.replace("sk-or-v1-your-key-here", fake))
+    assert leaks() != 0
+
+
+# ─── CI and compose ───────────────────────────────────────────────
+
+
+def _ci() -> dict:
+    return yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+
+
+def test_ci_token_can_only_read_and_is_not_left_in_the_checkout():
+    ci = _ci()
+    scopes = [ci["permissions"]]
+    scopes += [j["permissions"] for j in ci["jobs"].values() if "permissions" in j]
+    assert all(level == "read" for scope in scopes for level in scope.values())
+    checkouts = [
+        step
+        for job in ci["jobs"].values()
+        for step in job["steps"]
+        if "actions/checkout" in step.get("uses", "")
+    ]
+    assert checkouts
+    for step in checkouts:
+        assert step["with"]["persist-credentials"] is False
+
+
+def test_every_compose_file_is_validated_in_ci_and_before_a_commit():
+    recipe = subprocess.run(
+        ["make", "-n", "-C", str(ROOT), "compose-check"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    runs = [s.get("run", "") for s in _ci()["jobs"]["lint"]["steps"]]
+    assert any("make compose-check" in run for run in runs)
+    hook = _hook("compose-check")
+    assert hook["entry"] == "make compose-check"
+    for path in ROOT.glob("docker-compose*.yml"):
+        assert path.name in recipe
+        assert re.search(hook["files"], path.name)
+
+
+# ─── README ───────────────────────────────────────────────────────
+
+
+def test_readme_lists_every_make_target_and_counts_the_generators():
+    readme = (ROOT / "README.md").read_text()
+    listed = set(re.findall(r"`([a-z0-9-]+)`", readme.split("## Make Targets")[1]))
+    makefile = (ROOT / "Makefile").read_text()
+    targets = set(re.findall(r"^([a-z0-9-]+):.*##", makefile, re.M)) - {"help"}
+    assert listed == targets
+    source = (ROOT / "workflows" / "generators.py").read_text()
+    registry = source.split("\nGENERATORS")[1].split("\n}")[0]
+    count = len(re.findall(r'^    "', registry, re.M))
+    assert f"{count} kinds of job" in readme

@@ -351,7 +351,9 @@ each finding is labelled with its age, estimated from its id against the
 pulse's stored mark (read, never written; the heartbeat's research tasks,
 which have no brain handle, use the seed), and young threads rank higher.
 It has its own breaker (`research-site-search`): research runs on demand
-with no interval guard, so its failures never hold the pulse. `REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
+with no interval guard, so its failures never hold the pulse.
+
+`REDDIT_PUBLIC_FALLBACK=1` brings back the old keyless JSON and Atom
 feed path for as long as Reddit answers it. Devvit is no substitute:
 its FAQ sends external scripts and integrations to the Data API, and
 its rules allow only Gemini and ChatGPT as LLMs.
@@ -411,7 +413,9 @@ default value is acceptable but the personalised form is preferred.
 **Step 4: Reload the workflows container**
 
 ```bash
-docker compose up -d workflows
+docker compose up -d workflows      # after make start
+# after make start-prod, keep the production overlay:
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d workflows
 ```
 
 Compose substitutes `.env` values into the container environment when
@@ -428,11 +432,9 @@ curl -s -X POST http://localhost:5678/sched/morning_digest/run \
 docker logs msp-workflows --since 30s | grep -i reddit
 ```
 
-Look for the absence of `Reddit OAuth not configured — using public
-JSON fallback` in the logs. Confirm `[DRAFT]` tasks appear in the
-queue with
-`curl -s 'http://localhost:5678/task?status=pending' -H "Authorization: Bearer $PROXY_AUTH_TOKEN"`
-and that the Markdown digest landed in Telegram.
+The run's `last_status` must not say `reddit retired`, and the logs must
+not say `Reddit OAuth not configured`. Then check that the digest landed in
+Telegram. The digest queues no tasks.
 
 **Troubleshooting**
 
@@ -441,7 +443,7 @@ and that the Markdown digest landed in Telegram.
 | `401 Unauthorized` from asyncpraw | Wrong client_id/secret, or app type is not `script` |
 | `invalid_grant` | Wrong username or password |
 | Empty results despite valid creds | Account has no Reddit history. New accounts hit shadow filters. Use an account with at least one comment / 1+ karma. |
-| Rate limit warnings (`429`) on public fallback | Expected when creds are missing under heavy fan-out. Set creds to upgrade to authenticated rate limits (~60 req/min). |
+| Rate limit warnings (`429`) with `REDDIT_PUBLIC_FALLBACK=1` | Expected on the keyless path under heavy fan-out. Set creds to upgrade to authenticated rate limits (~60 req/min). |
 
 ### Posture
 

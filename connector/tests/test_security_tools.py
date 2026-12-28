@@ -73,6 +73,17 @@ def test_security_alerts_go_through_alerts_recent():
     assert "source=catch-up" in text and "caught_up_at" in text
 
 
+def test_security_status_names_every_verdict():
+    async def tools():
+        async with Client(server.create_server(None)) as c:
+            return {t.name: t for t in await c.list_tools()}
+
+    text = " ".join(asyncio.run(tools())["security_status"].description.split())
+    assert "(ok, attention, partial, unknown)" in text
+    assert "was never published" in text
+    assert "too old gives `attention`" in text
+
+
 def test_security_status_passes_the_window(monkeypatch):
     calls, _ = _run(monkeypatch, "security_status", {"new_device_days": 3})
     assert calls == [("GET", "/homelab/security", {"params": {"new_days": 3}})]
@@ -121,10 +132,11 @@ def test_confirm_sends_the_code(monkeypatch):
     ]
 
 
-def test_threshold_text_that_is_not_a_number_never_calls(monkeypatch):
-    with pytest.raises(ToolError):
+@pytest.mark.parametrize("value", ["abc", "\u00b2", "-1"])
+def test_threshold_text_that_is_not_a_number_never_calls(monkeypatch, value):
+    with pytest.raises(ToolError, match="whole number"):
         _run(
             monkeypatch,
             "monitoring_change_propose",
-            {"kind": "threshold", "name": "flood_threshold", "value": "abc"},
+            {"kind": "threshold", "name": "flood_threshold", "value": value},
         )
