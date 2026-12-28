@@ -274,7 +274,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   broken parts (`db`, `vector_search`, `scheduler`, `profile`), plus
   `brain` (page and vector counts, `vector_search`), `scheduler` and
   `profile` blocks. Anonymous callers get the problem names but no error
-  text; a bearer-token request gets the detail.
+  text; a bearer-token request gets the detail. A maintenance job whose
+  last run crashed counts as a `scheduler` problem until it next succeeds
+  (`scheduler.failing_jobs`, bearer only) and adds one digest line a day.
 - `GET  /tier`               : current tier status and balance
 - `POST /tier/notify`        : push tier status to Telegram
 
@@ -418,7 +420,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET  /healthz/homelab`: public; per source `configured`, `ok` (null when
   unconfigured), `last_success`, `failures`; error text only with the
   bearer token; never URLs. `degraded` when a source fails or the last
-  run is older than 15 min
+  run is older than 15 min; also while this machine is offline (problem
+  `offline`)
 - Chat: `/home`, `/home <text>`, `/net`, `/home do <domain.service>
   <entity_id>` and `/home confirm <code>` (whole message only; `!` forms
   also parse, but OpenClaw swallows any message starting with `!` as its

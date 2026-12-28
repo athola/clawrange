@@ -78,7 +78,7 @@ still work for direct API callers on port 5678.
 - **Offline machine.** When this machine has no internet, a Home Assistant
   or Kuma that does not answer is not counted as failing. Once back online
   you get one line, "This machine was offline from about ...", if it
-  lasted 3 checks (TR-033).
+  lasted 3 checks (TR-033). Quiet mode holds the line until it ends.
 - **Away from home.** When Home Assistant and Kuma both stop answering while
   this machine's internet works, you get one alert that says it is probably
   on another network, or their host or network is down, and one line when

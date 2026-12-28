@@ -87,12 +87,15 @@ Two ways to define the persona:
   it is used as-is (the `marketing` profile does this to preserve John-117
   byte-for-byte).
 
-Render it to `openclaw/soul.md` (which OpenClaw reads at runtime), plus
+Render it to `openclaw/soul.md`, plus
 `identity.md` when the profile has an identity block, with:
 
 ```bash
 make profile PROFILE=acme
 ```
+
+A running assistant reads its own copy, which changes only through
+`POST /persona/render` or an approved learning.
 
 The generic template and core never contain any one operator's identity, so
 nothing leaks between deployments.
