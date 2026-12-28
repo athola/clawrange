@@ -6,10 +6,13 @@ is total silence on the phone, indistinguishable from a quiet hour.
 This job runs inside the workflows scheduler, independent of OpenClaw,
 and turns that silence into an alert.
 
-The proxy stamps every heartbeat arrival (digest.record_heartbeat_seen
--> HEARTBEAT_SEEN_PATH). This module reads the stamp and compares it
-against the heartbeat cadence OpenClaw is configured for (every 10m,
-active hours 08:00-20:00 in agents.defaults.userTimezone).
+The proxy stamps every heartbeat twice in HEARTBEAT_SEEN_PATH: when it
+arrives (digest.record_heartbeat_seen) and when it ran to completion
+(digest.record_heartbeat_done). A stall is measured from the last
+completed heartbeat, so a handler that keeps failing is one too; the
+arrival stamp only tells which container the alert points at. The
+threshold follows the heartbeat job's cadence (every 10m, active hours
+08:00-20:00 operator time, set in openclaw/sync-heartbeat.sh).
 
 Alert policy: one alert when the stall is first seen, a re-alert every
 HEARTBEAT_WATCH_REALERT_SECS while it continues, one recovery notice
@@ -22,7 +25,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import telegram
@@ -52,9 +55,24 @@ def _tz_name() -> str:
     )
 
 
-_ACTIVE_START, _ACTIVE_END = (
-    int(part) for part in os.getenv("HEARTBEAT_WATCH_ACTIVE", "8-20").split("-")
-)
+DEFAULT_WINDOW = (8, 20)
+
+
+def _parse_window(raw: str) -> tuple[int, int] | None:
+    """The local (start, end) hours in "8-20", or None when malformed.
+
+    A window may cross midnight ("20-8").
+    """
+    try:
+        start, end = (int(part) for part in raw.split("-"))
+    except ValueError:
+        return None
+    return (start, end) if 0 <= start <= 23 and 0 <= end <= 24 else None
+
+
+def _active_window() -> tuple[int, int]:
+    """HEARTBEAT_WATCH_ACTIVE, else 8-20 (also when it is malformed)."""
+    return _parse_window(os.getenv("HEARTBEAT_WATCH_ACTIVE", "")) or DEFAULT_WINDOW
 
 
 def _seen_path() -> str:
@@ -67,15 +85,17 @@ def _state_path() -> str:
 
 def in_active_hours(now_dt: datetime) -> bool:
     """True inside the heartbeat gate OpenClaw runs (08:00-20:00 local)."""
-    return tenant_profile.hour_in_window(now_dt, _ACTIVE_START, _ACTIVE_END, _tz_name())
+    return tenant_profile.hour_in_window(now_dt, *_active_window(), _tz_name())
 
 
 def _window_open_ts(now_dt: datetime) -> float:
-    """Epoch seconds when today's active window opened (local start hour)."""
+    """Epoch seconds when the current active window opened (local start hour)."""
     local = now_dt.astimezone(ZoneInfo(_tz_name()))
-    return local.replace(
-        hour=_ACTIVE_START, minute=0, second=0, microsecond=0
-    ).timestamp()
+    opened = local.replace(hour=_active_window()[0], minute=0, second=0, microsecond=0)
+    if opened > local:
+        # After midnight in an overnight window: it opened yesterday.
+        opened -= timedelta(days=1)
+    return opened.timestamp()
 
 
 def _silent_since(last_seen: float | None, now_dt: datetime) -> float:
@@ -240,9 +260,17 @@ async def _check_pass() -> None:
 def register(scheduler) -> None:
     """Register the 5-minute watchdog pass on a running scheduler.
 
-    Validates HEARTBEAT_WATCH_TZ up front: a typo is logged here once, and
-    the passes run on the fallback zone instead of raising every time.
+    Validates HEARTBEAT_WATCH_TZ and HEARTBEAT_WATCH_ACTIVE up front: a typo
+    is logged here once, and the passes run on the fallback zone or window
+    instead of raising every time.
     """
+    window = os.getenv("HEARTBEAT_WATCH_ACTIVE", "").strip()
+    if window and _parse_window(window) is None:
+        logger.error(
+            "HEARTBEAT_WATCH_ACTIVE=%r is not a window like 8-20; watchdog uses %d-%d",
+            window,
+            *DEFAULT_WINDOW,
+        )
     override = os.getenv("HEARTBEAT_WATCH_TZ", "").strip()
     if override and not tenant_profile.valid_timezone(override):
         logger.error(
