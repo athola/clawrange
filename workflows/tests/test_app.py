@@ -234,9 +234,10 @@ class TestTaskQueue:
         descriptions = [t["description"] for t in tasks]
         assert descriptions == ["urgent", "normal", "low"]
 
-    def test_priority_clamped(self, client):
-        task = client.post("/task", json={"description": "x", "priority": 99}).json()
-        assert task["priority"] == 5
+    def test_priority_out_of_range_is_refused(self, client):
+        r = client.post("/task", json={"description": "x", "priority": 99})
+        assert r.status_code == 422
+        assert client.get("/task").json()["total"] == 0
 
 
 # ─── Task Command Interception ───────────────────────────────────
