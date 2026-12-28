@@ -601,11 +601,23 @@ async def _handle_projects_command(subcmd: str, args: str, *, brain_db) -> str:
         owner, repo = owner_repo.split("/", 1)
 
         _, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
-        topics = flags["--topics"].split(",") if "--topics" in flags else []
-        subs = flags["--subs"].split(",") if "--subs" in flags else []
-        posture = flags.get("--posture", "")
+        # On a project already tracked, a setting not typed here is kept.
+        current = brain_db.get_project(slug) or {}
 
-        brain_db.upsert_project(slug, owner, repo, topics, subs, posture=posture)
+        def listed(flag: str, key: str) -> list[str]:
+            if flag not in flags:
+                return project_list(current, key)
+            return [item for item in flags[flag].split(",") if item]
+
+        brain_db.upsert_project(
+            slug,
+            owner,
+            repo,
+            listed("--topics", "topics"),
+            listed("--subs", "subreddits"),
+            project_list(current, "search_terms"),
+            flags.get("--posture", current.get("posture") or ""),
+        )
         return f"Project added: {slug} ({owner}/{repo})"
 
     if subcmd in ("rm", "remove"):
@@ -768,7 +780,8 @@ def _handle_task_action(action: str, args: str, brain_db) -> str:
         brain_db.cancel_task(task_id)
         return f"Task #{task_id} cancelled."
     if action == "priority":
-        new_p = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        # isdecimal, not isdigit: int() rejects digits such as "\u00b2".
+        new_p = int(parts[1]) if len(parts) > 1 and parts[1].isdecimal() else None
         if new_p is None or not 1 <= new_p <= 5:
             return f"Usage: !task priority {task_id} <1-5>"
         brain_db.update_priority(task_id, new_p)
