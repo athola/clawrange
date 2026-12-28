@@ -79,6 +79,9 @@ def open_brain(path: str | None = None) -> BrainDB:
     return db
 
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
 # ─── Tenant Profile and Lifespan ─────────────────────────────────
 
 
@@ -127,11 +130,7 @@ def init_profile(
     soul = (
         soul_path
         or os.environ.get("SOUL_PATH")
-        or str(
-            os.path.join(
-                os.path.dirname(os.path.dirname(__file__)), "openclaw", "soul.md"
-            )
-        )
+        or os.path.join(_REPO_ROOT, "openclaw", "soul.md")
     )
     try:
         if not os.path.exists(soul):
@@ -206,14 +205,12 @@ LiveScheduler = Annotated[Any, Depends(_scheduler)]
 router = APIRouter()
 
 
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
 def _persona_render_targets(profile):
     """Where an approved learning re-renders the persona.
 
-    The repo's openclaw/ templates only exist on the host (``make persona``);
-    in the container app.py lives at /app, so those targets are skipped
+    The repo's rendered openclaw/ files are replaced only on the host
+    (``make persona``): the container has app.py at /app and of openclaw/ sees
+    only soul.md, read-only at /opt/soul.md, so those targets are skipped
     rather than failing on every approve. Workspace targets are the main
     agent's ``workspace`` and, when the profile declares ``assistant.ops``,
     the ops agent's ``workspace-<ops.agent>``; any other agent's workspace
@@ -344,9 +341,8 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
     if not vec["enabled"]:
         problems.append("vector_search")
     sched = scheduler_mod.scheduler_state()
-    running = scheduler
     if sched["status"] in ("failed", "degraded") or (
-        running is not None and not running.running
+        scheduler is not None and not scheduler.running
     ):
         problems.append("scheduler")
     profile = getattr(request.app.state, "profile", None)

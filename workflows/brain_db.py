@@ -710,14 +710,14 @@ class BrainDB:
 
     # ─── Content Chunks ─────────────────────────────────────────
 
-    def _rechunk_page(self, slug: str) -> list[dict[str, Any]]:
+    def _rechunk_page(self, slug: str) -> None:
         """Re-chunk a page's content. Called on upsert, which commits.
 
         Idempotent: uses content_hash to skip unchanged chunks.
         """
         page = self.get_page(slug)
         if not page:
-            return []
+            return
 
         text = (
             f"{page['title']}\n\n{page['compiled']}"
@@ -726,14 +726,7 @@ class BrainDB:
         )
         chunks = _chunk_text(text, self.chunk_max_words, self.chunk_overlap_words)
 
-        if not chunks:
-            self._conn.execute(
-                "DELETE FROM content_chunks WHERE page_slug = ?", (slug,)
-            )
-            return []
-
         now = utcnow_iso()
-        result = []
         for idx, content in enumerate(chunks):
             chash = hashlib.sha256(content.encode()).hexdigest()
             existing = self._conn.execute(
@@ -741,14 +734,7 @@ class BrainDB:
                 "AND chunk_index = ?",
                 (slug, idx),
             ).fetchone()
-
             if existing and existing["content_hash"] == chash:
-                row = self._conn.execute(
-                    "SELECT * FROM content_chunks WHERE page_slug = ? "
-                    "AND chunk_index = ?",
-                    (slug, idx),
-                ).fetchone()
-                result.append(self._row_to_dict(row))
                 continue
 
             self._conn.execute(
@@ -757,18 +743,13 @@ class BrainDB:
                    VALUES (?, ?, ?, ?, ?)""",
                 (slug, idx, content, chash, now),
             )
-            row = self._conn.execute(
-                "SELECT * FROM content_chunks WHERE page_slug = ? AND chunk_index = ?",
-                (slug, idx),
-            ).fetchone()
-            result.append(self._row_to_dict(row))
 
-        # Remove stale chunks beyond the new chunk count
+        # Remove stale chunks beyond the new chunk count (all of them when the
+        # page has no text left)
         self._conn.execute(
             "DELETE FROM content_chunks WHERE page_slug = ? AND chunk_index >= ?",
             (slug, len(chunks)),
         )
-        return result
 
     def get_chunks(self, slug: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -1409,8 +1390,6 @@ class BrainDB:
         search_terms: list[str] | None = None,
         posture: str = "",
     ) -> dict[str, Any]:
-        import json
-
         now = utcnow_iso()
         self._conn.execute(
             """INSERT INTO projects (slug, owner, repo, topics, subreddits,
@@ -1449,8 +1428,6 @@ class BrainDB:
         Used by auto-promotion to fold an emerging sub into the
         curated list without losing the rest of the project's
         configuration."""
-        import json
-
         proj = self.get_project(slug)
         if not proj:
             return False
@@ -1488,8 +1465,6 @@ class BrainDB:
         cron: str,
         kwargs: dict | None = None,
     ) -> dict[str, Any]:
-        import json
-
         now = utcnow_iso()
         self._conn.execute(
             """INSERT INTO schedules (id, name, kind, cron, kwargs,
@@ -1737,19 +1712,7 @@ class BrainDB:
             f"FROM alerts WHERE {where} ORDER BY updated_at DESC, id DESC LIMIT ?",
             [*params, limit],
         ).fetchall()
-        return [
-            {
-                "id": r[0],
-                "created_at": r[1],
-                "updated_at": r[2],
-                "source": r[3],
-                "text": r[4],
-                "delivered": bool(r[5]),
-                "attempts": r[6],
-                "caught_up_at": r[7],
-            }
-            for r in rows
-        ]
+        return [{**dict(r), "delivered": bool(r["delivered"])} for r in rows]
 
     def missed_alerts(
         self, since: datetime, exclude: tuple[str, ...] = ()
@@ -1946,8 +1909,6 @@ class BrainDB:
     def create_research_session(
         self, topic: str, channels: list[str]
     ) -> dict[str, Any]:
-        import json
-
         now = utcnow_iso()
         session_id = str(uuid.uuid4())[:12]
         self._conn.execute(
@@ -1970,8 +1931,6 @@ class BrainDB:
         summary: str,
         metadata: dict[str, Any] | None = None,
     ) -> int:
-        import json
-
         now = utcnow_iso()
         cursor = self._conn.execute(
             "INSERT INTO research_findings "
@@ -2007,8 +1966,6 @@ class BrainDB:
         return self.get_research_session(session_id) or {}
 
     def get_research_session(self, session_id: str) -> dict[str, Any] | None:
-        import json
-
         row = self._conn.execute(
             "SELECT * FROM research_sessions WHERE id=?", (session_id,)
         ).fetchone()
@@ -2030,8 +1987,6 @@ class BrainDB:
         return session
 
     def list_research_sessions(self, limit: int = 25) -> list[dict[str, Any]]:
-        import json
-
         rows = self._conn.execute(
             "SELECT s.id, s.topic, s.channels, s.status, s.created_at, "
             "       s.updated_at, "
