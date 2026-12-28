@@ -233,11 +233,22 @@ def check_deerflow_data_sovereignty() -> TestResult:
     base_urls = [line.strip() for line in config_lines if "base_url:" in line]
     if not base_urls:
         result.fail_("No base_url entries found — all models must specify a base_url")
-    elif all("openrouter.ai" in url for url in base_urls):
-        result.pass_("All model base_url entries route through OpenRouter")
-    else:
-        non_or = [url for url in base_urls if "openrouter.ai" not in url]
+        return result
+    non_or = [url for url in base_urls if "openrouter.ai" not in url]
+    if non_or:
         result.fail_(f"Non-OpenRouter base_url found: {', '.join(non_or)}")
+        return result
+    # A model with no base_url uses its SDK's default, a direct endpoint.
+    try:
+        models = (yaml.safe_load("".join(lines)) or {}).get("models") or []
+        missing = [str(m.get("name")) for m in models if not m.get("base_url")]
+    except (yaml.YAMLError, AttributeError, TypeError) as e:
+        result.fail_(f"deerflow/config.yaml is not a valid model list: {e}")
+        return result
+    if missing:
+        result.fail_(f"Models without a base_url: {', '.join(missing)}")
+    else:
+        result.pass_("All model base_url entries route through OpenRouter")
     return result
 
 

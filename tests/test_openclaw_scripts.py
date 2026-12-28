@@ -105,6 +105,19 @@ class TestRenderConfig:
         assert "doctor --fix" in proc.stderr
         assert target.read_text() == before
 
+    def test_a_planted_temp_link_is_not_followed(self, tmp_path):
+        """GIVEN an agent that can write the state dir left the temp name as
+        a link to another file
+        THEN root's render replaces the link and leaves that file alone."""
+        victim = tmp_path / "victim"
+        victim.write_text("keep")
+        (tmp_path / "openclaw.json.tmp").symlink_to(victim)
+        proc, target = _render(tmp_path, "{}")
+        assert proc.returncode == 0, proc.stderr
+        assert victim.read_text() == "keep"
+        assert not target.is_symlink() and json.loads(target.read_text())["provider"]
+        assert target.stat().st_mode & 0o777 == 0o600
+
     def test_unparseable_target_is_not_overwritten(self, tmp_path):
         broken = '{"meta": {"half-written": '
         proc, target = _render(tmp_path, broken)

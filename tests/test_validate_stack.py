@@ -160,6 +160,31 @@ class TestCheckDataSovereignty:
         assert result.passed is False
         assert "No base_url" in result.message
 
+    def test_fail_when_one_model_has_no_base_url(self, project_tree):
+        """GIVEN one model of two names no base_url (its SDK's default is a
+        direct provider endpoint)
+        THEN the check should fail naming that model."""
+        config_dir = project_tree / "deerflow"
+        config_dir.mkdir(exist_ok=True)
+        (config_dir / "config.yaml").write_text(
+            "models:\n"
+            "  - name: researcher\n"
+            "    base_url: https://openrouter.ai/api/v1\n"
+            "  - name: writer\n"
+        )
+        result = validate_stack.check_deerflow_data_sovereignty()
+        assert result.passed is False
+        assert "writer" in result.message and "researcher" not in result.message
+
+    def test_fail_when_config_is_not_yaml(self, project_tree):
+        config_dir = project_tree / "deerflow"
+        config_dir.mkdir(exist_ok=True)
+        (config_dir / "config.yaml").write_text(
+            "models: [\n# base_url: https://openrouter.ai\nbase_url: openrouter.ai\n"
+        )
+        result = validate_stack.check_deerflow_data_sovereignty()
+        assert result.passed is False
+
     def test_fail_when_config_missing(self, project_tree):
         """GIVEN deerflow/config.yaml does not exist
         THEN the check should fail gracefully."""
