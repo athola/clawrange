@@ -1981,6 +1981,42 @@ async def run_command(
     return {"handled": True, "reply": reply}
 
 
+def _is_code_answered(msg: dict) -> bool:
+    """A user turn answered by code: /ledger, or a registered command."""
+    if msg.get("role") != "user":
+        return False
+    text = _get_last_user_message([msg])
+    return (
+        chat_commands._extract_ledger_command(text) is not None
+        or REGISTRY.match(text) is not None
+    )
+
+
+def _is_poisoned(msg: dict) -> bool:
+    """An assistant turn no model should see again.
+
+    Either it holds one of _POISON_MARKERS (synthetic replies, private
+    replies, invented tool syntax), also when its content is a list of text
+    parts, or it defers instead of answering (_is_non_answer), which would
+    teach the model to defer again. A turn with tool_calls is always kept:
+    its tool results would be orphaned, and providers reject that history
+    with a 400.
+    """
+    if msg.get("role") != "assistant" or msg.get("tool_calls"):
+        return False
+    content = msg.get("content")
+    text = _content_text(content)
+    return any(marker in text for marker in _POISON_MARKERS) or (
+        isinstance(content, str) and _is_non_answer(content)
+    )
+
+
+def _forwardable_history(messages: list[dict]) -> list[dict]:
+    """The chat history a model may see: no turn that code answered (money,
+    lists, homelab names) and no poisoned assistant turn."""
+    return [m for m in messages if not _is_code_answered(m) and not _is_poisoned(m)]
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -2009,47 +2045,7 @@ async def chat_completions(
     if answered is not None:
         return _wrap_json_as_sse(answered) if is_stream else answered
 
-    # Earlier /ledger commands are the operator's money, and /todo and /shop
-    # turns were answered by code: drop those user turns from forwarded
-    # history along with their marked replies.
-    def answered_by_code(msg: dict) -> bool:
-        if msg.get("role") != "user":
-            return False
-        text = _get_last_user_message([msg])
-        return (
-            chat_commands._extract_ledger_command(text) is not None
-            or REGISTRY.match(text) is not None
-        )
-
-    messages = [msg for msg in messages if not answered_by_code(msg)]
-
-    # Strip poisoned assistant messages from conversation history.
-    # Uses both static markers (synthetic responses, tool hallucinations)
-    # AND the deferral detector — any assistant message that would fail
-    # _is_non_answer() gets stripped so the model doesn't see its own
-    # previous failures and generate apologies or continued deferrals.
-    # Never drop an assistant turn that carries tool_calls: its tool results
-    # would be left orphaned and providers reject that history with a 400.
-    # Markers are also checked in list-shaped content (text parts), so a
-    # replayed `[homelab]` turn cannot reach a model in either shape.
-    messages = [
-        msg
-        for msg in messages
-        if not (
-            msg.get("role") == "assistant"
-            and not msg.get("tool_calls")
-            and (
-                any(
-                    marker in _content_text(msg.get("content"))
-                    for marker in _POISON_MARKERS
-                )
-                or (
-                    isinstance(msg.get("content"), str)
-                    and _is_non_answer(msg["content"])
-                )
-            )
-        )
-    ]
+    messages = _forwardable_history(messages)
 
     # Allowlist body fields
     body = {k: v for k, v in raw_body.items() if k in ALLOWED_BODY_FIELDS}
