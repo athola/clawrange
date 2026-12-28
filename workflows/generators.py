@@ -71,19 +71,28 @@ _is_quiet_hours = tenant_profile.hour_in_window
 
 
 def _record_status(
-    brain_db, schedule_id: str, status: str, when: datetime | None = None
+    brain_db, schedule_id: str | None, status: str, when: datetime | None = None
 ) -> None:
     """Write a schedule's last_run/last_status; a failed write only warns.
+    Without a schedule_id (a direct call, not a schedule) it does nothing.
 
     APScheduler fires bypass run_schedule_now, so generators record their
     own status; a broken status table must never abort the run.
     """
+    if not schedule_id:
+        return
     try:
         brain_db.update_schedule_status(
             schedule_id, (when or datetime.now(UTC)).isoformat(), status
         )
     except Exception as exc:
         logger.warning("%s: could not update schedule status: %s", schedule_id, exc)
+
+
+def _tracked_projects(brain_db, slugs: list[str] | None) -> list[dict]:
+    """The tracked projects, narrowed to `slugs` when any are named."""
+    projects = brain_db.list_projects()
+    return [p for p in projects if p["slug"] in slugs] if slugs else projects
 
 
 def _delivery_status(sent: int, total: int, counts: str) -> str:
@@ -112,9 +121,7 @@ async def morning_scan_generator(
     brain_db, project_slugs: list[str] | None = None, **kwargs
 ) -> None:
     """Generate Reddit + GitHub scan tasks for each tracked project."""
-    projects = brain_db.list_projects()
-    if project_slugs:
-        projects = [p for p in projects if p["slug"] in project_slugs]
+    projects = _tracked_projects(brain_db, project_slugs)
 
     for project in projects:
         topics = project_list(project, "topics")
@@ -146,9 +153,7 @@ async def weekly_traffic_generator(
     brain_db, project_slugs: list[str] | None = None, **kwargs
 ) -> None:
     """Generate traffic snapshot tasks for each tracked project."""
-    projects = brain_db.list_projects()
-    if project_slugs:
-        projects = [p for p in projects if p["slug"] in project_slugs]
+    projects = _tracked_projects(brain_db, project_slugs)
 
     for project in projects:
         owner = project["owner"]
@@ -196,8 +201,7 @@ async def awesome_lists_watch_generator(
     """
 
     def record(status: str) -> None:
-        if schedule_id:
-            _record_status(brain_db, schedule_id, status)
+        _record_status(brain_db, schedule_id, status)
         logger.info("awesome_lists_watch: %s", status)
 
     projects = brain_db.list_projects()
@@ -298,13 +302,10 @@ async def content_idea_generator(
     """
 
     def record(status: str) -> None:
-        if schedule_id:
-            _record_status(brain_db, schedule_id, status)
+        _record_status(brain_db, schedule_id, status)
         logger.info("content_idea: %s", status)
 
-    projects = brain_db.list_projects()
-    if project_slugs:
-        projects = [p for p in projects if p["slug"] in project_slugs]
+    projects = _tracked_projects(brain_db, project_slugs)
     if not projects:
         record("skipped: no tracked projects")
         return
@@ -528,9 +529,7 @@ def _scan_plan(
     Records one search impression per (subreddit, project) pair, the
     denominator for the stats table's hit rate.
     """
-    projects = brain_db.list_projects()
-    if project_slugs:
-        projects = [p for p in projects if p["slug"] in project_slugs]
+    projects = _tracked_projects(brain_db, project_slugs)
     if not projects:
         logger.info("%s: no tracked projects, skipping", tag)
         return None
@@ -1091,10 +1090,10 @@ async def hot_pulse_generator(
         brain_db,
         now,
         schedule_id,
-        min_delivery_interval_minutes,
-        quiet_hours_start,
-        quiet_hours_end,
-        quiet_hours_tz,
+        min_delivery_interval_minutes=min_delivery_interval_minutes,
+        quiet_hours_start=quiet_hours_start,
+        quiet_hours_end=quiet_hours_end,
+        quiet_hours_tz=quiet_hours_tz,
     ):
         return
 
@@ -1131,12 +1130,7 @@ async def hot_pulse_generator(
             brain_db, projects, scan_subreddits, health, window, min_relevance
         )
         outage, source = health.requests > 0 and health.ok == 0, "reddit"
-        if health.requests:
-            health_note = health.summary()
-        elif health.mode == "retired":
-            health_note = "reddit retired"
-        else:
-            health_note = "no reddit requests"
+        health_note = health.summary() if health.requests else "no reddit requests"
     by_project, by_project_by_category = _cap_pulse_picks(
         best_for_post, max_per_project
     )
@@ -1204,6 +1198,19 @@ async def hot_pulse_generator(
     )
 
 
+def _keep_best_match(
+    best_for_post: dict[str, tuple[dict, RedditPost, float, str]],
+    project: dict,
+    post: RedditPost,
+    rel: float,
+    query: str,
+) -> None:
+    """Give a pulse post to the project it matches best; the first wins ties."""
+    prior = best_for_post.get(post.id)
+    if prior is None or rel > prior[2]:
+        best_for_post[post.id] = (project, post, rel, query)
+
+
 async def _collect_pulse_candidates(
     brain_db,
     projects: list[dict],
@@ -1250,9 +1257,7 @@ async def _collect_pulse_candidates(
                 rel = _score_relevance(post, topics, terms)
                 if rel < min_relevance:
                     continue
-                prior = best_for_post.get(post.id)
-                if prior is None or rel > prior[2]:
-                    best_for_post[post.id] = (project, post, rel, query)
+                _keep_best_match(best_for_post, project, post, rel, query)
     return best_for_post
 
 
@@ -1346,9 +1351,7 @@ async def _collect_web_pulse_candidates(
         )
         if rel < min_relevance:
             continue
-        prior = best_for_post.get(post.id)
-        if prior is None or rel > prior[2]:
-            best_for_post[post.id] = (project, post, rel, query)
+        _keep_best_match(best_for_post, project, post, rel, query)
 
     threads = len({post.id for _, _, post in found})
     note = f"web search: {cited} pages, {threads} threads, {len(fresh_ids)} fresh"
@@ -1562,16 +1565,14 @@ async def pipeline_generator(
 
     if spec is None:
         logger.warning("pipeline: connector %r not defined in profile", connector)
-        if schedule_id:
-            _record_status(
-                brain_db, schedule_id, f"error (unknown connector {connector})", now
-            )
+        _record_status(
+            brain_db, schedule_id, f"error (unknown connector {connector})", now
+        )
         return None
 
     adapter = _crm_for(profile, crm)
     if adapter is None:
-        if schedule_id:
-            _record_status(brain_db, schedule_id, "error (no crm)", now)
+        _record_status(brain_db, schedule_id, "error (no crm)", now)
         return None
 
     try:
@@ -1581,10 +1582,7 @@ async def pipeline_generator(
         )
     except Exception as exc:
         logger.warning("pipeline: connector %s failed: %s", connector, describe(exc))
-        if schedule_id:
-            _record_status(
-                brain_db, schedule_id, f"error ({_redact_urls(str(exc))})", now
-            )
+        _record_status(brain_db, schedule_id, f"error ({_redact_urls(str(exc))})", now)
         return None
 
     delivery = ""
@@ -1600,10 +1598,9 @@ async def pipeline_generator(
         logger.info("pipeline: %s wrote 0 rows; no telegram summary", connector)
 
     # Recorded after delivery so the status says whether the summary landed.
-    if schedule_id:
-        _record_status(
-            brain_db, schedule_id, f"ok ({counts['written']} written{delivery})", now
-        )
+    _record_status(
+        brain_db, schedule_id, f"ok ({counts['written']} written{delivery})", now
+    )
     return counts
 
 
@@ -1630,8 +1627,7 @@ async def crm_digest_generator(
 
     adapter = _crm_for(profile, crm)
     if adapter is None:
-        if schedule_id:
-            _record_status(brain_db, schedule_id, "error (no crm)", now)
+        _record_status(brain_db, schedule_id, "error (no crm)", now)
         return None
 
     templates = profile.query_templates()
@@ -1651,9 +1647,8 @@ async def crm_digest_generator(
     digest = "\n".join(lines).strip()
 
     sent, total = await telegram.notify_long(digest)
-    if schedule_id:
-        status = _delivery_status(sent, total, f"{len(queries)} queries")
-        _record_status(brain_db, schedule_id, status, now)
+    status = _delivery_status(sent, total, f"{len(queries)} queries")
+    _record_status(brain_db, schedule_id, status, now)
     return digest
 
 
@@ -1685,8 +1680,7 @@ async def persona_reflect_generator(
     )
     reply = await llm_proxy._llm_call(prompt, max_tokens=80)
     status = _queue_reflection(brain_db, profile_name, reply)
-    if schedule_id:
-        _record_status(brain_db, schedule_id, status)
+    _record_status(brain_db, schedule_id, status)
     logger.info("persona_reflect: %s", status)
     return status
 
@@ -1751,8 +1745,7 @@ async def research_pulse_generator(
     Never auto-posts -- it only enqueues a research task for review.
     """
     status = _research_pulse(brain_db, topics, stale_hours)
-    if schedule_id:
-        _record_status(brain_db, schedule_id, status)
+    _record_status(brain_db, schedule_id, status)
     logger.info("research_pulse: %s", status)
 
 
@@ -1868,8 +1861,7 @@ async def income_review_generator(
     """
 
     def record(status: str) -> None:
-        if schedule_id:
-            _record_status(brain_db, schedule_id, status)
+        _record_status(brain_db, schedule_id, status)
         logger.info("income_review: %s", status)
 
     waiting = [

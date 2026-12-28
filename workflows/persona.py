@@ -31,8 +31,8 @@ from tenant_profile import Profile
 
 _log = logging.getLogger("clawrange.persona")
 
-# Inside workflows/, the one folder the container has: anything under openclaw/
-# exists only on the host.
+# Inside workflows/, which the container has at /app. Of openclaw/ it sees
+# only the rendered soul.md.
 _TEMPLATES = Path(__file__).resolve().parent / "persona_templates"
 _TEMPLATE_PATH = _TEMPLATES / "soul.template.md"
 _OPS_TEMPLATE_PATH = _TEMPLATES / "soul-ops.template.md"
@@ -44,8 +44,12 @@ def _text(value: str | None, default: str) -> str:
     return value if value and value.strip() else default
 
 
-def _template() -> str:
-    return _TEMPLATE_PATH.read_text()
+def _fill(template: Path, subs: dict[str, str]) -> str:
+    """The template with each token replaced, ending in one newline."""
+    text = template.read_text()
+    for token, value in subs.items():
+        text = text.replace(token, value)
+    return text.rstrip("\n") + "\n"
 
 
 def _owner_clause(owner: dict) -> str:
@@ -86,7 +90,6 @@ def render_persona(profile: Profile) -> str:
         return verbatim.rstrip("\n") + "\n"
 
     owner = a.get("owner") or {}
-    rendered = _template()
     substitutions = {
         "{{name}}": a.get("name", "Assistant"),
         "{{role}}": _text(a.get("role"), "operations assistant"),
@@ -95,16 +98,13 @@ def render_persona(profile: Profile) -> str:
         "{{owner_block}}": _owner_block(owner),
         "{{capabilities_block}}": _capabilities_block(a.get("capabilities") or []),
     }
-    for token, value in substitutions.items():
-        rendered = rendered.replace(token, value)
-    return rendered.rstrip("\n") + "\n"
+    return _fill(_TEMPLATE_PATH, substitutions)
 
 
 def render_identity(profile: Profile) -> str:
     """Render IDENTITY.md from the profile's assistant.identity block."""
     a = profile.assistant
     ident = a.get("identity") or {}
-    template = _IDENTITY_TEMPLATE_PATH.read_text()
     subs = {
         "{{name}}": ident.get("name") or a.get("name", "Assistant"),
         "{{creature}}": ident.get("creature", "AI operator"),
@@ -112,9 +112,7 @@ def render_identity(profile: Profile) -> str:
         "{{emoji}}": ident.get("emoji", "🤖"),
         "{{avatar}}": ident.get("avatar", ""),
     }
-    for token, value in subs.items():
-        template = template.replace(token, value)
-    return template.rstrip("\n") + "\n"
+    return _fill(_IDENTITY_TEMPLATE_PATH, subs)
 
 
 def render_ops_persona(profile: Profile) -> str | None:
@@ -140,10 +138,7 @@ def render_ops_persona(profile: Profile) -> str | None:
         "{{name}}": name,
         "{{org_clause}}": clause,
     }
-    text = _OPS_TEMPLATE_PATH.read_text()
-    for token, value in subs.items():
-        text = text.replace(token, value)
-    return text.rstrip("\n") + "\n"
+    return _fill(_OPS_TEMPLATE_PATH, subs)
 
 
 def _learned_region(learnings: list, kind: str) -> str:
