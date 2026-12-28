@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 import persona_learning as pl
+from errors import UpstreamError
 from generators import persona_reflect_generator
 from persona import (
     compose_identity,
@@ -30,7 +31,8 @@ class Proposal(BaseModel):
 
 
 def _run_reflection(brain_db, profile_name):
-    """Override point; default runs the generator. Patched in tests."""
+    """Override point; default runs the generator and returns its status.
+    Patched in tests."""
     return asyncio.run(persona_reflect_generator(brain_db, profile_name=profile_name))
 
 
@@ -38,11 +40,14 @@ def reflect_now(brain_db, profile_name) -> int:
     """One reflection pass plus the flagged signal scan; returns pending count.
 
     Shared by POST /persona/reflect and the ``!persona reflect`` chat
-    command so the two cannot drift. Blocking: call it from a worker thread.
+    command so the two cannot drift. Raises UpstreamError when no LLM tier
+    answered. Blocking: call it from a worker thread.
     """
-    _run_reflection(brain_db, profile_name)
+    status = _run_reflection(brain_db, profile_name)
     # Flagged outcome-signal source; a no-op unless PERSONA_SIGNAL_LEARNING.
     pl.scan_signals(brain_db, profile_name)
+    if isinstance(status, str) and status.startswith("error"):
+        raise UpstreamError(status)
     return len(brain_db.list_learnings(profile=profile_name, status="pending"))
 
 
@@ -107,7 +112,10 @@ def create_persona_router(brain_db, profile_provider, render_targets_fn) -> APIR
 
     @router.post("/persona/reflect")
     def reflect():
-        return {"queued": reflect_now(brain_db, _profile().name)}
+        try:
+            return {"queued": reflect_now(brain_db, _profile().name)}
+        except UpstreamError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @router.get("/healthz/persona")
     def health():

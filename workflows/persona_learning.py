@@ -29,6 +29,8 @@ def _validate_learning(kind, content, source, target=""):
     """Validate a learning's fields. Returns the stripped content. Raises ValueError."""
     if kind not in VALID_KINDS:
         raise ValueError(f"kind must be one of {sorted(VALID_KINDS)}")
+    if not all(isinstance(x or "", str) for x in (content, target)):
+        raise ValueError("target and content must be text")
     content = (content or "").strip()
     if not content:
         raise ValueError("content is required")
@@ -163,14 +165,22 @@ def load_overlay(profile_name):
     """Read a profile's git-tracked learned.yaml overlay into a list.
 
     The inverse-on-disk of export_overlay: returns the ``learned`` list from
-    ``config/profiles/<name>/learned.yaml``. Missing file or empty overlay
-    returns ``[]`` (never raises) so setup and boot stay resilient.
+    ``config/profiles/<name>/learned.yaml``. A missing file or an empty
+    overlay returns ``[]``. A file that cannot be read as one raises
+    ValueError: ``make persona-export`` would otherwise take it for empty
+    and write over it. Boot catches that and starts without the overlay.
     """
     path = tenant_profile.default_profiles_dir() / profile_name / "learned.yaml"
     if not path.exists():
         return []
-    data = yaml.safe_load(path.read_text()) or {}
-    return data.get("learned", []) or []
+    try:
+        data = yaml.safe_load(path.read_text()) or {}
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{path} is not readable YAML: {exc}") from exc
+    learned = (data.get("learned") or []) if isinstance(data, dict) else None
+    if not isinstance(learned, list):
+        raise ValueError(f"{path} must be a mapping with a `learned` list")
+    return learned
 
 
 def seed_overlay(brain_db, profile_name, overlay):
@@ -180,6 +190,9 @@ def seed_overlay(brain_db, profile_name, overlay):
     }
     n = 0
     for item in overlay or []:
+        if not isinstance(item, dict):
+            _log.warning("seed_overlay skipping %r: not a mapping", item)
+            continue
         try:
             content = _validate_learning(
                 item.get("kind", "persona"),

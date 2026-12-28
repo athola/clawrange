@@ -324,9 +324,13 @@ def _validate_sqlite_sink(cid: Any, sink: dict) -> None:
 def _validate_assistant_text(assistant: dict) -> None:
     """Persona fields are substituted into templates as text: null or a
     non-string would raise on every render, and a blank name renders an
-    assistant with no name. An empty avatar is fine (no avatar)."""
+    assistant with no name. A blank role or channel renders its default, and
+    an empty avatar is fine (no avatar)."""
     if "name" in assistant and not _non_blank(assistant["name"]):
         raise ProfileError("assistant.name must be non-empty text")
+    for key in ("role", "channel"):
+        if not isinstance(assistant.get(key) or "", str):
+            raise ProfileError(f"assistant.{key} must be text")
     identity = assistant.get("identity") or {}
     for key, value in identity.items():
         if not isinstance(value, str):
@@ -341,7 +345,7 @@ def _non_blank(value: Any) -> bool:
 
 # Mirrors crm.query.coerce_params: any other type would bind the raw value.
 KNOWN_QUERY_PARAM_TYPES = {"duration", "enum", "string"}
-_LIKE_RE = re.compile(r"\bLIKE\s+:like\b(\s+ESCAPE\b)?", re.IGNORECASE)
+_LIKE_RE = re.compile(r"\bLIKE\s+:(?:\w+_)?like\b(\s+ESCAPE\b)?", re.IGNORECASE)
 
 
 def _validate_query_template(t: Any) -> None:
@@ -379,7 +383,8 @@ def _validate_query_template(t: Any) -> None:
             # coerce_params escapes % and _ with a backslash; without the
             # ESCAPE clause SQLite would treat them as wildcards again.
             raise ProfileError(
-                f"crm template '{name}': every 'LIKE :like' needs ESCAPE '\\'"
+                f"crm template '{name}': every 'LIKE :like' or 'LIKE "
+                ":<name>_like' needs ESCAPE '\\'"
             )
 
 
@@ -541,6 +546,8 @@ HOMELAB_HA_KEYS = {
     "actions",
     "local_file",
 }
+HOMELAB_HA_NUMBERS = ("battery_low", "unavailable_after_minutes", "flood_threshold")
+HOMELAB_CENSUS_NUMBERS = ("max_age_hours",)
 HOMELAB_KUMA_KEYS = {"url", "slug", "ca_cert"}
 HOMELAB_CENSUS_KEYS = {"url", "max_age_hours"}
 
@@ -591,15 +598,14 @@ def _validate_homelab(block: Any) -> None:
     ha = _homelab_section(block, "home_assistant", HOMELAB_HA_KEYS)
     kuma = _homelab_section(block, "kuma", HOMELAB_KUMA_KEYS)
     census = _homelab_section(block, "census", HOMELAB_CENSUS_KEYS)
-    _homelab_positive(
-        "home_assistant.",
-        ha,
-        ("battery_low", "unavailable_after_minutes", "flood_threshold"),
-    )
-    _homelab_positive("census.", census, ("max_age_hours",))
+    _homelab_positive("home_assistant.", ha, HOMELAB_HA_NUMBERS)
+    _homelab_positive("census.", census, HOMELAB_CENSUS_NUMBERS)
+    numbers = {*HOMELAB_HA_NUMBERS, *HOMELAB_CENSUS_NUMBERS}
     for where, section in (("home_assistant", ha), ("kuma", kuma), ("census", census)):
         for key, value in section.items():
-            if key in ("ignore_entities", "actions") or isinstance(value, int):
+            if key in ("ignore_entities", "actions"):
+                continue
+            if key in numbers and isinstance(value, int):
                 continue
             if not isinstance(value, str):
                 raise ProfileError(f"homelab.{where}.{key} must be text")
