@@ -2127,7 +2127,13 @@ class BrainDB:
 
 
 def _serialize_methods(cls: type) -> type:
-    """Wrap every public BrainDB method in the instance's RLock."""
+    """Wrap every public BrainDB method in the instance's RLock.
+
+    A method that fails part way rolls back the transaction it opened: left
+    open, the next method's commit would store the half-done write. One that
+    was already open belongs to the caller (a method calling another, or a
+    holder of ``lock``), who commits or rolls it back.
+    """
     for name, fn in list(vars(cls).items()):
         if name.startswith("_") or not inspect.isfunction(fn):
             continue
@@ -2136,7 +2142,13 @@ def _serialize_methods(cls: type) -> type:
             @functools.wraps(f)
             def locked(self, *args, **kwargs):
                 with self._lock:
-                    return f(self, *args, **kwargs)
+                    had_transaction = self._conn.in_transaction
+                    try:
+                        return f(self, *args, **kwargs)
+                    except BaseException:
+                        if self._conn.in_transaction and not had_transaction:
+                            self._conn.rollback()
+                        raise
 
             return locked
 
