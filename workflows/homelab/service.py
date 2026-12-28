@@ -13,7 +13,7 @@ import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import connectivity
@@ -281,6 +281,14 @@ def _offline_text(off: findings.Offline, cfg: HomelabConfig) -> str:
     )
 
 
+async def _still_online(was_offline: findings.Offline | None, obs: Observation) -> bool:
+    """Whether this machine has internet. Probed only when it matters: a
+    source did not answer, or an offline stretch is still open."""
+    if was_offline or findings.unanswered(obs):
+        return await connectivity.online()
+    return True
+
+
 async def run_watch(
     brain_db,
     cfg: HomelabConfig,
@@ -305,11 +313,7 @@ async def run_watch(
         muted = active_mutes(brain_db, now)
         quiet = findings.MUTE_ALL in muted
         was_offline, held = _load_offline(brain_db)
-        # Asked only when it matters: a source did not answer, or an offline
-        # stretch is still open.
-        online = True
-        if was_offline or findings.unanswered(obs):
-            online = await connectivity.online()
+        online = await _still_online(was_offline, obs)
         offline, over = findings.track_offline(
             was_offline,
             online,
@@ -572,15 +576,8 @@ def _age_exceeds(value: Any, now: datetime, limit: timedelta) -> bool:
     """
     if value is None:
         return False
-    if not isinstance(value, str):
-        return True
-    try:
-        then = datetime.fromisoformat(value)
-    except ValueError:
-        return True
-    if then.tzinfo is None:
-        then = then.replace(tzinfo=UTC)
-    return now - then > limit
+    then = parse_time(value)
+    return then is None or now - then > limit
 
 
 def health(
