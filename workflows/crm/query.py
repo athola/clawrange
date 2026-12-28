@@ -44,13 +44,16 @@ def coerce_params(template: dict, raw: dict | None) -> dict:
       - ``duration``: binds ``since`` (or ``bind``) to now-minus-duration ISO.
       - ``enum``: validates membership; an optional ``map`` translates the
         chosen value (e.g. day -> '%Y-%m-%d'); binds to ``bind`` or the name.
-      - ``string``: binds ``q`` and ``like`` (``%value%``, with ``%``/``_``
-        escaped: the SQL must say ``LIKE :like ESCAPE '\\'``); required.
+      - ``string``: binds the value under its name and ``%value%`` under
+        ``<name>_like``, with ``%``/``_`` escaped (the SQL must say
+        ``LIKE :<name>_like ESCAPE '\\'``); required. A template with one
+        text param can also use ``:q`` and ``:like``.
       - anything else: binds the value under its name.
     """
     raw = raw or {}
     spec_map = (template or {}).get("params", {}) or {}
     binds: dict = {}
+    texts = [n for n, s in spec_map.items() if (s or {}).get("type") == "string"]
     for name, spec in spec_map.items():
         spec = spec or {}
         ptype = spec.get("type")
@@ -74,12 +77,14 @@ def coerce_params(template: dict, raw: dict | None) -> dict:
         elif ptype == "string":
             if value in (None, ""):
                 raise ValueError(f"param '{name}' is required")
-            binds["q"] = value
             # Escape LIKE wildcards; templates must declare ESCAPE '\\'.
             escaped = (
                 str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             )
-            binds["like"] = f"%{escaped}%"
+            binds[bind] = value
+            binds[f"{bind}_like"] = f"%{escaped}%"
+            if len(texts) == 1:
+                binds["q"], binds["like"] = value, f"%{escaped}%"
         else:
             binds[bind] = value
     return binds
@@ -169,9 +174,10 @@ async def route_nl(prompt: str, templates: list[dict], *, llm=_default_llm) -> d
         return {"template": None, "params": {}}
 
     name = parsed.get("template")
-    if find_template(templates, name) is None:
+    params = parsed.get("params") or {}
+    if find_template(templates, name) is None or not isinstance(params, dict):
         return {"template": None, "params": {}}
-    return {"template": name, "params": parsed.get("params") or {}}
+    return {"template": name, "params": params}
 
 
 def _format_rows(template: dict, rows: list[dict]) -> str:
