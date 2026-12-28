@@ -39,7 +39,9 @@ def weekly_from_daily(rows: Iterable[Daily], *, today: date) -> list[Bar]:
 
     Rows dated ``today`` or later are dropped (the day may not be final). A
     week counts only once its Friday is before ``today``, so a holiday-short
-    week still completes on Saturday.
+    week still completes. The newest week also needs its Friday row or a
+    later week's: without one, a holiday and prices published late look the
+    same, and a week stored under Thursday cannot be relabelled afterwards.
     """
     weeks: dict[tuple[int, int], list[Daily]] = {}
     for row in sorted(rows, key=lambda r: r.date):
@@ -49,10 +51,11 @@ def weekly_from_daily(rows: Iterable[Daily], *, today: date) -> list[Bar]:
         iso = day.isocalendar()
         weeks.setdefault((iso.year, iso.week), []).append(row)
     bars = []
-    for days in weeks.values():
+    newest = max(weeks, default=None)
+    for week, days in weeks.items():
         last = date.fromisoformat(days[-1].date)
         friday = last + timedelta(days=4 - last.weekday())
-        if friday >= today:
+        if friday >= today or (week == newest and last < friday):
             continue
         bars.append(
             Bar(

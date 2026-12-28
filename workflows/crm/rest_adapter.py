@@ -19,6 +19,7 @@ import logging
 
 import httpx
 
+from errors import UpstreamError
 from http_auth import auth_headers
 
 from .adapter import CRMAdapter, RecordList
@@ -61,12 +62,15 @@ class RestCRM(CRMAdapter):
         """The remote record whose ``upsert_key`` equals ``value``, if any.
 
         Asks the list endpoint with ``?<upsert_key>=<value>`` and confirms
-        the match client-side, since a CRM may ignore unknown filters.
+        the match client-side, since a CRM may ignore unknown filters. When
+        no returned record has that field, the shape is not one we can read,
+        and "not found" would create a duplicate.
         """
-        for row in self.list(object, filters={upsert_key: value}, limit=1000):
-            if isinstance(row, dict) and str(row.get(upsert_key, "")).casefold() == (
-                str(value).casefold()
-            ):
+        rows = self.list(object, filters={upsert_key: value}, limit=1000)
+        if rows and not any(upsert_key in row for row in rows):
+            raise UpstreamError(f"CRM records for '{object}' have no '{upsert_key}'")
+        for row in rows:
+            if str(row.get(upsert_key, "")).casefold() == (str(value).casefold()):
                 return row
         return None
 
@@ -95,7 +99,9 @@ class RestCRM(CRMAdapter):
                 resp = client.request(method, path, json=rec)
             elif update:
                 u_method, u_path = self._endpoint(object, "update")
-                rid = existing.get("id", "")
+                rid = existing.get("id")
+                if rid in (None, ""):
+                    raise UpstreamError(f"CRM record for '{object}' has no id")
                 resp = client.request(u_method, u_path.format(id=rid), json=rec)
             else:
                 continue  # already present and no update endpoint: skip
@@ -109,8 +115,15 @@ class RestCRM(CRMAdapter):
         method, path = self._endpoint(object, "list")
         resp = self._http().request(method, path, params=filters or {})
         resp.raise_for_status()
-        data = resp.json()
-        rows = data if isinstance(data, list) else data.get("results", [])
+        try:
+            data = resp.json()
+        except ValueError:
+            raise UpstreamError("CRM list response is not JSON") from None
+        rows = data.get("results") if isinstance(data, dict) else data
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise UpstreamError(
+                'CRM list response is neither a list of records nor {"results": [...]}'
+            )
         return rows[:limit]
 
     def run_template(self, template: dict, params: dict) -> RecordList:

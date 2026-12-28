@@ -32,7 +32,7 @@ Use an alias for clients (acme, gig-01), never a real name."""
 OWN_MESSAGE = "A /ledger command must be its own message; nothing was recorded."
 NOT_CONFIGURED = "The ledger is not configured (no `ledger` block in the profile)."
 
-_MONTH_RE = re.compile(r"\d{4}-\d{2}", re.ASCII)
+_MONTH_RE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])", re.ASCII)
 _INT_RE = re.compile(r"\d{1,9}", re.ASCII)
 
 
@@ -71,7 +71,9 @@ def _pop_flag(tokens: list[str], flag: str) -> str | None:
     return value
 
 
-def _entry_line(row: dict[str, Any], currency: str) -> str:
+def _entry_line(row: dict[str, Any]) -> str:
+    """One entry in the currency it was recorded in, whatever the profile
+    says now."""
     rev = f" (reverses #{row['reverses_id']})" if row.get("reverses_id") else ""
     if row["kind"] == "hours":
         what = f"{row['qty']}h"
@@ -80,7 +82,7 @@ def _entry_line(row: dict[str, Any], currency: str) -> str:
         if row.get("reverses_id"):
             sign = -sign
         what = ("+" if sign > 0 else "") + models.format_minor(
-            sign * row["amount_minor"], currency=currency
+            sign * row["amount_minor"], currency=row["currency"]
         )
     cat = f" [{row['category']}]" if row.get("category") else ""
     return (
@@ -89,15 +91,23 @@ def _entry_line(row: dict[str, Any], currency: str) -> str:
 
 
 def totals_lines(totals: dict[str, dict], currency: str) -> list[str]:
+    """One line per ``models.aggregate`` total, each in its own currency; the
+    profile's current ``currency`` comes first."""
     if not totals:
         return ["no entries"]
-    fmt = models.format_minor
+
+    def money(total: dict, key: str) -> str:
+        return models.format_minor(total[key], currency=total["currency"])
+
+    ordered = sorted(
+        totals.items(), key=lambda kv: (kv[1]["currency"] != currency, kv[0])
+    )
     return [
-        f"{book}: income {fmt(t['income_minor'], currency=currency)},"
-        f" expense {fmt(t['expense_minor'], currency=currency)},"
-        f" net {fmt(t['net_minor'], currency=currency)}, hours {t['hours']},"
+        f"{name}: income {money(t, 'income_minor')},"
+        f" expense {money(t, 'expense_minor')},"
+        f" net {money(t, 'net_minor')}, hours {t['hours']},"
         f" {t['entries']} entries"
-        for book, t in sorted(totals.items())
+        for name, t in ordered
     ]
 
 
@@ -121,7 +131,7 @@ def _add(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
         category=models.check_category(category),
         note=models.check_note(note),
     )
-    return "Recorded " + _entry_line(store.get(db, result["id"]) or {}, cfg.currency)
+    return "Recorded " + _entry_line(store.get(db, result["id"]) or {})
 
 
 def _hours(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
@@ -140,7 +150,7 @@ def _hours(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
         counterparty=models.check_alias(alias),
         note=models.check_note(" ".join(rest) or None),
     )
-    return "Recorded " + _entry_line(store.get(db, result["id"]) or {}, cfg.currency)
+    return "Recorded " + _entry_line(store.get(db, result["id"]) or {})
 
 
 def handle(args: str, *, db: Any, cfg: LedgerConfig | None, today: date) -> str:
@@ -159,11 +169,11 @@ def handle(args: str, *, db: Any, cfg: LedgerConfig | None, today: date) -> str:
         if verb == "undo" and len(rest) == 1 and _INT_RE.fullmatch(rest[0]):
             result = store.reverse(db, int(rest[0]), today=today)
             row = store.get(db, result["id"]) or {}
-            return "Recorded " + _entry_line(row, cfg.currency)
+            return "Recorded " + _entry_line(row)
         if verb == "list" and len(rest) <= 1:
             n = int(rest[0]) if rest and _INT_RE.fullmatch(rest[0]) else 10
             rows = store.list_recent(db, limit=max(1, min(n, 50)))
-            return "\n".join(_entry_line(r, cfg.currency) for r in rows) or "no entries"
+            return "\n".join(_entry_line(r) for r in rows) or "no entries"
         if verb == "month" and len(rest) <= 1:
             month = rest[0] if rest else today.strftime("%Y-%m")
             if not _MONTH_RE.fullmatch(month):

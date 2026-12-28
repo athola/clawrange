@@ -3,7 +3,7 @@
 Same discipline as ``ledger/store.py``: public functions hold
 ``BrainDB.lock`` for the whole call, and each batch reads the previous
 hash and inserts in one transaction, all or nothing. The table and its
-append-only triggers are created by ``brain_db._init_schema``.
+append-only triggers are created by ``brain_db._create_paper_tables``.
 """
 
 from __future__ import annotations
@@ -107,18 +107,29 @@ def _tracks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Recompute every hash in id order; report the first broken row.
+
+    The chain alone cannot show that the newest rows were removed, so the
+    last id is also checked against SQLite's own counter. That catches a
+    deletion, not a restored older database or an edited counter.
+    """
     cols = ", ".join(_FIELDS)
     cur = conn.execute(
         f"SELECT id, {cols}, prev_hash, hash FROM paper_events ORDER BY id"
     )
     prev = ""
-    count = 0
+    count = newest = 0
     for record in cur.fetchall():
         row = dict(zip(("id", *_FIELDS, "prev_hash", "hash"), record, strict=True))
         if row["prev_hash"] != prev or _chain(row, prev) != row["hash"]:
             return {"ok": False, "broken_id": row["id"], "rows": count}
-        prev = row["hash"]
+        prev, newest = row["hash"], row["id"]
         count += 1
+    issued = conn.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'paper_events'"
+    ).fetchone()
+    if issued and issued[0] > newest:
+        return {"ok": False, "broken_id": newest + 1, "rows": count}
     return {"ok": True, "rows": count}
 
 

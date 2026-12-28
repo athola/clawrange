@@ -55,13 +55,18 @@ async def _get(
         raise UpstreamError(http_reason(exc)) from None
 
 
-def _dec(value: Any) -> Decimal:
+def _dec(value: Any, *, zero_ok: bool = False) -> Decimal:
+    """A finite number above zero (or zero, with ``zero_ok``). Anything else
+    fails the fetch: a bad price would be stored for good."""
     if isinstance(value, bool) or not isinstance(value, int | str | Decimal):
         raise UpstreamError("price source schema mismatch")
     try:
-        return Decimal(value)
+        number = Decimal(value)
     except InvalidOperation:
         raise UpstreamError("price source schema mismatch") from None
+    if not number.is_finite() or number < 0 or (number == 0 and not zero_ok):
+        raise UpstreamError(f"price source sent an impossible price ({number})")
+    return number
 
 
 def _kraken_bars(body: Any) -> list[Bar]:
@@ -132,7 +137,7 @@ def _tiingo_daily(body: Any) -> list[Daily]:
                     open=_dec(rec["open"]),
                     close=_dec(rec["close"]),
                     adj_close=_dec(rec["adjClose"]),
-                    div_cash=_dec(rec.get("divCash", 0)),
+                    div_cash=_dec(rec.get("divCash", 0), zero_ok=True),
                     split=_dec(rec.get("splitFactor", 1)),
                 )
             )

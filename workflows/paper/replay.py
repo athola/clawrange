@@ -106,6 +106,21 @@ def _register(sleeve: SleeveSpec, cfg: PaperConfig, benchmark: bool) -> dict:
     }
 
 
+def _keep_stored_label(frame: Frame, last: str) -> Frame:
+    """``frame`` with the last processed week under the date it is stored as.
+
+    A week stored under Thursday (its Friday prices were still missing) comes
+    back labelled Friday. The stored events stand, so the week keeps their
+    date and the next one follows it.
+    """
+    if last in frame.dates:
+        return frame
+    for i, day in enumerate(frame.dates):
+        if all(bs[i].first_day <= last < day for bs in frame.bars.values()):
+            return Frame([*frame.dates[:i], last, *frame.dates[i + 1 :]], frame.bars)
+    return frame
+
+
 def _split_actions(
     frame: Frame, i: int
 ) -> tuple[dict[str, tuple[Action, ...]], dict[str, tuple[Action, ...]]]:
@@ -132,6 +147,7 @@ def plan(
     track = sleeve.benchmark_track if benchmark else sleeve.track
     places = PLACES[sleeve.source]
     out: list[dict[str, Any]] = []
+    late: dict[str, tuple[Action, ...]] = {}
 
     def emit(bar_date: str, event: str, payload: dict[str, Any]) -> None:
         out.append(
@@ -154,10 +170,18 @@ def plan(
         emit(start, "register", _register(sleeve, cfg, benchmark))
     else:
         state, filled, pending, last = _rebuild(prior)
+        frame = _keep_stored_label(frame, last)
+        if last > frame.dates[-1]:
+            return []  # the source is behind what is stored; nothing to add
         if last not in frame.dates:
             # Without the last processed bar we cannot prove no week is skipped.
             raise UpstreamError(f"price history no longer reaches {last}")
         first = frame.dates.index(last) + 1
+        # Distributions and splits of that week which were not out yet.
+        late = {
+            a: tuple(act for act in bs[first - 1].actions if act.date > last)
+            for a, bs in frame.bars.items()
+        }
         for asset, bs in frame.bars.items():
             for bar in bs[first:]:
                 if bar.first_day <= last:
@@ -168,6 +192,8 @@ def plan(
     for i in range(first, len(frame.dates)):
         day = frame.dates[i]
         pre, post = _split_actions(frame, i)
+        if i == first:
+            pre = {a: late.get(a, ()) + acts for a, acts in pre.items()}
         items: list[dict[str, Any]] = []
 
         state, paid = apply_corporate(state, pre)

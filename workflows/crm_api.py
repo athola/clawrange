@@ -17,9 +17,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from connectors import run_connector
-from connectors.base import ConnectorNotConfigured
+from connectors.base import ConnectorNotConfigured, NothingKept
 from crm.query import answer, find_template, run_query
-from errors import describe
+from errors import UpstreamError, describe
 
 logger = logging.getLogger("clawrange.crm.api")
 
@@ -72,12 +72,17 @@ def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
         limit: int = Query(default=100, ge=1, le=1000),
     ):
         filters = {"status": status} if status else None
-        return {"rows": crm.list("leads", filters=filters, limit=limit)}
+        try:
+            return {"rows": crm.list("leads", filters=filters, limit=limit)}
+        except UpstreamError as exc:
+            raise HTTPException(502, str(exc))
 
     @router.post("/crm/query")
     async def query_nl(body: QueryPrompt):
-        result = await answer(body.prompt, crm, templates, **_answer_kwargs())
-        return result
+        try:
+            return await answer(body.prompt, crm, templates, **_answer_kwargs())
+        except NotImplementedError as exc:
+            raise HTTPException(501, str(exc))
 
     @router.post("/crm/query/run")
     def query_run(body: TemplateRun):
@@ -107,6 +112,8 @@ def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
             raise HTTPException(
                 409, f"connector '{connector_id}' is not configured ({exc})"
             )
+        except NothingKept as exc:
+            raise HTTPException(502, f"connector '{connector_id}' {exc}")
         except Exception as exc:
             # Log the detail server-side only: httpx errors embed the full
             # URL, which can carry a credential in its query string.

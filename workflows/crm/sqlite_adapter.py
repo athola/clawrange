@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS activities (
     ts      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at);
+CREATE INDEX IF NOT EXISTS idx_leads_email_nocase ON leads(email COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
 CREATE INDEX IF NOT EXISTS idx_activities_ts ON activities(ts);
 """
@@ -117,15 +118,17 @@ class SQLiteCRM(CRMAdapter):
         now = utcnow_iso()
         written = 0
         for rec in records:
-            row = {k: rec[k] for k in _LEAD_COLUMNS if k in rec}
+            # A blank value never erases a stored one, or breaks NOT NULL.
+            row = {k: rec[k] for k in _LEAD_COLUMNS if rec.get(k) not in (None, "")}
             row.setdefault("created_at", now)
             row["updated_at"] = now
             # No status default here: the schema's DEFAULT 'new' covers
             # inserts, and an explicit 'new' would reset a worked lead's
             # status through ON CONFLICT ... SET status=excluded.status.
-            if upsert_key not in row or row[upsert_key] in (None, ""):
+            if upsert_key not in row:
                 logger.warning("crm.upsert: skipping record missing %s", upsert_key)
                 continue
+            row[upsert_key] = self._stored_key(conn, upsert_key, row[upsert_key])
             cols = list(row)
             placeholders = ", ".join(f":{c}" for c in cols)
             updates = ", ".join(
@@ -138,6 +141,20 @@ class SQLiteCRM(CRMAdapter):
             conn.execute(sql, row)
             written += 1
         return written
+
+    @staticmethod
+    def _stored_key(conn, upsert_key: str, value: str) -> str:
+        """The key as an existing lead spells it, ignoring case.
+
+        So ``ann@x.test`` updates ``Ann@X.test``. Older databases may hold
+        both: an exact match wins, then the oldest, and neither is merged.
+        """
+        found = conn.execute(
+            f"SELECT {upsert_key} FROM leads WHERE {upsert_key} = ? COLLATE NOCASE"
+            f" ORDER BY {upsert_key} = ? DESC, id LIMIT 1",
+            (value, value),
+        ).fetchone()
+        return found[0] if found else value
 
     def add_activity(
         self, lead_id: int, kind: str, detail: str = "", ts: str | None = None
@@ -179,14 +196,14 @@ class SQLiteCRM(CRMAdapter):
         sql = (template or {}).get("sql", "")
         _guard_readonly(sql)
         conn = self._ro()
-        # The authorizer is the real guard: on this connection SQLite refuses
-        # to compile anything but reads, whatever the statement text says.
-        conn.set_authorizer(_read_only_authorizer)
         try:
-            cur = conn.execute(sql, params or {})
-        except sqlite3.DatabaseError as exc:
-            raise ValueError(f"template SQL rejected: {exc}") from exc
-        try:
+            # The authorizer is the real guard: on this connection SQLite
+            # refuses to compile anything but reads, whatever the text says.
+            conn.set_authorizer(_read_only_authorizer)
+            try:
+                cur = conn.execute(sql, params or {})
+            except sqlite3.DatabaseError as exc:
+                raise ValueError(f"template SQL rejected: {exc}") from exc
             return [dict(r) for r in cur.fetchmany(MAX_TEMPLATE_ROWS)]
         finally:
             conn.close()

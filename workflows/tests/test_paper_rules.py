@@ -59,14 +59,21 @@ def test_weekly_from_daily_groups_mon_to_fri_and_drops_open_week():
     assert bar.actions == (models.Action("2026-11-18", D("0.25"), D("1")),)
 
 
-def test_week_completes_on_saturday_and_holiday_week_is_short():
-    rows = [
-        _daily("2026-11-23", "1", "2"),
-        _daily("2026-11-25", "2", "3"),
-    ]  # Thu holiday
+def test_week_completes_on_saturday():
+    rows = [_daily("2026-11-23", "1", "2"), _daily("2026-11-27", "2", "3")]
     assert rules.weekly_from_daily(rows, today=date(2026, 11, 27)) == []  # Friday
     (bar,) = rules.weekly_from_daily(rows, today=date(2026, 11, 28))  # Saturday
-    assert bar.date == "2026-11-25"
+    assert bar.date == "2026-11-27"
+
+
+def test_week_without_a_friday_row_waits_for_the_next_week():
+    """A holiday Friday and prices published late look the same on Saturday."""
+    rows = [_daily("2026-12-21", "1", "2"), _daily("2026-12-24", "2", "3")]
+    assert rules.weekly_from_daily(rows, today=date(2026, 12, 26)) == []
+    rows.append(_daily("2026-12-28", "3", "4"))
+    assert rules.weekly_from_daily(rows, today=date(2026, 12, 28)) == []
+    (bar,) = rules.weekly_from_daily(rows, today=date(2026, 12, 29))
+    assert bar.date == "2026-12-24"
 
 
 def test_today_row_is_ignored_even_in_a_complete_week():
