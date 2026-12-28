@@ -61,9 +61,9 @@ TENANT_TOKENS = [
 # Shipped non-Python surfaces OpenClaw, Docker and operators read.
 TEXT_SURFACES = [
     "openclaw/HEARTBEAT.md",
-    "openclaw/soul-ops.template.md",
-    "openclaw/soul.template.md",
-    "openclaw/identity.template.md",
+    "workflows/persona_templates/soul-ops.template.md",
+    "workflows/persona_templates/soul.template.md",
+    "workflows/persona_templates/identity.template.md",
     "openclaw/config/openclaw.json",
     "docker-compose.yml",
     "docker-compose.prod.yml",

@@ -183,6 +183,12 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- `POST /persona/render` and approving a persona learning failed with a 500
+  in the container, because the templates they fill lived in `openclaw/`,
+  which only the host has. They moved to `workflows/persona_templates/`.
+- The marketing profile has its own identity (John-117), so a render also
+  replaces an `IDENTITY.md` left by another profile.
+
 - **A monitoring change cancelled by wrong codes is logged as `homelab`.**
   The notice reached Telegram but the alert log filed it under `other`,
   so `alerts_recent` with a homelab source missed it. The notice, for

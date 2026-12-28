@@ -41,7 +41,7 @@ resolve() {  # $1 = path; prints the physical absolute path
 in_bot_state() {  # $1 = resolved absolute path
   local dir="${1%/*}" child=""
   while [ -n "$dir" ]; do
-    if [ -f "$dir/workflows/llm_proxy.py" ] || [ -f "$dir/openclaw/soul-ops.template.md" ]; then
+    if [ -f "$dir/workflows/llm_proxy.py" ] || [ -f "$dir/openclaw/sync-heartbeat.sh" ]; then
       case "$child" in data | config) return 0 ;; esac
     fi
     child="${dir##*/}"

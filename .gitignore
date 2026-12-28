@@ -5,14 +5,14 @@
 !.env.example
 
 # Operator persona — rendered/edited per operator from a profile + soul.template.md.
-# The committed source is the profiles' persona and openclaw/soul.template.md;
+# The committed source is the profiles' persona and workflows/persona_templates/soul.template.md;
 # the live soul.md is local so it can hold an operator's personal context.
 # identity.md is likewise rendered (from the profile's identity block + learned
 # overlay) by `make persona` / runtime approval — committed source is the
-# profile + openclaw/identity.template.md.
+# profile + workflows/persona_templates/identity.template.md.
 openclaw/soul.md
 openclaw/identity.md
-# The ops agent persona, rendered from openclaw/soul-ops.template.md.
+# The ops agent persona, rendered from workflows/persona_templates/soul-ops.template.md.
 openclaw/soul-ops.md
 
 # Operator-private profiles. The shipped examples (starter, lead-crm, marketing)

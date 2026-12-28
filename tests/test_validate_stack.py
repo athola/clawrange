@@ -463,7 +463,7 @@ class TestCheckSoulTemplate:
     """
 
     def _write_template(self, project_tree, text):
-        soul_dir = project_tree / "openclaw"
+        soul_dir = project_tree / "workflows" / "persona_templates"
         soul_dir.mkdir(parents=True, exist_ok=True)
         (soul_dir / "soul.template.md").write_text(text)
 

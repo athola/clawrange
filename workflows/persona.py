@@ -31,16 +31,12 @@ from tenant_profile import Profile
 
 _log = logging.getLogger("clawrange.persona")
 
-_TEMPLATE_PATH = (
-    Path(__file__).resolve().parent.parent / "openclaw" / "soul.template.md"
-)
-
-_OPS_TEMPLATE_PATH = (
-    Path(__file__).resolve().parent.parent / "openclaw" / "soul-ops.template.md"
-)
-_IDENTITY_TEMPLATE_PATH = (
-    Path(__file__).resolve().parent.parent / "openclaw" / "identity.template.md"
-)
+# Inside workflows/, the one folder the container has: anything under openclaw/
+# exists only on the host.
+_TEMPLATES = Path(__file__).resolve().parent / "persona_templates"
+_TEMPLATE_PATH = _TEMPLATES / "soul.template.md"
+_OPS_TEMPLATE_PATH = _TEMPLATES / "soul-ops.template.md"
+_IDENTITY_TEMPLATE_PATH = _TEMPLATES / "identity.template.md"
 
 
 def _template() -> str:

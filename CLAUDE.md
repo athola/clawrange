@@ -16,7 +16,8 @@ Tailscale and Caddy gateway.
 - `openclaw/`: assistant config: `soul.md` (persona) and `soul-ops.md`
   (ops agent), both rendered and gitignored (`make persona PROFILE=<name>`;
   ops comes from `soul-ops.template.md` plus the profile's `assistant.ops`
-  block, with org and location in `.env`), `HEARTBEAT.md` (the ops
+  block; the templates live in `workflows/persona_templates/`, the only
+  place the container can read them, with org and location in `.env`), `HEARTBEAT.md` (the ops
   agent's heartbeat checklist), `sync-heartbeat.sh` (on every container
   start, ensures the heartbeat automation job exists, creating it on a fresh
   state dir with the message the proxy intercepts, caps its tools to the

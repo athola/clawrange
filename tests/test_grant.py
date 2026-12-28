@@ -102,7 +102,7 @@ def test_secrets_are_refused_without_force(env, rel):
 
 
 @pytest.mark.parametrize(
-    "marker", ["workflows/llm_proxy.py", "openclaw/soul-ops.template.md"]
+    "marker", ["workflows/llm_proxy.py", "openclaw/sync-heartbeat.sh"]
 )
 @pytest.mark.parametrize("sub", ["data/brain/brain.db", "config/homelab/ha.yaml"])
 def test_bot_state_is_refused_in_any_checkout(env, marker, sub):
@@ -127,7 +127,7 @@ def test_ordinary_files_are_still_granted(env, rel):
 
 def test_docs_in_a_checkout_are_still_granted(env):
     repo = env["home"] / "src" / "clawrange"
-    for rel in ("workflows/llm_proxy.py", "openclaw/soul-ops.template.md"):
+    for rel in ("workflows/llm_proxy.py", "openclaw/sync-heartbeat.sh"):
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text("x")
     (repo / "README.md").write_text("x")

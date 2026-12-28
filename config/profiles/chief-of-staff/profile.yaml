@@ -21,7 +21,7 @@ assistant:
     emoji: "🎯"
     avatar: ""
   # The heartbeat ops agent (OpenClaw agent id; its workspace is
-  # workspace-<agent>). It gets openclaw/soul-ops.template.md, never the main
+  # workspace-<agent>). It gets workflows/persona_templates/soul-ops.template.md, never the main
   # persona.
   ops:
     agent: max-ops
