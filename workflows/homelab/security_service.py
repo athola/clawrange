@@ -253,7 +253,7 @@ async def confirm(
             ports,
             load_history(brain_db),
         )
-        if fresh["summary"] != proposed["summary"]:
+        if any(fresh.get(k) != proposed.get(k) for k in ("summary", "undoes")):
             raise ValueError(
                 "Settings changed since this was proposed; nothing applied. "
                 "Propose it again."
