@@ -75,8 +75,8 @@ is not built.
   - `alert_catchup.catch_up` runs every 5 minutes over the alert log
     (TR-030): undelivered rows from the last 7 days whose last try is over
     11 minutes old, at most 10 per message, 300 characters each, as plain
-    text. The send is the connection test. While it fails, no row is marked
-    as caught up and no attempt is recorded. A caught-up row counts as delivered, with `caught_up_at` set.
+    text. The send is the connection test. While it fails, none of the
+    rows in it is marked as caught up and no attempt is recorded. A caught-up row counts as delivered, with `caught_up_at` set.
   - The homelab watch (outbox) and the heartbeat digest (buffer) already
     resend, so their rows are never summed up. A failed homelab watch row
     is settled once a later message from it got through: the outbox adds

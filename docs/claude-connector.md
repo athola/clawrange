@@ -109,7 +109,9 @@ wrong codes cancel a monitoring change or a `/home` action.
 
 Messages Telegram did not take at first arrive later in one summary,
 logged with `source=catch-up`. Each of them then counts as delivered, with
-`caught_up_at` set (TR-033).
+`caught_up_at` set (TR-033). Homelab alerts that fell out of a full retry
+queue are logged with `source=homelab_overflow`, and the watchdog's report
+that it is broken itself with `source=watchdog-error`.
 
 A settings change takes two steps. The proposal is a dry run unless
 `dry_run=false`; then workflows sends a 6-digit code to Telegram, valid

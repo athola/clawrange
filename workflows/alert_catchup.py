@@ -2,8 +2,9 @@
 
 Most messages are sent once. When the machine is offline they end up in the
 alert log as undelivered and nobody sees them. This job sends them as one
-summary. The send is its own test of the connection: while it fails, no message
-is marked as caught up and no attempt is recorded.
+summary. The send is its own test of the connection: while it fails, none of
+the messages in it is marked as caught up and no attempt is recorded. Failed
+tries that a later message already made up for are settled before the send.
 """
 
 import logging
