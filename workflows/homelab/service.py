@@ -26,7 +26,7 @@ from . import actions, findings, security, sources, todo
 from .actions import authorize
 from .codes import Cancelled, InvalidCode, Throttled
 from .config import HomelabConfig
-from .models import SOURCES, Observation, WatchState
+from .models import SOURCES, Observation, WatchState, is_int, ports_damaged
 from .parse import as_dict, parse_time, safe_label
 from .report import render_net
 
@@ -47,6 +47,9 @@ WATCH_SOURCE = "homelab_watch"
 # Alerts that fell out of the outbox: never resent, so the catch-up lists them.
 OVERFLOW_SOURCE = "homelab_overflow"
 STATE_UNREADABLE_ALERT = "homelab watch state was unreadable; relearning baselines"
+OUTBOX_UNREADABLE_ALERT = (
+    "homelab outbox was unreadable; alerts waiting to be sent may be lost"
+)
 
 ISSUED_MEMORY = timedelta(minutes=10)
 ISSUED_CAP = 50
@@ -112,12 +115,16 @@ def load_state(brain_db) -> WatchState:
 
 
 def _load_state_checked(brain_db) -> tuple[WatchState, bool]:
-    """The watch state, and whether a stored row was there but unreadable."""
+    """The watch state, and whether a stored row was there but unreadable.
+
+    A damaged port baseline counts: dropped on its own, the ports open now
+    would become the baseline without a word.
+    """
     value, unreadable = brain_db.homelab_load("watch")
-    if unreadable:
+    if unreadable or ports_damaged(as_dict(value).get("baseline_ports")):
         logger.error(
-            "homelab: stored watch state is unreadable (not a JSON object); "
-            "relearning baselines"
+            "homelab: stored watch state is unreadable (not a JSON object, or "
+            "a damaged port baseline); relearning baselines"
         )
         return WatchState(), True
     return WatchState.from_dict(value), False
@@ -201,10 +208,11 @@ def _cap_outbox(lines: list[str]) -> tuple[list[str], int, list[str]]:
 
 
 def _outbox_lines(brain_db) -> list[str]:
+    """The lines still to be sent; an unreadable row becomes one that says so."""
     value, unreadable = brain_db.homelab_load("outbox")
     if unreadable or not isinstance(as_dict(value).get("lines", []), list):
         logger.error("homelab: stored outbox is unreadable; starting it empty")
-        return []
+        return [OUTBOX_UNREADABLE_ALERT]
     return [str(x) for x in as_dict(value).get("lines", [])]
 
 
@@ -219,7 +227,7 @@ def _parse_offline(value: Any) -> findings.Offline | None:
     checks = raw.get("checks")
     return findings.Offline(
         since,
-        checks if isinstance(checks, int) else 1,
+        max(1, checks) if is_int(checks) else 1,
         parse_time(raw.get("ended")),
     )
 
@@ -558,9 +566,14 @@ async def quiet(brain_db, minutes: Any, now: datetime | None = None) -> dict[str
 
 
 def _age_exceeds(value: Any, now: datetime, limit: timedelta) -> bool:
-    """True when ``value`` (an ISO time) is older than ``limit``; junk is stale."""
-    if not isinstance(value, str):
+    """True when ``value`` (an ISO time) is older than ``limit``.
+
+    None (nothing recorded yet) is not old; anything unreadable is.
+    """
+    if value is None:
         return False
+    if not isinstance(value, str):
+        return True
     try:
         then = datetime.fromisoformat(value)
     except ValueError:
@@ -592,11 +605,12 @@ def health(
         configured = source in cfg.configured
         entry = as_dict(recorded.get(source))
         ok = bool(entry.get("ok")) if configured else None
+        failures = entry.get("failures")
         item: dict[str, Any] = {
             "configured": configured,
             "ok": ok,
             "last_success": entry.get("last_success") if configured else None,
-            "failures": int(entry.get("failures") or 0) if configured else 0,
+            "failures": failures if configured and is_int(failures) else 0,
         }
         if source in cfg.incomplete:
             item["incomplete"] = True
@@ -614,7 +628,7 @@ def health(
         if _load_offline(brain_db)[0]:
             problems.append("offline")
         last_run = rec.get("last_run")
-        if last_run is not None and _age_exceeds(last_run, now, HEALTH_STALE_AFTER):
+        if _age_exceeds(last_run, now, HEALTH_STALE_AFTER):
             problems.append("watch_stalled")
         if "census" in cfg.configured and _age_exceeds(
             rec.get("census_when"),

@@ -136,6 +136,8 @@ async def _current_ports(cfg: HomelabConfig) -> tuple[int, ...] | None:
         census = await sources.fetch_census(cfg)
     except UpstreamError as exc:
         raise ValueError(f"the census could not be read ({exc})") from exc
+    if census.mgmt_ports is not None and "ports" in census.part_errors:
+        raise ValueError("the port scan was only partly readable; try the next one")
     return census.mgmt_ports
 
 

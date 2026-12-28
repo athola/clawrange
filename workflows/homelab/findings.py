@@ -300,7 +300,9 @@ def _ha(
     st.ha_alerted = [k for k in st.ha_alerted if k in bad]
     now_iso = obs.now.isoformat()
     for entity_id in bad:
-        st.ha_unavailable_since.setdefault(entity_id, now_iso)
+        # A stored time that does not parse starts over, or it never alerts.
+        if parse_time(st.ha_unavailable_since.get(entity_id)) is None:
+            st.ha_unavailable_since[entity_id] = now_iso
     if first:
         # Already down when the baseline was learned: known-down. It alerts
         # only after it recovers and fails again (recovery clears the mark).
@@ -400,7 +402,9 @@ def _census(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Ale
         new_devices.append(device)
     _new_devices(new_devices, cfg, alerts)
 
-    _ports(st, cen.mgmt_ports, alerts)
+    # Some entries unreadable: good enough to compare, never to learn from.
+    if st.baseline_ports is not None or "ports" not in cen.part_errors:
+        _ports(st, cen.mgmt_ports, alerts)
 
     if cen.router_version is not None:
         if st.router_version is not None and st.router_version != cen.router_version:
