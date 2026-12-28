@@ -106,9 +106,24 @@ def allowed_logins(raw: str | None = None) -> frozenset[str]:
     return frozenset(x.strip().lower() for x in raw.split(",") if x.strip())
 
 
+def allowed_ids() -> frozenset[str]:
+    """Optional numeric GitHub account ids; empty means logins alone decide."""
+    raw = os.environ.get("CONNECTOR_ALLOWED_GITHUB_IDS", "")
+    return frozenset(x.strip() for x in raw.split(",") if x.strip())
+
+
 def login_allowed(claims: dict[str, Any] | None) -> bool:
-    """Whether verified GitHub claims name a login on the allowlist."""
-    return str((claims or {}).get("login") or "").lower() in allowed_logins()
+    """Whether verified GitHub claims name an account on the allowlist.
+
+    GitHub lets a login be renamed and then taken by somebody else. The
+    numeric id (``sub``) never changes hands, so when ids are set the
+    account must match one of them as well.
+    """
+    claims = claims or {}
+    if str(claims.get("login") or "").lower() not in allowed_logins():
+        return False
+    ids = allowed_ids()
+    return not ids or str(claims.get("sub") or "") in ids
 
 
 def owner_only(ctx: AuthContext) -> bool:
@@ -562,9 +577,12 @@ def create_server(
         slug: str,
         title: str,
         page_type: Annotated[str, Field(description="e.g. note, project, decision")],
-        compiled: Annotated[str, Field(description="Page body, markdown")] = "",
+        compiled: Annotated[
+            str, Field(description="The whole page body, markdown: it replaces the old")
+        ],
     ) -> Any:
         """Create or update a brain page. The brain keeps earlier versions."""
+        _slug_path(slug)  # brain_get_page refuses these, so never save one
         return await _call(
             "POST",
             "/brain/pages",
@@ -666,8 +684,9 @@ def create_server(
             Field(
                 description="Only one sender: a schedule id such as hot_pulse "
                 "or homelab_watch, or heartbeat, watchdog, balance-guard, "
-                "startup, tier, homelab (wrong codes cancelled a /home action "
-                "or a monitoring change) or other (no sender named)",
+                "startup, tier, catch-up (a summary of messages Telegram did "
+                "not take at first), homelab (wrong codes cancelled a /home "
+                "action or a monitoring change) or other (no sender named)",
             ),
         ] = None,
         full: bool = False,
@@ -766,10 +785,18 @@ def main() -> None:
     logger.info(
         "connector: profile tools on: %s", ", ".join(sorted(features)) or "none"
     )
-    mcp = create_server(build_auth(), features=features)
+    auth = build_auth()
+    # In the container the port is published on 127.0.0.1 only, so it binds
+    # every interface there. With no auth nothing else guards the tools.
+    host = os.environ.get("CONNECTOR_HOST") or ("0.0.0.0" if auth else "127.0.0.1")
+    if auth is None and host not in ("127.0.0.1", "::1", "localhost"):
+        raise SystemExit(
+            f"connector: CONNECTOR_DEV_NO_AUTH=1 serves loopback only, not {host}"
+        )
+    mcp = create_server(auth, features=features)
     mcp.run(
         transport="http",
-        host=os.environ.get("CONNECTOR_HOST", "0.0.0.0"),
+        host=host,
         port=int(os.environ.get("CONNECTOR_PORT", "8765")),
         path=MCP_PATH,
         middleware=[Middleware(PublicGuard)],
