@@ -63,8 +63,9 @@ def brain_db(_brain_template, tmp_path):
     path = tmp_path / "_fixture_brain.db"
     shutil.copyfile(_brain_template, path)
     db = open_brain(str(path))
+    conn = db._conn  # a test may swap in a fake
     yield db
-    db._conn.close()
+    conn.close()
     for suffix in ("", "-wal", "-shm"):
         pathlib.Path(f"{path}{suffix}").unlink(missing_ok=True)
 
@@ -98,8 +99,9 @@ def db(tmp_path):
 
     bare = BrainDB(str(tmp_path / "bare.db"))
     bare.init_db()
+    conn = bare._conn  # a test may swap in a fake
     yield bare
-    bare._conn.close()
+    conn.close()
 
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver", ""}
