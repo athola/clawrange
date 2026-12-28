@@ -57,10 +57,9 @@ _digest_state: dict = {"lines": [], "last_flush": None}
 def record_heartbeat_seen(now: float | None = None) -> None:
     """Stamp the last heartbeat arrival for the watchdog (watchdog.py).
 
-    The digest only flushes when a heartbeat prompt arrives, so this
-    stamp is how the scheduler-side watchdog tells a quiet hour from a
-    dead OpenClaw. Written every heartbeat (~10 min), so a plain file
-    is cheap and restart-safe.
+    The watchdog measures a stall from the completion stamp below; this one
+    tells it whether OpenClaw is dead or the handler is failing. Written
+    every heartbeat (~10 min), so a plain file is cheap and restart-safe.
     """
     _write_stamp("ts", now)
 
@@ -199,9 +198,10 @@ def _digest_take_ex(
     without it the footer falls back to ``remaining`` and omits an unknown
     balance.
 
-    A due interval with an empty buffer stays silent, unless unanswered
-    questions are waiting on the operator: that silence is
-    indistinguishable from a dead assistant, so the questions surface.
+    A due interval with an empty buffer is silent only when the footer is
+    empty too. An open question, a tripped tier or a balance line (so any
+    hour with an OpenRouter key configured) sends "nothing new this hour"
+    with that footer.
     """
     waiting = waiting or []
     _digest_load()

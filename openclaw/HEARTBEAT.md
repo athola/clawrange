@@ -49,7 +49,8 @@ in Python, and acting on them here duplicates their tasks.
 ### Pending tasks exist: Process One
 - Claim the highest-priority pending task
 - Run it: status alerts close with live facts and no LLM, structured
-  scans go to the marketing scanners, research-shaped tasks to the
+  scans go to the marketing scanners, a report of a scan that already
+  ran closes without another search, research-shaped tasks go to the
   `/research` orchestrator (real Reddit/GitHub/web results with URLs),
   everything else to the LLM
 - Mark it completed with the result, or blocked when the result is a
@@ -84,14 +85,15 @@ Waiting on you: #<id> <description>
 Tiers: <tripped> TRIPPED | OpenRouter balance: $X.XX
 ```
 
-Any other cycle responds empty (silent).
+Any other cycle replies `NO_REPLY` (silent).
 
 **Waiting-on-you lines** re-surface tasks whose result came back
 BLOCKED (a question for the operator). They stay in the summary footer
 until a later task answers them or they age out (7 days), because the
 ask-once design otherwise goes mute while waiting on the answer. When
-the digest has no other content, the response is still `Heartbeat
-digest: nothing new this hour.` plus those lines.
+the hour had no items, the response is still `Heartbeat digest: nothing
+new this hour.` plus the footer: those lines, tripped tiers and the
+balance. Only an empty footer keeps the hour silent.
 
 **Relay the summary verbatim.** Do not expand it, reformat it, add
 headings, or append recommendations. The item messages have already
@@ -105,8 +107,10 @@ holds if the text is passed through.
 
 The workflows APScheduler runs a 5-minute watchdog
 (`workflows/watchdog.py`) independent of OpenClaw: the proxy stamps
-every heartbeat arrival, and if none arrive for 15+ minutes during
-active hours (08:00 to 20:00 local), it messages Telegram directly. A
+every heartbeat that runs to completion, and if none completes for 15+
+minutes during active hours (08:00 to 20:00 local), it messages Telegram
+directly. The alert says whether heartbeats stopped arriving (check
+OpenClaw) or arrive and fail (check workflows). A
 wedged OpenClaw is otherwise total silence, since the digest only
 flushes when a heartbeat prompt arrives. Re-alerts every 2h while
 stalled, one recovery notice when heartbeats return.
@@ -114,7 +118,8 @@ stalled, one recovery notice when heartbeats return.
 ## Rules
 
 - ONE task per cycle maximum
-- Empty response = silent (no Telegram notification)
+- `NO_REPLY` = silent (no Telegram notification); an empty reply is not:
+  OpenClaw can report it as a missing answer
 - Deduplication: don't recreate an alert/investigation task if a
   similar one exists from the last 24 hours regardless of status.
   Completed alerts count, or they would be recreated every cycle

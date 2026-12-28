@@ -1,14 +1,16 @@
 """Chat commands answered inside the proxy.
 
-Covers /tier, !help, !task, !persona (alias !learn), /sched, /scan and
-/projects. Each returns a synthetic response and never reaches a provider.
-Shared helpers and state are read from `llm_proxy` at call time, so this
-module never touches `llm_proxy` at import time.
+Covers /tier, !help, !task, !persona (alias !learn), /sched, /scan,
+/projects, !home, !net and /ledger. Each returns a synthetic response and
+never reaches a provider. Shared helpers and state are read from `llm_proxy`
+at call time, so this module never touches `llm_proxy` at import time.
 
 The dispatchers llm_proxy calls (`_dispatch_task_command`,
-`_dispatch_marketing_command`, `_dispatch_persona_command`) return a
-synthetic response, which llm_proxy wraps as SSE for a streaming client; the
-handlers below them return plain text or a synthetic response.
+`_dispatch_marketing_command`, `_dispatch_persona_command`,
+`_dispatch_home_command`, `_dispatch_ledger_command`) return a synthetic
+response, which llm_proxy wraps as SSE for a streaming client. It calls the
+/tier and !help handlers directly. The handlers below the dispatchers return
+plain text, except the persona one.
 """
 
 import asyncio
@@ -68,7 +70,7 @@ async def _handle_tier_command() -> JSONResponse:
         lines.append("Last used: none yet")
 
     lines.append("Paid auto-fallback: off (send !paid or !claude to enable)")
-    return llm_proxy._synthetic_response("\n".join(lines))
+    return _reply("\n".join(lines))
 
 
 # ─── !help Command ─────────────────────────────────────────────
@@ -162,7 +164,7 @@ MARKETING
 
   /marketing                     Queue Reddit + GitHub scan tasks for every
                                  tracked project (runs morning_scan)"""
-    return llm_proxy._synthetic_response(text + "\n\n" + REGISTRY.help_text())
+    return _reply(text + "\n\n" + REGISTRY.help_text())
 
 
 # ─── !task Command ──────────────────────────────────────────────
@@ -268,6 +270,122 @@ async def _dispatch_marketing_command(
     return _reply(text)
 
 
+def _sched_list(args: str, *, brain_db) -> str:
+    scheds = brain_db.list_schedules()
+    if not scheds:
+        return (
+            "No schedules configured. Use /sched add <name> cron "
+            '"<expr>" -- <generator>'
+        )
+    if "--paused" in args.split():
+        scheds = [s for s in scheds if s.get("paused")]
+        if not scheds:
+            return "No paused schedules."
+    lines = ["Scheduled Jobs:\n"]
+    for s in scheds:
+        status = "PAUSED" if s.get("paused") else "ACTIVE"
+        last = s.get("last_status", "never")
+        lines.append(
+            f"  [{status}] {s['name']} ({s['id']})\n"
+            f"    cron: {s['cron']} | kind: {s['kind']}\n"
+            f"    last: {last or 'never'}"
+        )
+    lines.append("\n/sched show|pause|resume|rm|run <id|name>")
+    return "\n".join(lines)
+
+
+def _sched_show(args: str, *, brain_db) -> str:
+    sched = brain_db.get_schedule(args.strip())
+    if not sched:
+        return f"Schedule not found: {args}"
+    return (
+        f"Schedule: {sched['name']} ({sched['id']})\n"
+        f"  Kind: {sched['kind']}\n"
+        f"  Cron: {sched['cron']}\n"
+        f"  Kwargs: {sched.get('kwargs', '{}')}\n"
+        f"  Paused: {bool(sched.get('paused'))}\n"
+        f"  Last run: {sched.get('last_run', 'never')}\n"
+        f"  Last status: {sched.get('last_status', 'never')}"
+    )
+
+
+async def _sched_add(args: str, *, brain_db, scheduler) -> str:
+    import shlex
+
+    try:
+        parts = shlex.split(args, posix=True)
+    except ValueError:
+        return 'Parse error. Usage: /sched add <name> cron "<expr>" -- <generator>'
+
+    if "--" in parts:
+        split_idx = parts.index("--")
+        before_dash = parts[:split_idx]
+        after_dash = parts[1 + split_idx :]
+    else:
+        before_dash = parts
+        after_dash = []
+
+    if len(before_dash) < 3:
+        return 'Usage: /sched add <name> cron "<expr>" -- <generator>'
+
+    name = before_dash[0]
+    cron_expr = " ".join(before_dash[2:])
+    kind = after_dash[0] if after_dash else "custom_scan"
+    kwargs = {"topic": " ".join(after_dash[1:])} if after_dash[1:] else {}
+
+    from scheduler import add_schedule, validate_schedule
+
+    try:
+        validate_schedule(kind, cron_expr, kwargs)
+    except ValueError as exc:
+        return f"Schedule not added: {exc}"
+
+    sched_id = hashlib.md5(name.encode()).hexdigest()[:8]
+
+    await add_schedule(scheduler, brain_db, sched_id, name, kind, cron_expr, kwargs)
+    return f"Schedule added: {name} ({sched_id})\n  cron: {cron_expr}\n  kind: {kind}"
+
+
+async def _sched_change(subcmd: str, args: str, *, brain_db, scheduler) -> str:
+    """/sched pause, resume and rm."""
+    from scheduler import pause_schedule, remove_schedule, resume_schedule
+
+    # Resolve <id|name> first: the scheduler helpers and job ids are
+    # keyed by id only.
+    sched = brain_db.get_schedule(args.strip())
+    if not sched:
+        return f"Schedule not found: {args}"
+    label = f"{sched['name']} ({sched['id']})"
+    if subcmd == "pause":
+        await pause_schedule(scheduler, brain_db, sched["id"])
+        return f"Paused: {label}"
+    if subcmd == "resume":
+        await resume_schedule(scheduler, brain_db, sched["id"])
+        return f"Resumed: {label}"
+    await remove_schedule(scheduler, brain_db, sched["id"])
+    return f"Removed: {label}"
+
+
+async def _sched_run(args: str, *, brain_db) -> str:
+    from generators import GENERATORS
+    from scheduler import run_generator, run_schedule_now
+
+    target = args.strip()
+    if not brain_db.get_schedule(target) and target in GENERATORS:
+        # /marketing names the morning_scan generator, which no shipped
+        # profile seeds as a schedule: run the generator itself once.
+        await run_generator(target, brain_db=brain_db)
+        return f"Ran generator {target} once (no schedule by that name)."
+    try:
+        result = await run_schedule_now(brain_db, target)
+    except ValueError as e:
+        return str(e)
+    status = result.get("status", "unknown")
+    if result.get("error"):
+        status = f"{status}: {result['error']}"
+    return f"Ran schedule: {result.get('schedule_id', args)} — {status}"
+
+
 async def _handle_sched_command(
     subcmd: str, args: str, *, brain_db, scheduler=None
 ) -> str:
@@ -277,117 +395,15 @@ async def _handle_sched_command(
     the HTTP routes do, so a pause/resume/add/rm takes effect immediately
     instead of at the next restart."""
     if subcmd == "list":
-        scheds = brain_db.list_schedules()
-        if not scheds:
-            return (
-                "No schedules configured. Use /sched add <name> cron "
-                '"<expr>" -- <generator>'
-            )
-        if "--paused" in args.split():
-            scheds = [s for s in scheds if s.get("paused")]
-            if not scheds:
-                return "No paused schedules."
-        lines = ["Scheduled Jobs:\n"]
-        for s in scheds:
-            status = "PAUSED" if s.get("paused") else "ACTIVE"
-            last = s.get("last_status", "never")
-            lines.append(
-                f"  [{status}] {s['name']} ({s['id']})\n"
-                f"    cron: {s['cron']} | kind: {s['kind']}\n"
-                f"    last: {last or 'never'}"
-            )
-        lines.append("\n/sched show|pause|resume|rm|run <id|name>")
-        return "\n".join(lines)
-
+        return _sched_list(args, brain_db=brain_db)
     if subcmd in ("show", "info"):
-        sched = brain_db.get_schedule(args.strip())
-        if not sched:
-            return f"Schedule not found: {args}"
-        return (
-            f"Schedule: {sched['name']} ({sched['id']})\n"
-            f"  Kind: {sched['kind']}\n"
-            f"  Cron: {sched['cron']}\n"
-            f"  Kwargs: {sched.get('kwargs', '{}')}\n"
-            f"  Paused: {bool(sched.get('paused'))}\n"
-            f"  Last run: {sched.get('last_run', 'never')}\n"
-            f"  Last status: {sched.get('last_status', 'never')}"
-        )
-
+        return _sched_show(args, brain_db=brain_db)
     if subcmd == "add":
-        import shlex
-
-        try:
-            parts = shlex.split(args, posix=True)
-        except ValueError:
-            return 'Parse error. Usage: /sched add <name> cron "<expr>" -- <generator>'
-
-        if "--" in parts:
-            split_idx = parts.index("--")
-            before_dash = parts[:split_idx]
-            after_dash = parts[1 + split_idx :]
-        else:
-            before_dash = parts
-            after_dash = []
-
-        if len(before_dash) < 3:
-            return 'Usage: /sched add <name> cron "<expr>" -- <generator>'
-
-        name = before_dash[0]
-        cron_expr = " ".join(before_dash[2:])
-        kind = after_dash[0] if after_dash else "custom_scan"
-        kwargs = {"topic": " ".join(after_dash[1:])} if after_dash[1:] else {}
-
-        from scheduler import add_schedule, validate_schedule
-
-        try:
-            validate_schedule(kind, cron_expr, kwargs)
-        except ValueError as exc:
-            return f"Schedule not added: {exc}"
-
-        sched_id = hashlib.md5(name.encode()).hexdigest()[:8]
-
-        await add_schedule(scheduler, brain_db, sched_id, name, kind, cron_expr, kwargs)
-        return (
-            f"Schedule added: {name} ({sched_id})\n  cron: {cron_expr}\n  kind: {kind}"
-        )
-
+        return await _sched_add(args, brain_db=brain_db, scheduler=scheduler)
     if subcmd in ("pause", "resume", "rm", "remove", "delete"):
-        from scheduler import pause_schedule, remove_schedule, resume_schedule
-
-        # Resolve <id|name> first: the scheduler helpers and job ids are
-        # keyed by id only.
-        sched = brain_db.get_schedule(args.strip())
-        if not sched:
-            return f"Schedule not found: {args}"
-        label = f"{sched['name']} ({sched['id']})"
-        if subcmd == "pause":
-            await pause_schedule(scheduler, brain_db, sched["id"])
-            return f"Paused: {label}"
-        if subcmd == "resume":
-            await resume_schedule(scheduler, brain_db, sched["id"])
-            return f"Resumed: {label}"
-        await remove_schedule(scheduler, brain_db, sched["id"])
-        return f"Removed: {label}"
-
+        return await _sched_change(subcmd, args, brain_db=brain_db, scheduler=scheduler)
     if subcmd == "run":
-        from generators import GENERATORS
-        from scheduler import run_generator, run_schedule_now
-
-        target = args.strip()
-        if not brain_db.get_schedule(target) and target in GENERATORS:
-            # /marketing names the morning_scan generator, which no shipped
-            # profile seeds as a schedule: run the generator itself once.
-            await run_generator(target, brain_db=brain_db)
-            return f"Ran generator {target} once (no schedule by that name)."
-        try:
-            result = await run_schedule_now(brain_db, target)
-        except ValueError as e:
-            return str(e)
-        status = result.get("status", "unknown")
-        if result.get("error"):
-            status = f"{status}: {result['error']}"
-        return f"Ran schedule: {result.get('schedule_id', args)} — {status}"
-
+        return await _sched_run(args, brain_db=brain_db)
     return (
         "Usage:\n"
         "  /sched list [--paused]\n"
@@ -400,100 +416,107 @@ async def _handle_sched_command(
     )
 
 
+async def _scan_reddit(args: str, *, brain_db) -> str:
+    # /scan reddit <topic> [--subs ...] [--project <slug>] [--since 7d]
+    topic, subreddits, project_slug, since = _parse_scan_args(args)
+    if not topic:
+        return "Usage: /scan reddit <topic> [--subs sub1,sub2] [--project <slug>]"
+
+    subreddits = tenant_profile.resolve_subreddits(brain_db, subreddits, project_slug)
+
+    if reddit_search.retired():
+        return reddit_search.RETIRED_REASON
+    try:
+        results: list = await reddit_search.search_subreddits(
+            topic, subreddits, since=since, limit_per_sub=10
+        )
+    except UpstreamError as exc:
+        return f"Reddit search unavailable: {exc}"
+
+    if not results:
+        return f"No Reddit results for '{topic}' in {subreddits}"
+
+    lines = [f"Reddit scan: {topic} ({len(results)} results)\n"]
+    for i, r in enumerate(results[:10], 1):
+        lines.append(
+            f"{i}. {r.title}\n"
+            f"   r/{r.subreddit} | {r.score}pts | {r.comments} comments\n"
+            f"   {r.url}"
+        )
+        if r.snippet:
+            lines.append(f"   {r.snippet[:120]}")
+
+    if len(results) > 10:
+        lines.append(f"\n... and {len(results) - 10} more")
+
+    return "\n".join(lines)
+
+
+async def _scan_github(args: str, *, brain_db) -> str:
+    word, rest = _first_token(args)
+    if word == "traffic":
+        return await _github_traffic(rest.split()[0] if rest else "", brain_db)
+
+    # /scan github <topic> [--kind repos|issues] [--stars 5]
+    positional, flags = _parse_flags(args.split(), ("--kind", "--stars"))
+    topic = " ".join(positional)
+    kind = flags.get("--kind", "repos")
+    try:
+        min_stars = int(flags.get("--stars", "0"))
+    except ValueError:
+        min_stars = 0
+
+    if not topic:
+        return "Usage: /scan github <topic> [--kind repos|issues] [--stars 5]"
+
+    try:
+        if kind == "issues":
+            results: list = await github_search.search_issues(topic)
+        else:
+            results = await github_search.search_repos(topic, min_stars=min_stars)
+    except UpstreamError as exc:
+        return f"GitHub search unavailable: {exc}"
+
+    if not results:
+        return f"No GitHub results for '{topic}'"
+
+    lines = [f"GitHub scan ({kind}): {topic} ({len(results)} results)\n"]
+    for i, r in enumerate(results[:10], 1):
+        # search_repos returns pydantic models with two possible shapes
+        # (repo vs web/code result); narrow at runtime via hasattr and
+        # access through Any since the fields aren't statically declared.
+        item: Any = r
+        if hasattr(item, "full_name"):
+            lines.append(
+                f"{i}. {item.full_name} ({item.stars}*)\n"
+                f"   {item.description or 'No description'}\n"
+                f"   {item.url}"
+            )
+        else:
+            lines.append(f"{i}. {item.title}\n   {item.url}")
+
+    return "\n".join(lines)
+
+
+async def _scan_web(args: str) -> str:
+    if not args:
+        return "Usage: /scan web <prompt>"
+    try:
+        result = await llm_proxy._llm_call(args, max_tokens=1000, web_search=True)
+    except UpstreamError as exc:
+        return f"Web search unavailable: {exc}"
+    # None means every search tier failed, not "nothing found".
+    return result or "Web search unavailable: no search tier answered."
+
+
 async def _handle_scan_command(subcmd: str, args: str, *, brain_db) -> str:
     """Handle /scan subcommands."""
     if subcmd == "reddit":
-        # /scan reddit <topic> [--subs ...] [--project <slug>] [--since 7d]
-        topic, subreddits, project_slug, since = _parse_scan_args(args)
-        if not topic:
-            return "Usage: /scan reddit <topic> [--subs sub1,sub2] [--project <slug>]"
-
-        subreddits = tenant_profile.resolve_subreddits(
-            brain_db, subreddits, project_slug
-        )
-
-        if reddit_search.retired():
-            return reddit_search.RETIRED_REASON
-        try:
-            results: list = await reddit_search.search_subreddits(
-                topic, subreddits, since=since, limit_per_sub=10
-            )
-        except UpstreamError as exc:
-            return f"Reddit search unavailable: {exc}"
-
-        if not results:
-            return f"No Reddit results for '{topic}' in {subreddits}"
-
-        lines = [f"Reddit scan: {topic} ({len(results)} results)\n"]
-        for i, r in enumerate(results[:10], 1):
-            lines.append(
-                f"{i}. {r.title}\n"
-                f"   r/{r.subreddit} | {r.score}pts | {r.comments} comments\n"
-                f"   {r.url}"
-            )
-            if r.snippet:
-                lines.append(f"   {r.snippet[:120]}")
-
-        if len(results) > 10:
-            lines.append(f"\n... and {len(results) - 10} more")
-
-        return "\n".join(lines)
-
-    word, rest = _first_token(args)
-    if subcmd == "github" and word == "traffic":
-        return await _github_traffic(rest.split()[0] if rest else "", brain_db)
-
+        return await _scan_reddit(args, brain_db=brain_db)
     if subcmd == "github":
-        # /scan github <topic> [--kind repos|issues] [--stars 5]
-        positional, flags = _parse_flags(args.split(), ("--kind", "--stars"))
-        topic = " ".join(positional)
-        kind = flags.get("--kind", "repos")
-        try:
-            min_stars = int(flags.get("--stars", "0"))
-        except ValueError:
-            min_stars = 0
-
-        if not topic:
-            return "Usage: /scan github <topic> [--kind repos|issues] [--stars 5]"
-
-        try:
-            if kind == "issues":
-                results = await github_search.search_issues(topic)
-            else:
-                results = await github_search.search_repos(topic, min_stars=min_stars)
-        except UpstreamError as exc:
-            return f"GitHub search unavailable: {exc}"
-
-        if not results:
-            return f"No GitHub results for '{topic}'"
-
-        lines = [f"GitHub scan ({kind}): {topic} ({len(results)} results)\n"]
-        for i, r in enumerate(results[:10], 1):
-            # search_repos returns pydantic models with two possible shapes
-            # (repo vs web/code result); narrow at runtime via hasattr and
-            # access through Any since the fields aren't statically declared.
-            item: Any = r
-            if hasattr(item, "full_name"):
-                lines.append(
-                    f"{i}. {item.full_name} ({item.stars}*)\n"
-                    f"   {item.description or 'No description'}\n"
-                    f"   {item.url}"
-                )
-            else:
-                lines.append(f"{i}. {item.title}\n   {item.url}")
-
-        return "\n".join(lines)
-
+        return await _scan_github(args, brain_db=brain_db)
     if subcmd == "web":
-        if not args:
-            return "Usage: /scan web <prompt>"
-        try:
-            result = await llm_proxy._llm_call(args, max_tokens=1000, web_search=True)
-        except UpstreamError as exc:
-            return f"Web search unavailable: {exc}"
-        # None means every search tier failed, not "nothing found".
-        return result or "Web search unavailable: no search tier answered."
-
+        return await _scan_web(args)
     return (
         "Usage:\n"
         "  /scan reddit <topic> [--subs sub1,sub2] [--project <slug>]\n"
@@ -601,11 +624,23 @@ async def _handle_projects_command(subcmd: str, args: str, *, brain_db) -> str:
         owner, repo = owner_repo.split("/", 1)
 
         _, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
-        topics = flags["--topics"].split(",") if "--topics" in flags else []
-        subs = flags["--subs"].split(",") if "--subs" in flags else []
-        posture = flags.get("--posture", "")
+        # On a project already tracked, a setting not typed here is kept.
+        current = brain_db.get_project(slug) or {}
 
-        brain_db.upsert_project(slug, owner, repo, topics, subs, posture=posture)
+        def listed(flag: str, key: str) -> list[str]:
+            if flag not in flags:
+                return project_list(current, key)
+            return [item for item in flags[flag].split(",") if item]
+
+        brain_db.upsert_project(
+            slug,
+            owner,
+            repo,
+            listed("--topics", "topics"),
+            listed("--subs", "subreddits"),
+            project_list(current, "search_terms"),
+            flags.get("--posture", current.get("posture") or ""),
+        )
         return f"Project added: {slug} ({owner}/{repo})"
 
     if subcmd in ("rm", "remove"):
@@ -768,7 +803,8 @@ def _handle_task_action(action: str, args: str, brain_db) -> str:
         brain_db.cancel_task(task_id)
         return f"Task #{task_id} cancelled."
     if action == "priority":
-        new_p = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        # isdecimal, not isdigit: int() rejects digits such as "\u00b2".
+        new_p = int(parts[1]) if len(parts) > 1 and parts[1].isdecimal() else None
         if new_p is None or not 1 <= new_p <= 5:
             return f"Usage: !task priority {task_id} <1-5>"
         brain_db.update_priority(task_id, new_p)
@@ -795,7 +831,7 @@ def _extract_persona_command(msg: str) -> str | None:
     arguments keep the original casing.
     """
     stripped = msg.strip()
-    first_word = (stripped.lower().split(None, 1) or [""])[0]
+    first_word, _ = _first_token(stripped)
     if first_word not in _PERSONA_COMMANDS:
         return None
     return stripped[len(first_word) :]
@@ -813,13 +849,11 @@ async def _handle_persona_command(
 
     args = args.strip()
     if not args:
-        return llm_proxy._synthetic_response(
-            "Usage: /persona <feedback> | /persona reflect"
-        )
+        return _reply("Usage: /persona <feedback> | /persona reflect")
     try:
         profile_name = profile_provider().name
     except HTTPException as exc:
-        return llm_proxy._synthetic_response(f"Persona unavailable: {exc.detail}.")
+        return _reply(f"Persona unavailable: {exc.detail}.")
     if args.lower() == "reflect":
         try:
             queued = await asyncio.to_thread(
@@ -827,10 +861,8 @@ async def _handle_persona_command(
             )
         except Exception as exc:
             logger.exception("!persona reflect failed")
-            return llm_proxy._synthetic_response(
-                f"Persona reflection failed: {type(exc).__name__}: {exc}"
-            )
-        return llm_proxy._synthetic_response(
+            return _reply(f"Persona reflection failed: {type(exc).__name__}: {exc}")
+        return _reply(
             f"Persona reflection done: {queued} proposal(s) pending. "
             "Review drafts with !tasks."
         )
@@ -845,13 +877,11 @@ async def _handle_persona_command(
             "feedback",
         )
     except ValueError as exc:
-        return llm_proxy._synthetic_response(f"Feedback not queued: {exc}.")
+        return _reply(f"Feedback not queued: {exc}.")
     except Exception as exc:
         logger.exception("!persona propose failed")
-        return llm_proxy._synthetic_response(
-            f"Feedback not queued: {type(exc).__name__}: {exc}"
-        )
-    return llm_proxy._synthetic_response(
+        return _reply(f"Feedback not queued: {type(exc).__name__}: {exc}")
+    return _reply(
         f"Queued persona enhancement as [DRAFT] (id {row.get('id')}). "
         "Approve via /persona/proposals/<id>/approve."
     )
@@ -917,7 +947,7 @@ def _extract_home_command(msg: str) -> tuple[str, ...] | None:
         word, arg = m.group(1).lower(), (m.group(2) or "").strip()
         if word == "net":
             return ("net",)
-        first = (arg.lower().split(None, 1) or [""])[0]
+        first, _ = _first_token(arg)
         if first in _HOME_ACTION_WORDS:
             # Malformed action: help only when it is the entire message.
             if not whole:

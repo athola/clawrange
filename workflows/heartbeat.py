@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -736,11 +737,14 @@ async def _llm_work_task(description: str, brain_db) -> str:
     return result
 
 
+# How the proactive scan's alert tasks start: written by _proactive_scan,
+# matched by its 24h dedup and by the code that closes them with live facts.
+_LOW_BALANCE_PREFIX = "Low balance alert:"
+_TIER_RECOVERY_PREFIX = "Investigate tier recovery:"
 _BALANCE_UNKNOWN_PREFIX = "Balance unknown alert:"
-_ALERT_TASK_PREFIXES = (
-    "low balance alert:",
-    "investigate tier recovery:",
-    _BALANCE_UNKNOWN_PREFIX.lower(),
+_ALERT_TASK_PREFIXES = tuple(
+    prefix.lower()
+    for prefix in (_LOW_BALANCE_PREFIX, _TIER_RECOVERY_PREFIX, _BALANCE_UNKNOWN_PREFIX)
 )
 
 # How long the balance must stay unreadable before the alert: one failed
@@ -858,7 +862,7 @@ def _status_alert_result(description: str, remaining: float | None) -> str:
     else:
         routing = "openrouter active"
     lowered = description.lower()
-    if lowered.startswith("investigate tier recovery:"):
+    if lowered.startswith(_TIER_RECOVERY_PREFIX.lower()):
         name = description.split(":", 1)[1].strip()
         if llm_proxy._circuit_open(name, probe=False):
             state = "TRIPPED (circuit open)"
@@ -869,20 +873,19 @@ def _status_alert_result(description: str, remaining: float | None) -> str:
     return f"Live status: OpenRouter balance {balance} (floor {floor}); {routing}."
 
 
-# Total ceiling for one heartbeat task's work. OpenClaw's client times out the
-# heartbeat request (see llm_proxy.LLM_CALL_DEADLINE), so stay well under it.
-HEARTBEAT_WORK_DEADLINE_DEFAULT = 90.0
-
-
-def _heartbeat_work_deadline() -> float:
-    """Seconds allowed for one heartbeat task (env HEARTBEAT_WORK_DEADLINE)."""
-    raw = os.environ.get("HEARTBEAT_WORK_DEADLINE", "")
+def _positive_env(name: str, default: float) -> float:
+    """A number above zero from the environment, else ``default``."""
     try:
-        value = float(raw)
+        value = float(os.environ.get(name, ""))
     except ValueError:
-        return HEARTBEAT_WORK_DEADLINE_DEFAULT
-    return value if value > 0 else HEARTBEAT_WORK_DEADLINE_DEFAULT
+        return default
+    return value if value > 0 else default
 
+
+# Total ceiling for one heartbeat task's work, in seconds (env
+# HEARTBEAT_WORK_DEADLINE). OpenClaw's client times out the heartbeat request
+# (see llm_proxy.LLM_CALL_DEADLINE), so stay well under it.
+HEARTBEAT_WORK_DEADLINE_DEFAULT = 90.0
 
 # Heartbeats a task may be re-queued for an LLM outage before it fails
 # (6 x 10 min = an hour); bounds starvation of the tasks queued behind it.
@@ -894,18 +897,9 @@ _llm_retry_counts: dict[str, int] = {}
 ACTIVE_REAP_HOURS_DEFAULT = 6.0
 
 
-def _active_reap_hours() -> float:
-    raw = os.environ.get("HEARTBEAT_ACTIVE_REAP_HOURS", "")
-    try:
-        value = float(raw)
-    except ValueError:
-        return ACTIVE_REAP_HOURS_DEFAULT
-    return value if value > 0 else ACTIVE_REAP_HOURS_DEFAULT
-
-
 def _reap_stale_active(brain_db) -> None:
     """Fail tasks stuck in `active` and report each in the digest."""
-    hours = _active_reap_hours()
+    hours = _positive_env("HEARTBEAT_ACTIVE_REAP_HOURS", ACTIVE_REAP_HOURS_DEFAULT)
     for t in brain_db.fail_stale_active(hours):
         label = _operator_label() if t.get("source") == "user" else "SYSTEM"
         logger.warning("reaped task #%s: active over %gh", t["id"], hours)
@@ -916,11 +910,15 @@ def _reap_stale_active(brain_db) -> None:
         )
 
 
+SCAN_REPORT_RESULT = "The scan already ran; its posts went to the API caller."
+
+
 async def _run_heartbeat_task(task: dict, brain_db, remaining: float | None) -> str:
     """Do one claimed task's work and return its result text.
 
     Structured interception, in order: self-created status alerts (closed
-    with live facts, never the LLM), then marketing scans, then
+    with live facts, never the LLM), reports of a scan that already ran
+    (`POST /scan/reddit`), then marketing scans, then
     research-shaped tasks (web-capable orchestrator), then the LLM.
     """
     description = task["description"]
@@ -928,6 +926,10 @@ async def _run_heartbeat_task(task: dict, brain_db, remaining: float | None) -> 
         return _status_alert_result(description, remaining)
     if description.startswith(STALE_NUDGE_PREFIX):
         return _stale_queue_result(brain_db.list_tasks())
+    if task.get("source") == "scan":
+        # Its text reads like a research request; working it would pay for
+        # a second search.
+        return SCAN_REPORT_RESULT
     scan_result = await research_router._try_marketing_scan(description, brain_db)
     if scan_result is not None:
         return scan_result
@@ -937,56 +939,99 @@ async def _run_heartbeat_task(task: dict, brain_db, remaining: float | None) -> 
     return await _llm_work_task(description, brain_db)
 
 
-def _settle_task(
-    brain_db,
-    task: dict,
-    label: str,
-    result: str,
-    failure: str | None,
-    llm_down: bool,
-    attempts: int,
-    outage: str = "",
-) -> None:
-    """Close (or re-queue) the task this cycle worked and record its digest line."""
+@dataclass(frozen=True)
+class _Outcome:
+    """How one cycle's work on a task ended: a result, a failure, or an LLM
+    outage (at most one of ``failure`` and ``outage`` is set)."""
+
+    result: str = ""
+    failure: str | None = None
+    outage: str | None = None
+    attempts: int = 0  # heartbeats lost to the outage so far
+
+
+async def _work_task(task: dict, brain_db, remaining: float | None) -> _Outcome:
+    """Work one claimed task under the deadline; never raises for its errors.
+
+    The last outage LLM_RETRY_LIMIT allows is a failure. A cancelled cycle
+    releases the task.
+    """
+    deadline = _positive_env("HEARTBEAT_WORK_DEADLINE", HEARTBEAT_WORK_DEADLINE_DEFAULT)
     try:
-        if llm_down:
+        return _Outcome(
+            result=await asyncio.wait_for(
+                _run_heartbeat_task(task, brain_db, remaining), timeout=deadline
+            )
+        )
+    except TimeoutError:
+        return _Outcome(failure=f"timed out after {deadline:g}s")
+    except asyncio.CancelledError:
+        # A shutdown mid-work. Put the task back, or it stays active
+        # until the reaper fails it hours later.
+        try:
+            brain_db.release_task(task["id"])
+        except ValueError as exc:
+            logger.warning("could not release task #%s: %s", task["id"], exc)
+        raise
+    except LLMUnavailable as exc:
+        attempts = _llm_retry_counts.get(task["id"], 0) + 1
+        if attempts < LLM_RETRY_LIMIT:
+            return _Outcome(outage=str(exc), attempts=attempts)
+        return _Outcome(
+            failure=f"no LLM answered in {attempts} attempts ({exc}); "
+            f"{_sentence_start(tenant_profile.operator_name())} "
+            "should handle it manually"
+        )
+    except Exception as exc:
+        logger.exception("heartbeat task #%s failed", task["id"])
+        return _Outcome(failure=f"{type(exc).__name__}: {str(exc)[:200]}")
+
+
+def _settle_task(brain_db, task: dict, label: str, outcome: _Outcome) -> None:
+    """Close (or re-queue) the task this cycle worked and record its digest line."""
+    _llm_retry_counts.pop(task["id"], None)  # set again only by an outage
+    try:
+        if outcome.outage is not None:
             # An outage is not a result: put the task back for the next
             # cycle. One digest line per task per outage, not per cycle.
             brain_db.release_task(task["id"])
-            _llm_retry_counts[task["id"]] = attempts
-            cause = outage or "no LLM tier answered"
+            _llm_retry_counts[task["id"]] = outcome.attempts
+            cause = outcome.outage or "no LLM tier answered"
             logger.warning(
                 "heartbeat task #%s re-queued: %s (attempt %d/%d)",
                 task["id"],
                 cause,
-                attempts,
+                outcome.attempts,
                 LLM_RETRY_LIMIT,
             )
-            if attempts == 1:
+            if outcome.attempts == 1:
                 digest._digest_record(
                     f"[{label}] #{task['id']}: {task['description']}\n"
                     f"No LLM answered ({cause}); re-queued, retrying each "
                     "heartbeat."
                 )
-        elif failure is not None:
-            logger.warning("heartbeat task #%s failed: %s", task["id"], failure)
-            brain_db.complete_task(task["id"], f"Failed: {failure}", "failed")
+        elif outcome.failure is not None:
+            logger.warning("heartbeat task #%s failed: %s", task["id"], outcome.failure)
+            brain_db.complete_task(task["id"], f"Failed: {outcome.failure}", "failed")
             digest._digest_record(
-                f"[{label}] #{task['id']}: {task['description']}\nFailed: {failure}"
+                f"[{label}] #{task['id']}: {task['description']}\n"
+                f"Failed: {outcome.failure}"
             )
-        elif _needs_input(result):
+        elif _needs_input(outcome.result):
             # The model asked the operator a question instead of finishing.
             # Close it as blocked so it leaves the pending queue -- left
             # pending it is reworked every cycle -- and spend one digest
             # line on it.
-            brain_db.complete_task(task["id"], result, "blocked")
+            brain_db.complete_task(task["id"], outcome.result, "blocked")
             digest._digest_record(_blocked_digest_line(task))
         else:
-            brain_db.complete_task(task["id"], result, "completed")
+            brain_db.complete_task(task["id"], outcome.result, "completed")
             # One digest item per task; the result gets most of a Telegram
             # message now that items flush as separate messages. The full
             # result still lives on the task (!tasks / GET /task/{id}).
-            clipped = digest._clip_result(result, limit=digest.DIGEST_RESULT_LIMIT)
+            clipped = digest._clip_result(
+                outcome.result, limit=digest.DIGEST_RESULT_LIMIT
+            )
             digest._digest_record(
                 f"[{label}] #{task['id']}: {task['description']}\nResult: {clipped}"
             )
@@ -1009,7 +1054,7 @@ async def _proactive_scan(
 
     # Layer 1: Infrastructure — every cycle
     for name in tripped:
-        desc = f"Investigate tier recovery: {name}"
+        desc = f"{_TIER_RECOVERY_PREFIX} {name}"
         # 24h dedup regardless of status — pending-only dedup had the
         # same recreate-after-complete loop as the balance alert. Exact
         # match: each tier gets its own alert.
@@ -1018,11 +1063,11 @@ async def _proactive_scan(
             tasks_created.append(t)
 
     if remaining is not None and remaining < llm_proxy.OPENROUTER_BALANCE_FLOOR:
-        desc = f"Low balance alert: ${remaining:.2f} remaining"
+        desc = f"{_LOW_BALANCE_PREFIX} ${remaining:.2f} remaining"
         # Any alert in the last 24h counts, completed or not. The old
         # pending-only dedup re-created the alert every cycle once the
         # previous one completed, spamming Telegram with duplicates.
-        if not _has_recent_prefix(all_tasks, "Low balance alert:"):
+        if not _has_recent_prefix(all_tasks, _LOW_BALANCE_PREFIX):
             t = brain_db.create_task(desc, priority=1)
             tasks_created.append(t)
 
@@ -1173,37 +1218,8 @@ async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
             skipped = True
 
     if task:
-        deadline = _heartbeat_work_deadline()
-        llm_down = False
-        outage = ""
-        try:
-            result = await asyncio.wait_for(
-                _run_heartbeat_task(task, brain_db, remaining), timeout=deadline
-            )
-            failure: str | None = None
-        except TimeoutError:
-            result = ""
-            failure = f"timed out after {deadline:g}s"
-        except LLMUnavailable as exc:
-            result = ""
-            failure = None
-            llm_down = True
-            outage = str(exc)
-        except Exception as exc:
-            logger.exception("heartbeat task #%s failed", task["id"])
-            result = ""
-            failure = f"{type(exc).__name__}: {str(exc)[:200]}"
-
-        attempts = _llm_retry_counts.pop(task["id"], 0) + (1 if llm_down else 0)
-        if llm_down and attempts >= LLM_RETRY_LIMIT:
-            llm_down = False
-            failure = (
-                f"no LLM answered in {attempts} attempts ({outage}); "
-                f"{_sentence_start(tenant_profile.operator_name())} "
-                "should handle it manually"
-            )
-
-        _settle_task(brain_db, task, label, result, failure, llm_down, attempts, outage)
+        outcome = await _work_task(task, brain_db, remaining)
+        _settle_task(brain_db, task, label, outcome)
         # No direct Telegram notification: the digest line above carries
         # the completion, at most once per hour.
 
