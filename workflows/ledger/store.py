@@ -210,7 +210,7 @@ def _month_totals(conn: sqlite3.Connection, month: str) -> dict[str, dict]:
 
 
 def _import_row(
-    raw: Mapping[str, Any], *, source: str, book: str, max_amount: int
+    raw: Mapping[str, Any], *, source: str, book: str, max_amount: int, currency: str
 ) -> dict[str, Any]:
     """Validate one importer row into a complete store row."""
     source_id = raw.get("source_id")
@@ -234,6 +234,7 @@ def _import_row(
         book=book,
         kind=kind,
         amount_minor=amount_minor,
+        currency=currency,
         qty=qty,
         counterparty=models.check_alias(str(raw.get("counterparty", ""))),
         category=models.check_category(raw.get("category")),
@@ -250,18 +251,28 @@ def _import_rows(
     source: str,
     book: str,
     max_amount: int,
+    currency: str = "USD",
 ) -> dict[str, Any]:
     """The importer seam for bank adapters (slice 2). Invalid rows are
-    reported and skipped; valid rows land in one transaction, all or none."""
+    reported and skipped; valid rows land in one transaction, all or none.
+    ``currency`` is the whole batch's: a statement has one."""
     rejected: list[dict[str, Any]] = []
     valid: list[dict[str, Any]] = []
     for index, raw in enumerate(rows):
         try:
             valid.append(
-                _import_row(raw, source=source, book=book, max_amount=max_amount)
+                _import_row(
+                    raw,
+                    source=source,
+                    book=book,
+                    max_amount=max_amount,
+                    currency=currency,
+                )
             )
         except LedgerError as exc:
             rejected.append({"index": index, "reason": str(exc)})
+        except (AttributeError, TypeError):  # a value of the wrong type
+            rejected.append({"index": index, "reason": "malformed row"})
     inserted = duplicates = 0
     try:
         for row in valid:
