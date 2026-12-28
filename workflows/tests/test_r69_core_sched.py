@@ -61,11 +61,14 @@ def test_any_outage_is_an_error(text, kind):
 SILENT_KINDS = [
     "morning_scan",
     "weekly_traffic",
-    "awesome_lists_watch",
     "custom_scan",
     "comment_draft",
-    "persona_reflect",
 ]
+# These write their own outcome, which replaces the error too.
+OWN_STATUS = {
+    "awesome_lists_watch": "skipped: no lists configured",
+    "persona_reflect": "ok (nothing suggested)",
+}
 
 
 def _fire(db, schedule_id):
@@ -75,8 +78,10 @@ def _fire(db, schedule_id):
     return db.get_schedule(schedule_id)
 
 
-@pytest.mark.parametrize("kind", SILENT_KINDS)
-def test_a_good_run_clears_an_earlier_error(db, monkeypatch, kind):
+@pytest.mark.parametrize(
+    ("kind", "status"), [*((k, "ok") for k in SILENT_KINDS), *OWN_STATUS.items()]
+)
+def test_a_good_run_clears_an_earlier_error(db, monkeypatch, kind, status):
     async def no_llm(*a, **k):
         return "none"
 
@@ -84,7 +89,8 @@ def test_a_good_run_clears_an_earlier_error(db, monkeypatch, kind):
     db.upsert_schedule("s", "S", kind, "0 9 * * *")
     db.update_schedule_status("s", "2026-01-01T00:00:00+00:00", "error: boom")
     row = _fire(db, "s")
-    assert row["last_status"] == "ok"
+    assert row["last_status"] == status
+    assert sch.status_kind(status) == "ok"
     assert row["last_run"] > "2026-01-01T00:00:00+00:00"
 
 
