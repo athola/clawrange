@@ -5,7 +5,7 @@ for the whole call, the same lock every BrainDB method takes. The
 connection is shared by request handlers and the scheduler, so a commit
 or rollback here must never land in the middle of another writer's
 transaction. The table and its append-only triggers are created by
-``brain_db._init_schema``. Every insert reads the previous row's hash and
+``brain_db._create_ledger_tables``. Every insert reads the previous row's hash and
 writes its own in one transaction.
 """
 
@@ -159,9 +159,14 @@ def _list_recent(conn: sqlite3.Connection, *, limit: int) -> list[dict[str, Any]
 
 
 def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Recompute every hash in id order; report the first broken row."""
+    """Recompute every hash in id order; report the first broken row.
+
+    The chain alone cannot show that the newest rows were removed, so the
+    last id is also checked against SQLite's own counter. That catches a
+    deletion, not a restored older database or an edited counter.
+    """
     prev = ""
-    checked = 0
+    checked = newest = 0
     for raw in conn.execute(f"{_SELECT} ORDER BY id"):
         row = _as_dict(raw)
         assert row is not None
@@ -169,8 +174,13 @@ def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
             row, prev_hash=prev
         ):
             return {"ok": False, "checked": checked, "first_bad_id": row["id"]}
-        prev = row["hash"]
+        prev, newest = row["hash"], row["id"]
         checked += 1
+    issued = conn.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'ledger_entries'"
+    ).fetchone()
+    if issued and issued[0] > newest:
+        return {"ok": False, "checked": checked, "first_bad_id": newest + 1}
     return {"ok": True, "checked": checked}
 
 
