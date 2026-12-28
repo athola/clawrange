@@ -345,7 +345,7 @@ def _non_blank(value: Any) -> bool:
 
 # Mirrors crm.query.coerce_params: any other type would bind the raw value.
 KNOWN_QUERY_PARAM_TYPES = {"duration", "enum", "string"}
-_LIKE_RE = re.compile(r"\bLIKE\s+:like\b(\s+ESCAPE\b)?", re.IGNORECASE)
+_LIKE_RE = re.compile(r"\bLIKE\s+:(?:\w+_)?like\b(\s+ESCAPE\b)?", re.IGNORECASE)
 
 
 def _validate_query_template(t: Any) -> None:
@@ -383,7 +383,8 @@ def _validate_query_template(t: Any) -> None:
             # coerce_params escapes % and _ with a backslash; without the
             # ESCAPE clause SQLite would treat them as wildcards again.
             raise ProfileError(
-                f"crm template '{name}': every 'LIKE :like' needs ESCAPE '\\'"
+                f"crm template '{name}': every 'LIKE :like' or 'LIKE "
+                ":<name>_like' needs ESCAPE '\\'"
             )
 
 

@@ -4,7 +4,7 @@ import pytest
 
 import persona_learning as pl
 from persona import render_ops_persona, render_persona
-from tenant_profile import ProfileError, load_profile
+from tenant_profile import ProfileError, _validate_query_template, load_profile
 
 
 def _load(tmp_path, body: str):
@@ -57,6 +57,16 @@ def test_homelab_numbers_and_unset_settings_still_load(tmp_path):
         "\n  census: {url: '', max_age_hours: 13}\n"
     )
     assert _load(tmp_path, body).homelab
+
+
+@pytest.mark.parametrize("bind", ["like", "name_like"])
+def test_every_like_bind_needs_escape(bind):
+    """A parameter's own `:<name>_like` holds escaped wildcards too."""
+    sql = f"SELECT * FROM leads WHERE name LIKE :{bind}"
+    template = {"name": "t", "sql": sql, "params": {"name": {"type": "string"}}}
+    with pytest.raises(ProfileError, match="ESCAPE"):
+        _validate_query_template(template)
+    _validate_query_template({**template, "sql": sql + " ESCAPE '\\'"})
 
 
 class TestOverlay:
