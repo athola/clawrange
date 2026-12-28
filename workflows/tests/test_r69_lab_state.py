@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from homelab import findings, security_service, service, sources
+from homelab import findings, report, security_service, service, sources
 from homelab.config import HomelabConfig
 from homelab.models import (
     Census,
@@ -165,3 +165,12 @@ async def test_a_partly_read_port_scan_cannot_be_accepted(brain_db, monkeypatch)
     monkeypatch.setattr(sources, "fetch_census", fetch)
     with pytest.raises(ValueError, match="only partly"):
         await security_service.propose(brain_db, CFG, {"kind": "accept_ports"})
+
+
+def test_a_stored_time_without_a_zone_does_not_break_the_net_report():
+    state = WatchState(
+        census_baseline_at=T0.isoformat(),
+        known_macs={"00:00:5E:00:53:02": "2026-01-02T12:00:00"},
+    )
+    obs = Observation(now=T0, configured=frozenset({"census"}), census=_census())
+    assert "New since baseline: 1" in report.render_net(obs, state)
