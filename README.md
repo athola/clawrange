@@ -40,8 +40,8 @@ make health         # confirm both services answer /healthz
 make test           # run the validation suite
 ```
 
-`make start` refuses to start with `PROXY_AUTH_TOKEN` empty: the
-workflows API fails closed, so every protected route would answer 401.
+`make start` refuses to start with `PROXY_AUTH_TOKEN` or
+`OPENCLAW_GATEWAY_TOKEN` empty. `make setup` generates the second one.
 On a fresh clone it also renders `openclaw/soul.md` from the active
 profile before the containers start.
 
@@ -77,13 +77,15 @@ before the first start, or the container stops at start.
   `[DRAFT]` proposal; approved ones re-render the persona and export to
   git with `make persona-export`.
 - **Tiered LLM proxy.** OpenAI-compatible `/v1/chat/completions` and
-  `/v1/embeddings`, racing the free tiers, with a balance floor and
-  circuit breakers.
+  `/v1/embeddings`. The preferred tier (`claude-sub`, your subscription)
+  answers alone first when it is set up; the free tiers race after it, with
+  a balance floor and circuit breakers.
 - **Research.** `POST /research` fans out across Reddit, GitHub, web,
   academic and TRIZ channels with citation flags; `research:tome:` tasks
   run through your local Claude Code via `scripts/tome_bridge.py`.
-- **Marketing scans.** 14 scheduled generators enqueue drafts into the
-  task queue. Nothing is auto-posted.
+- **Scheduled generators.** 17 kinds of job: scans and content ideas
+  queue drafts as tasks, digests and reports go to Telegram. Nothing is
+  auto-posted.
 - **Heartbeat.** An OpenClaw automation job every 10 minutes, answered in
   Python: works one task, reaps stuck ones, sends an hourly digest.
 
@@ -142,16 +144,24 @@ full pytest suite (including the retrieval-eval baseline gate) on push.
 **Profiles and persona:**
 `profile` | `persona` | `persona-export` | `persona-demo` | `seed-demo`
 
+**Files OpenClaw may read:**
+`grant` | `grants` | `revoke`
+
 **Testing:**
 `test` | `test-openclaw` | `test-workflows` | `test-deerflow` |
-`test-ollama` | `test-research` | `test-unit` | `coverage` | `validate`
+`test-ollama` | `test-research` | `test-todo-live` | `test-unit` |
+`coverage` | `validate` | `arb-test`
 
 **Retrieval eval:**
 `retrieval-eval` | `retrieval-eval-refresh` | `retrieval-harvest` |
 `retrieval-eval-brain`
 
-**Research bridge:**
-`tome-bridge` | `tome-bridge-watch`
+**Host bridges:**
+`claude-bridge` | `tome-bridge` | `tome-bridge-watch`
+
+**Claude connector:**
+`connector-start` | `connector-stop` | `connector-logs` |
+`connector-test` | `connector-lock`
 
 **Inspection:**
 `health` | `ps` | `logs` | `logs-openclaw` | `logs-workflows` |
@@ -159,6 +169,6 @@ full pytest suite (including the retrieval-eval baseline gate) on push.
 
 **Quality:**
 `lint` | `py-lint` | `typecheck` | `format` | `format-fix` | `hooks` |
-`env-check`
+`env-check` | `compose-check`
 
 Run `make help` for descriptions of each target.

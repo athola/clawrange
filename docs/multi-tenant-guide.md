@@ -54,7 +54,12 @@ reddit: {...}            # default and extra subreddits (optional)
 awesome_lists: [...]     # curated lists to check for tracked projects
 outreach: {...}          # outreach rundown policy (optional)
 homelab_deals: {...}     # deal scanner: targets, sources, policy (optional)
+homelab: {...}           # Home Assistant and Uptime Kuma watch (optional)
+ledger: {...}            # income ledger, Telegram only (optional)
+paper: {...}             # paper-trading sleeves, never real orders (optional)
 ```
+
+`homelab` has its own page, [homelab-guide.md](homelab-guide.md).
 
 `${VAR}` tokens in any value are resolved from the environment at load time.
 An **unset variable resolves to `""`** and the affected connector or CRM is
@@ -135,8 +140,8 @@ auth:
 ### Transforms (`transform.kind`)
 
 `leads_clean` renames source columns to CRM fields, trims whitespace, drops
-rows missing any `required` field, defaults `status`/`created_at`, and
-dedupes on `dedup_key` (last row wins):
+rows missing any `required` field, and dedupes on `dedup_key` (last row
+wins):
 
 ```yaml
 transform:
@@ -147,6 +152,14 @@ transform:
   required: [email]        # drop rows missing these
   dedup_key: email
 ```
+
+- A blank cell is left out of the record, so a sync never overwrites a
+  stored value with nothing.
+- `created_at` is stored as ISO UTC and defaults to the time of the sync.
+  It accepts ISO or `MM/DD/YYYY` (month first), with an optional time. A
+  row with any other date is dropped, and the log says how many were.
+- `status` gets no default here. The SQLite CRM stores a new lead without
+  one as `new`; a re-sync leaves an existing lead's status alone.
 
 `passthrough` is the identity transform for sources that already emit
 CRM-shaped rows.
@@ -191,7 +204,9 @@ so switching backends is a one-line profile change:
   with `?<upsert_key>=<value>` (matched again client-side, case-insensitive)
   and creates only the new ones. Add an `update` endpoint such as
   `"PATCH /leads/{id}"` to update existing records; without it they are
-  skipped, so a re-sync never duplicates remote leads.
+  skipped, so a re-sync never duplicates remote leads. A list response
+  must be a list of records or `{"results": [...]}`; anything else is an
+  error.
 
 To plug in a brand-new CRM, implement `CRMAdapter` in
 `workflows/crm/<your>_adapter.py` and register it in `crm/adapter.py`'s
@@ -214,8 +229,9 @@ query_templates:
 ```
 
 Param types: `duration` (e.g. `7d`, `24h` → binds `:since`), `enum`
-(membership-checked, optional `map`), `string` (binds `:q` and `:like`
-`%q%`). The `leads_over_time` template buckets by day/week for time-series.
+(membership-checked, optional `map`), `string` (binds `:<name>` and
+`:<name>_like`, the value as `%value%`, for `LIKE :<name>_like ESCAPE '\'`).
+A template with a single text param can also use `:q` and `:like`. The `leads_over_time` template buckets by day/week for time-series.
 
 ## 5. Schedules and generators
 
@@ -243,10 +259,14 @@ schedules:
 The scheduler passes each generator its own row id as `schedule_id`, so
 kwargs never need to repeat it (a value given there is overridden).
 
-The five cron fields go straight to APScheduler, whose day-of-week `0`
-is **Monday**, not Sunday as in standard cron. Name the day instead of
-numbering it: `"0 16 * * sun"` runs Sundays at 16:00 in `SCHEDULER_TZ`.
-This applies to `seeds.schedules` and to `POST /sched` alike.
+`cron` takes five cron fields, read in the operator timezone. Day-of-week
+`0` and `7` are **Sunday**, as in standard cron, and names work too:
+`"0 16 * * sun"` runs Sundays at 16:00. One difference from standard cron:
+when both day-of-month and day-of-week are set, both must match (standard
+cron runs when either does). `every 30m`, `every 6h` and `every 1d` also
+work; units may be spelled out (minutes, hours, days), and `every 24h` is
+the same as `every 1d`. This applies to `seeds.schedules` and to
+`POST /sched` alike.
 
 Profiles are validated at load time: an unknown source/sink/adapter kind, a
 schedule whose `kind` is not a registered generator, or a schedule
@@ -368,9 +388,10 @@ than a quiet day:
   fails only when every target does.
 - **Slickdeals** runs one search per target and fails only when all of
   them fail. **ServeTheHome** is a single feed and fails when that feed does.
-- **Reddit** reads with OAuth when the `REDDIT_*` credentials are set and
-  falls back to public feeds otherwise. The other subreddits still read
-  when one fails.
+- **Reddit** reads with OAuth when the `REDDIT_*` credentials are set.
+  Without them it is retired: no request is made and the status line says
+  so, unless `REDDIT_PUBLIC_FALLBACK=1` turns the public feeds back on.
+  The other subreddits still read when one fails.
 
 ### `ledger` (income ledger, TR-022)
 
@@ -419,7 +440,8 @@ the next run; the old track keeps its events and shows as `retired` in
 the review. A new track starts on the newest completed bar with no
 backfilled history, so a dual-momentum sleeve holds cash until its first
 month boundary. Weights are exact fractions that must sum to 1. Kraken
-assets are BTC, ETH and the declared `stable_assets`; Tiingo takes
+assets are BTC, ETH and the declared `stable_assets` (BTC and ETH have a
+market price, so they cannot be declared stable); Tiingo takes
 tickers and needs `TIINGO_API_KEY`. Add a `paper_sleeves` schedule to
 run it. Nothing here places an order: there is no broker key anywhere.
 

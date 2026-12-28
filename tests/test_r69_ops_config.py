@@ -238,3 +238,18 @@ def test_every_compose_file_is_validated_in_ci_and_before_a_commit():
     for path in ROOT.glob("docker-compose*.yml"):
         assert path.name in recipe
         assert re.search(hook["files"], path.name)
+
+
+# ─── README ───────────────────────────────────────────────────────
+
+
+def test_readme_lists_every_make_target_and_counts_the_generators():
+    readme = (ROOT / "README.md").read_text()
+    listed = set(re.findall(r"`([a-z0-9-]+)`", readme.split("## Make Targets")[1]))
+    makefile = (ROOT / "Makefile").read_text()
+    targets = set(re.findall(r"^([a-z0-9-]+):.*##", makefile, re.M)) - {"help"}
+    assert listed == targets
+    source = (ROOT / "workflows" / "generators.py").read_text()
+    registry = source.split("\nGENERATORS")[1].split("\n}")[0]
+    count = len(re.findall(r'^    "', registry, re.M))
+    assert f"{count} kinds of job" in readme
