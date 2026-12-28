@@ -433,22 +433,41 @@ def tier_failure(tier_name: str) -> str:
 
 _RESET_HEADERS = ("x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset")
 
-# Patterns to extract timing from OpenRouter error messages
-_RESET_SECONDS_RE = re.compile(r"(\d+)\s*(?:second|sec|s\b)", re.IGNORECASE)
-_RESET_MINUTES_RE = re.compile(r"(\d+)\s*(?:minute|min|m\b)", re.IGNORECASE)
-_RESET_HOURS_RE = re.compile(r"(\d+)\s*(?:hour|hr|h\b)", re.IGNORECASE)
+# Patterns to extract timing from OpenRouter error messages. Six digits at
+# most: a longer number is no wait time, and would overflow the date math.
+_RESET_SECONDS_RE = re.compile(r"(?<!\d)(\d{1,6})\s*(?:second|sec|s\b)", re.IGNORECASE)
+_RESET_MINUTES_RE = re.compile(r"(?<!\d)(\d{1,6})\s*(?:minute|min|m\b)", re.IGNORECASE)
+_RESET_HOURS_RE = re.compile(r"(?<!\d)(\d{1,6})\s*(?:hour|hr|h\b)", re.IGNORECASE)
+
+
+def _reset_number_at(value: float) -> datetime | None:
+    """When a numeric reset header means, UTC; None if it makes no sense.
+
+    Providers send seconds from now, epoch seconds or epoch milliseconds
+    (OpenRouter), told apart by size: 1e9 seconds is 31 years as a wait and
+    2001 as a date, and 1e11 is the year 5138 as a date.
+    """
+    if not 0 <= value < 1e14:  # also false for nan
+        return None
+    if value < 1e9:
+        return datetime.now(UTC) + timedelta(seconds=value)
+    return datetime.fromtimestamp(value / 1000 if value >= 1e11 else value, tz=UTC)
 
 
 def _header_reset_at(resp: httpx.Response) -> datetime | None:
-    """First reset timestamp in the rate-limit headers (epoch or ISO), UTC."""
+    """First usable reset time in the rate-limit headers, UTC."""
     for header in _RESET_HEADERS:
         value = resp.headers.get(header)
         if not value:
             continue
         try:
-            return datetime.fromtimestamp(float(value), tz=UTC)
-        except (ValueError, OSError):
+            number = float(value)
+        except ValueError:
             pass
+        else:
+            if at := _reset_number_at(number):
+                return at
+            continue
         try:
             at = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:

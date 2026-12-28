@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -171,3 +172,48 @@ async def test_a_background_call_out_of_time_claims_no_probe(monkeypatch):
     monkeypatch.setattr(asyncio, "wait_for", lambda coro, timeout: coro)
     assert await llm_proxy._llm_call("q") is None
     assert calls == [] and _probe_free(SUB)
+
+
+# ─── Reset headers ───────────────────────────────────────────────────
+
+
+def _limited(**headers) -> httpx.Response:
+    named = {k.replace("_", "-"): v for k, v in headers.items()}
+    return httpx.Response(429, headers=named, json={"error": "rate limited"})
+
+
+def test_a_reset_in_seconds_counts_from_now():
+    resp = _limited(x_ratelimit_reset_requests="60")
+    assert 58 <= llm_proxy._get_reset_seconds(resp) <= 60
+    assert "1970" not in str(llm_proxy._header_reset_at(resp))
+
+
+@pytest.mark.parametrize("scale", [1, 1000], ids=["seconds", "milliseconds"])
+def test_a_reset_epoch_is_read_in_seconds_or_milliseconds(scale):
+    at = datetime.now(UTC) + timedelta(minutes=5)
+    resp = _limited(x_ratelimit_reset=str(int(at.timestamp() * scale)))
+    assert 290 <= llm_proxy._get_reset_seconds(resp) <= 300
+
+
+@pytest.mark.parametrize("value", ["1e400", "9" * 400, "1e30", "nan", "-5"])
+def test_an_impossible_reset_header_is_ignored(value):
+    resp = _limited(x_ratelimit_reset=value)
+    assert llm_proxy._header_reset_at(resp) is None
+    assert llm_proxy._get_reset_info(resp) == ""
+
+
+def test_an_impossible_wait_in_an_error_message_is_ignored():
+    assert llm_proxy._message_reset(f"try again in {'9' * 30} hours") is None
+    assert llm_proxy._message_reset("try again in 30 seconds") == (30, "in 30s")
+
+
+@pytest.mark.asyncio
+async def test_a_huge_reset_header_on_the_preferred_tier_still_races(monkeypatch):
+    _provider(
+        monkeypatch,
+        {
+            "claude-sub": _limited(x_ratelimit_reset="9" * 400),
+            "openrouter": ok_reply("free"),
+        },
+    )
+    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
