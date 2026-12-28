@@ -113,7 +113,8 @@ class TestFeedFallback:
 
     def test_feed_with_a_dtd_is_refused(self):
         evil = '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><feed/>'
-        assert reddit_search.parse_feed_posts(evil, datetime.now(UTC)) == []
+        with pytest.raises(ValueError, match="DTD"):
+            reddit_search.parse_feed_posts(evil, datetime.now(UTC))
 
 
 class TestUnknownEngagementRendering:

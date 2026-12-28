@@ -121,6 +121,11 @@ class SearchHealth:
         if status in (403, 429):
             self._block_streak += 1
 
+    def unreadable(self) -> None:
+        """The last 200 carried a block page, not data: count it as failed."""
+        self.ok -= 1
+        self.failures["error"] += 1
+
     @property
     def tripped(self) -> bool:
         return self._block_streak >= self.BLOCK_LIMIT
@@ -190,17 +195,19 @@ _sleep = asyncio.sleep  # patched in tests
 def parse_feed_posts(xml_text: str, cutoff: datetime) -> list[RedditPost]:
     """Atom entries newer than `cutoff`, as posts with unknown engagement.
 
-    Feeds are untrusted: any DOCTYPE/ENTITY declaration is refused, which
-    rules out entity-expansion attacks without an extra dependency.
+    Raises ValueError for a page that is not an Atom feed (Reddit's block
+    page answers 200), so it never reads as an empty feed. Feeds are
+    untrusted: any DOCTYPE/ENTITY declaration is refused too, which rules
+    out entity-expansion attacks without an extra dependency.
     """
     if re.search(r"<!(DOCTYPE|ENTITY)", xml_text, re.IGNORECASE):
-        logger.warning("Reddit feed declares a DTD; refusing to parse")
-        return []
+        raise ValueError("feed declares a DTD; refusing to parse")
     try:
         root = ET.fromstring(xml_text)  # noqa: S314 - DTDs refused above
     except ET.ParseError as exc:
-        logger.warning("Reddit feed unparseable: %s", exc)
-        return []
+        raise ValueError(f"feed unparseable: {exc}") from exc
+    if root.tag != f"{{{_ATOM['a']}}}feed":
+        raise ValueError("page is not an Atom feed")
     out: list[RedditPost] = []
     for entry in root.iter(f"{{{_ATOM['a']}}}entry"):
         raw_id = (entry.findtext("a:id", namespaces=_ATOM) or "").strip()
@@ -270,7 +277,13 @@ async def _feed_search(
             )
             if resp.status_code == 200:
                 # Cache the whole feed; each call applies its own window.
-                posts = parse_feed_posts(resp.text, datetime.min.replace(tzinfo=UTC))
+                try:
+                    posts = parse_feed_posts(
+                        resp.text, datetime.min.replace(tzinfo=UTC)
+                    )
+                except ValueError as exc:
+                    logger.warning("Reddit feed r/%s: %s", sub_name, exc)
+                    health.unreadable()
             else:
                 logger.warning(
                     "Reddit feed r/%s -> HTTP %d", sub_name, resp.status_code
