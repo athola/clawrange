@@ -11,10 +11,8 @@ regex = '''"(to|allowFrom)"\s*:\s*\[?\s*"[0-9]{6,}"'''
 path = '''openclaw/config/.*\.json'''
 
 [allowlist]
-paths = [
-  '''.env\.example''',
-]
-# Allow known placeholder values that aren't real secrets
+# .env.example is scanned like any other file: it is the likeliest place for
+# a real key to be pasted. Allow known placeholder values that aren't real secrets
 regexTarget = "match"
 regexes = [
   '''your-.*-here''',

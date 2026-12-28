@@ -6,15 +6,24 @@ on:
   pull_request:
     branches: [main]
 
+# Every job only reads the repository.
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    # gitleaks-action lists a pull request's commits through the API.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # Full history so gitleaks can scan every commit in the push/PR.
           fetch-depth: 0
+          persist-credentials: false
 
       # The whole repo, not just scripts/: openclaw/sync-heartbeat.sh and
       # workflows/entrypoint.sh run in the containers.
@@ -41,10 +50,7 @@ jobs:
           done
 
       - name: Validate Docker Compose
-        run: |
-          docker compose -f docker-compose.yml config --quiet
-          # The prod override requires TAILSCALE_IP; any address will do here.
-          TAILSCALE_IP=100.64.0.1 docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+        run: make compose-check
 
       - name: Scan for secrets
         run: |
@@ -63,6 +69,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       # uv installs the Python and the exact tool and runtime versions from
       # uv.lock, so CI runs what pre-push and the Docker image run.
@@ -112,6 +120,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
 
       # Every test, as `make arb-test` runs them. Fork tests skip with no RPC.
       - name: forge test
