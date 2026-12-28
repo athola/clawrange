@@ -188,15 +188,26 @@ def _awesome_lists(lists: list[str] | None) -> list[tuple[str, str]]:
 
 
 async def awesome_lists_watch_generator(
-    brain_db, lists: list[str] | None = None, **kwargs
+    brain_db, lists: list[str] | None = None, schedule_id: str | None = None, **kwargs
 ) -> None:
-    """Check awesome-lists for tracked projects, enqueue PR tasks when missing."""
+    """Check awesome-lists for tracked projects, enqueue PR tasks when missing.
+
+    ``schedule_id``'s status names the lists that could not be read.
+    """
+
+    def record(status: str) -> None:
+        if schedule_id:
+            _record_status(brain_db, schedule_id, status)
+        logger.info("awesome_lists_watch: %s", status)
 
     projects = brain_db.list_projects()
     target_lists = _awesome_lists(lists)
     if not target_lists:
-        logger.info("awesome_lists_watch: no lists configured, skipping")
+        record("skipped: no lists configured")
+        return
 
+    unreadable: list[str] = []
+    queued = 0
     for list_owner, list_repo in target_lists:
         target_urls = [f"github.com/{p['owner']}/{p['repo']}" for p in projects]
         found = await github_search.check_awesome_list(
@@ -208,6 +219,7 @@ async def awesome_lists_watch_generator(
                 list_owner,
                 list_repo,
             )
+            unreadable.append(f"{list_owner}/{list_repo}")
             continue
         pending = {t["description"] for t in brain_db.list_tasks(status="pending")}
 
@@ -223,12 +235,21 @@ async def awesome_lists_watch_generator(
                 if desc in pending:
                     continue
                 brain_db.create_task(desc, priority=3, source="schedule")
+                queued += 1
                 logger.info(
                     "awesome_lists_watch: %s missing from %s/%s",
                     project["slug"],
                     list_owner,
                     list_repo,
                 )
+
+    names = ", ".join(unreadable)
+    if len(unreadable) == len(target_lists):
+        record(f"error: no list could be read ({names})")
+        return
+    total = len(target_lists)
+    status = f"ok ({total - len(unreadable)}/{total} lists read, {queued} tasks queued)"
+    record(f"{status}; unreadable: {names}" if unreadable else status)
 
 
 async def custom_scan_generator(
@@ -1636,14 +1657,18 @@ async def crm_digest_generator(
     return digest
 
 
-async def persona_reflect_generator(brain_db, profile_name=None, **kwargs) -> None:
-    """Review recent activity and queue persona-enhancement proposals.
+async def persona_reflect_generator(
+    brain_db, profile_name=None, schedule_id: str | None = None, **kwargs
+) -> str:
+    """Ask the LLM for one persona adjustment and queue it as a proposal.
 
     Routes the reflection prompt through the LLM proxy and posts any
     suggestion as a [DRAFT] persona proposal under the active profile.
-    Only the reply's first non-empty line is used (models often add a
-    justification line). Degrades to a no-op if the proxy is unavailable
-    or the suggestion fails validation.
+    The prompt carries no conversations: none are stored, and ledger and
+    homelab turns must never reach an LLM. Only the reply's first non-empty
+    line is used (models often add a justification line). Nothing is queued
+    when no LLM tier answers or the suggestion fails validation. Returns the
+    outcome and records it on ``schedule_id``'s row when one is given.
     """
 
     if not profile_name:
@@ -1653,21 +1678,35 @@ async def persona_reflect_generator(brain_db, profile_name=None, **kwargs) -> No
             active.name if active else os.environ.get("CLAWRANGE_PROFILE") or "starter"
         )
     prompt = (
-        "From recent operator interactions, suggest at most ONE concrete "
-        "persona adjustment (tone/format/priority). Reply with a single "
-        "imperative sentence, or 'none'."
+        "Suggest at most ONE concrete persona adjustment (tone/format/priority) "
+        "for a personal assistant that answers its operator on Telegram. You "
+        "have not been given any conversation, so do not claim to have seen "
+        "one. Reply with a single imperative sentence, or 'none'."
     )
     reply = await llm_proxy._llm_call(prompt, max_tokens=80)
-    lines = [ln.strip() for ln in (reply or "").splitlines() if ln.strip()]
+    status = _queue_reflection(brain_db, profile_name, reply)
+    if schedule_id:
+        _record_status(brain_db, schedule_id, status)
+    logger.info("persona_reflect: %s", status)
+    return status
+
+
+def _queue_reflection(brain_db, profile_name: str, reply: str | None) -> str:
+    """Propose the reply's suggestion, if any; returns the schedule status."""
+    if not reply:
+        return "error: no LLM tier answered"
+    lines = [ln.strip() for ln in reply.splitlines() if ln.strip()]
     suggestion = lines[0] if lines else ""
     if not suggestion or suggestion.lower().startswith("none"):
-        return
+        return "ok (nothing suggested)"
     try:
         pl.propose(
             brain_db, profile_name, "persona", "Reflection", suggestion, "reflect"
         )
     except ValueError as exc:
         logger.warning("persona_reflect: suggestion skipped: %s", exc)
+        return f"ok (suggestion rejected: {exc})"
+    return "ok (1 proposal queued)"
 
 
 def _hours_since(iso_ts: str | None) -> float:
@@ -1793,12 +1832,11 @@ def _income_review_checklist(profile_name: str | None = None) -> str:
 
 
 def _ledger_config(profile_name: str | None):
-    """The profile's ledger config, or None (no block, or unloadable)."""
-    try:
-        profile = tenant_profile.load_profile(profile_name)
-    except Exception as exc:
-        logger.warning("income_review: profile unavailable for ledger: %s", exc)
-        return None
+    """The profile's ledger config, or None when it has no block.
+
+    Raises when the profile cannot be loaded: that is not "no ledger".
+    """
+    profile = tenant_profile.load_profile(profile_name)
     return ledger_service.LedgerConfig.from_profile(profile)
 
 
@@ -1846,8 +1884,14 @@ async def income_review_generator(
         record(f"skipped: the review queued {oldest[:10] or '?'} is still pending")
         return
 
+    try:
+        cfg = _ledger_config(profile_name)
+    except Exception as exc:
+        # Queueing now would skip the ledger gate and drop its totals.
+        logger.warning("income_review: profile unavailable: %s", exc)
+        record(f"error: profile unavailable, no review queued: {describe(exc)[:160]}")
+        return
     description = f"{INCOME_REVIEW_DESC} — {_income_review_checklist(profile_name)}"
-    cfg = _ledger_config(profile_name)
     if cfg is not None:
         # TR-022: a review with nothing recorded is a nudge, decided here in
         # code, never an LLM draft. The task carries aggregates only.
@@ -2060,6 +2104,9 @@ async def homelab_deals_generator(
 # ─── Homelab watch ───────────────────────────────────────────────────
 
 
+NO_HOMELAB_SOURCE = "skipped: no source configured"
+
+
 def _homelab_config(profile_name: str | None) -> HomelabConfig:
     """The active profile's homelab settings (nothing configured when absent)."""
     return HomelabConfig.from_profile(tenant_profile.load_profile(profile_name))
@@ -2088,11 +2135,12 @@ async def homelab_watch_generator(
 ) -> None:
     """Poll the homelab sources and message Telegram only on a new finding.
 
-    A silent no-op when no source is configured. Source outages and alert
-    delivery failures are recorded in the schedule status.
+    Sends nothing when no source is configured. That, source outages and
+    alert delivery failures are recorded in the schedule status.
     """
     cfg = _homelab_config(profile_name)
     if not cfg.configured:
+        _record_status(brain_db, schedule_id, NO_HOMELAB_SOURCE)
         logger.info("homelab_watch: no source configured, skipping")
         return
     with telegram.alert_source(homelab_service.WATCH_SOURCE):
@@ -2116,10 +2164,11 @@ async def homelab_report_generator(
 ) -> None:
     """Daily homelab digest: a live observation rendered by deterministic code.
 
-    A silent no-op when no source is configured. Nothing here reaches an LLM.
+    Sends nothing when no source is configured. Nothing here reaches an LLM.
     """
     cfg = _homelab_config(profile_name)
     if not cfg.configured:
+        _record_status(brain_db, schedule_id, NO_HOMELAB_SOURCE)
         logger.info("homelab_report: no source configured, skipping")
         return
     obs = await homelab_sources.observe(cfg, datetime.now(UTC))
