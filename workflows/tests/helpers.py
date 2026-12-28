@@ -1,12 +1,32 @@
 """Small helpers shared by several test modules."""
 
 import asyncio
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
 import heartbeat
 import llm_proxy
+
+
+def ticking(read: Callable[[], datetime]) -> Callable[[], datetime]:
+    """``read``, but each reading is later than the one before.
+
+    Real clocks repeat a microsecond and step backwards (WSL does), which
+    made tests that compare two writes fail at random."""
+    last: datetime | None = None
+
+    def now() -> datetime:
+        nonlocal last
+        value = read()
+        if last is not None and value <= last:
+            value = last + timedelta(microseconds=1)
+        last = value
+        return value
+
+    return now
 
 
 def patch_balance(value):

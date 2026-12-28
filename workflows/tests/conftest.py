@@ -4,8 +4,10 @@
 builds nothing on import, so test modules can import it in any order.
 """
 
+import atexit
 import os
 import pathlib
+import shutil
 import socket
 import tempfile
 
@@ -14,6 +16,7 @@ import tempfile
 # Inside the container /data is also where the watchdog's heartbeat stamp
 # lives, so a test run must never overwrite it either.
 _tmpdir = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _tmpdir, ignore_errors=True)
 os.environ["BRAIN_DB_PATH"] = os.path.join(_tmpdir, "test_brain.db")
 os.environ.setdefault(
     "HEARTBEAT_SEEN_PATH", os.path.join(_tmpdir, "heartbeat_seen.json")
@@ -55,8 +58,6 @@ def _brain_template(tmp_path_factory):
 @pytest.fixture()
 def brain_db(_brain_template, tmp_path):
     """A migrated brain of this test's own, removed after the test."""
-    import shutil
-
     from app import open_brain
 
     path = tmp_path / "_fixture_brain.db"
@@ -97,7 +98,8 @@ def db(tmp_path):
 
     bare = BrainDB(str(tmp_path / "bare.db"))
     bare.init_db()
-    return bare
+    yield bare
+    bare._conn.close()
 
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver", ""}
@@ -118,6 +120,15 @@ def _block_external_network(monkeypatch):
     the DNS lookup runs in a worker thread that wait_for can't cancel.
     Failing the lookup instantly keeps every such path fast and offline."""
     monkeypatch.setattr(socket, "getaddrinfo", _offline_getaddrinfo)
+
+
+@pytest.fixture(autouse=True)
+def _ticking_clock(monkeypatch):
+    """Every stamp the stores write is later than the one before it."""
+    import clock
+    from tests.helpers import ticking
+
+    monkeypatch.setattr(clock, "utcnow", ticking(clock.utcnow))
 
 
 @pytest.fixture(autouse=True)
