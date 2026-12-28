@@ -821,6 +821,12 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
     content = message.get("content") or ""
     tool_calls = message.get("tool_calls") or []
     tier = data.get("_clawrange_tier", "")
+    if tool_calls:
+        finish_reason = "tool_calls"
+    elif first_choice.get("finish_reason") == "length":
+        finish_reason = "length"  # cut off at max_tokens: not a finished reply
+    else:
+        finish_reason = "stop"
 
     def _make_chunk(delta: dict, finish_reason: str | None = None) -> str:
         chunk = {
@@ -847,7 +853,7 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
                 {"tool_calls": [{"index": i, **tc} for i, tc in enumerate(tool_calls)]}
             )
         # Final chunk
-        yield _make_chunk({}, finish_reason="tool_calls" if tool_calls else "stop")
+        yield _make_chunk({}, finish_reason=finish_reason)
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(

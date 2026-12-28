@@ -217,3 +217,25 @@ async def test_a_huge_reset_header_on_the_preferred_tier_still_races(monkeypatch
         },
     )
     assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
+
+
+# ─── finish_reason ───────────────────────────────────────────────────
+
+
+def _last_finish(choice: dict) -> str:
+    resp = llm_proxy._wrap_json_as_sse(JSONResponse({"id": "1", "choices": [choice]}))
+
+    async def collect() -> list[str]:
+        return [str(c) async for c in resp.body_iterator]
+
+    last = asyncio.run(collect())[-2]
+    return json.loads(last.removeprefix("data: "))["choices"][0]["finish_reason"]
+
+
+@pytest.mark.parametrize(
+    ("upstream", "sent"),
+    [("length", "length"), ("stop", "stop"), (None, "stop"), ("tool_calls", "stop")],
+)
+def test_a_cut_off_reply_is_not_streamed_as_finished(upstream, sent):
+    msg = {"role": "assistant", "content": "cut"}
+    assert _last_finish({"message": msg, "finish_reason": upstream}) == sent
