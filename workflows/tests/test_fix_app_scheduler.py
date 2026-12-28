@@ -15,7 +15,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from apscheduler.events import EVENT_JOB_ERROR, JobExecutionEvent
+from apscheduler.events import (
+    EVENT_JOB_ERROR,
+    EVENT_JOB_EXECUTED,
+    JobExecutionEvent,
+)
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
@@ -24,6 +28,7 @@ from fastapi.testclient import TestClient
 
 import app as app_module
 import auth
+import digest
 import generators
 import llm_proxy
 import scheduler as sch
@@ -172,6 +177,50 @@ class TestJobErrorListener:
         db.upsert_schedule("s2", "S", "morning_scan", "0 9 * * *")
         sch._job_error_listener(db)(self._event("catchup_s2", RuntimeError("x")))
         assert sch.status_kind(db.get_schedule("s2")["last_status"]) == "error"
+
+    def _ran(self, job_id):
+        return JobExecutionEvent(EVENT_JOB_EXECUTED, job_id, "default", None)
+
+    def test_a_crashing_maintenance_job_shows_until_it_runs_again(
+        self, db, fresh_state, client
+    ):
+        """It has no schedule row, so nothing else would show the crash."""
+        fresh_state["status"] = "running"
+        listener = sch._job_error_listener(db)
+        listener(self._event("maintenance_alert_catch_up", RuntimeError("boom")))
+        state = sch.scheduler_state()
+        assert state["status"] == "degraded"
+        assert "boom" in state["failing_jobs"]["maintenance_alert_catch_up"]
+        public = client.get("/healthz").json()
+        assert "scheduler" in public["problems"]
+        listener(self._ran("maintenance_prune_alerts"))
+        assert sch.scheduler_state()["failing_jobs"]
+        listener(self._ran("maintenance_alert_catch_up"))
+        assert sch.scheduler_state()["status"] == "running"
+
+    def test_a_crashing_maintenance_job_is_told_once_a_day(self, db, fresh_state):
+        listener = sch._job_error_listener(db)
+        crash = self._event(
+            "maintenance_alert_catch_up",
+            RuntimeError("GET https://x.example/a?token=secret failed"),
+        )
+        for _ in range(3):
+            listener(crash)
+        listener(self._ran("maintenance_alert_catch_up"))
+        listener(crash)
+        lines = digest._digest_state["lines"]
+        assert len(lines) == 1 and "alert_catch_up" in lines[0]
+        assert "secret" not in lines[0]
+        listener(self._event("maintenance_embed_backfill", ValueError("x")))
+        assert len(digest._digest_state["lines"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_the_listener_hears_a_job_succeed_again(self, db, fresh_state):
+        s = sch.init_scheduler(db)
+        try:
+            assert any(mask & EVENT_JOB_EXECUTED for _cb, mask in s._listeners)
+        finally:
+            s.shutdown(wait=False)
 
     def test_redacts_urls(self, db):
         db.upsert_schedule("s3", "S", "morning_scan", "0 9 * * *")

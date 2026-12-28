@@ -12,11 +12,15 @@ import json
 import logging
 import os
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from apscheduler.events import EVENT_JOB_ERROR, JobExecutionEvent
+from apscheduler.events import (
+    EVENT_JOB_ERROR,
+    EVENT_JOB_EXECUTED,
+    JobExecutionEvent,
+)
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -27,6 +31,7 @@ import digest
 import telegram
 import tenant_profile
 import watchdog
+from clock import utcnow
 from errors import describe
 from generators import GENERATORS, _redact_urls
 from watchdog import register as register_watchdog
@@ -53,17 +58,34 @@ def status_kind(text: str | None) -> StatusKind:
 
 
 def _new_state() -> dict[str, Any]:
-    return {"status": "not_started", "errors": [], "timezone": None}
+    return {
+        "status": "not_started",
+        "errors": [],
+        "timezone": None,
+        "failing_jobs": {},
+    }
 
 
-# Startup outcome of init_scheduler, read by /healthz and the lifespan alert.
+# Startup outcome of init_scheduler, and the maintenance jobs whose last run
+# crashed. Read by /healthz and the lifespan alert.
 _STATE: dict[str, Any] = _new_state()
 
 
 def scheduler_state() -> dict[str, Any]:
     """``status`` is not_started, running, degraded (running with startup
-    errors) or failed (not running); ``errors`` lists what went wrong."""
-    return {**_STATE, "errors": list(_STATE["errors"])}
+    errors or a crashing maintenance job) or failed (not running). ``errors``
+    lists what went wrong at startup, ``failing_jobs`` maps each maintenance
+    job whose last run crashed to its error."""
+    failing = dict(_STATE.get("failing_jobs", {}))
+    status = _STATE["status"]
+    if failing and status == "running":
+        status = "degraded"
+    return {
+        **_STATE,
+        "status": status,
+        "errors": list(_STATE["errors"]),
+        "failing_jobs": failing,
+    }
 
 
 def _startup_error(what: str, exc: BaseException | str) -> None:
@@ -248,15 +270,43 @@ def register_maintenance(scheduler, brain_db) -> None:
     )
 
 
+MAINTENANCE_PREFIX = "maintenance_"
+
+
 def _job_error_listener(brain_db):
-    """EVENT_JOB_ERROR handler: a crashed tenant job records ``error: ...``
-    on its schedule row, so /sched and the dashboard show the failure, and
-    buffers one digest line so the operator hears about it on Telegram."""
+    """Handler for EVENT_JOB_ERROR and EVENT_JOB_EXECUTED.
+
+    A crashed tenant job records ``error: ...`` on its schedule row, so /sched
+    and the dashboard show the failure, and buffers one digest line so the
+    operator hears about it on Telegram. A maintenance job has no row: it
+    counts as failing (see ``scheduler_state``) until it next succeeds, and
+    gets at most one digest line a day.
+    """
+    told: dict[str, date] = {}
+
+    def maintenance_crashed(job_id: str, exc: BaseException | None) -> None:
+        error = _redact_urls(f"{type(exc).__name__}: {exc}")[:300]
+        _STATE.setdefault("failing_jobs", {})[job_id] = error
+        today = utcnow().date()
+        if told.get(job_id) == today:
+            return
+        name = job_id.removeprefix(MAINTENANCE_PREFIX)
+        try:
+            digest._digest_record(f"Maintenance job {name} crashed: {error}")
+            told[job_id] = today
+        except Exception as digest_exc:
+            logger.warning("could not buffer crash of %s: %s", job_id, digest_exc)
 
     def listener(event: JobExecutionEvent) -> None:
         job_id = event.job_id or ""
+        if event.code == EVENT_JOB_EXECUTED:
+            _STATE.get("failing_jobs", {}).pop(job_id, None)
+            return
         exc = event.exception
         logger.error("scheduled job %s crashed: %r", job_id, exc)
+        if job_id.startswith(MAINTENANCE_PREFIX):
+            maintenance_crashed(job_id, exc)
+            return
         for prefix in ("marketing_", "catchup_"):
             if job_id.startswith(prefix):
                 schedule_id = job_id[len(prefix) :]
@@ -311,7 +361,9 @@ def init_scheduler(brain_db) -> AsyncIOScheduler | None:
             timezone=tz_name,
             job_defaults={"misfire_grace_time": 300, "coalesce": True},
         )
-        scheduler.add_listener(_job_error_listener(brain_db), EVENT_JOB_ERROR)
+        scheduler.add_listener(
+            _job_error_listener(brain_db), EVENT_JOB_ERROR | EVENT_JOB_EXECUTED
+        )
     except Exception as exc:
         _startup_error("create", exc)
         _STATE["status"] = "failed"
