@@ -2107,24 +2107,14 @@ def _preferred_first(tiers: list[dict]) -> list[dict]:
     return sorted(tiers, key=lambda t: not t.get("preferred"))
 
 
-async def _handle_non_streaming(
-    body: dict,
-    forced_tier: str | None = None,
-    _attempt: int = 0,
-    status_msg_id: int | None = None,
-) -> JSONResponse:
-    """Handle non-streaming requests: preferred tier first, then a race.
+async def _available_tiers(
+    forced_tier: str | None,
+) -> tuple[list[dict], dict[str, str]]:
+    """The tiers this request may call, and why each other one is skipped.
 
-    A preferred tier (the Claude subscription) that is available answers
-    alone, so its quota is spent only on replies it actually serves. If it
-    fails (usage limit, busy, error), the remaining free tiers race: they
-    are dispatched together and the first success wins, so their timeouts
-    do not compound. A usage limit trips the preferred tier's breaker at
-    once, so while it lasts requests go straight to the race.
+    A tier with no key, no URL or no OpenRouter credit is left out silently.
     """
-    # Determine which tiers are available right now
     available: list[dict] = []
-    # Why a tier is not answering: skipped here or failed in the race.
     failures: dict[str, str] = {}
     for tier in CONFIG["tiers"]:
         tier_name = tier["name"]
@@ -2164,35 +2154,29 @@ async def _handle_non_streaming(
             failures[tier_name] = "breaker open after repeated failures"
             continue
         available.append(tier)
+    return available, failures
 
-    if not available:
-        print(f"[PROXY] no tiers available: {failures}", flush=True)
-        return _synthetic_response(
-            "I'm temporarily on pause — no LLM tiers are available right now"
-            + (f" ({_failure_summary(failures)})" if failures else "")
-            + ". Try again later."
-        )
 
-    rate_limit_resets: list[tuple[str, int | None]] = []
-    tried: list[str] = []
-    for tier in [t for t in available if t.get("preferred")]:
-        available.remove(tier)
-        tried.append(tier["name"])
-        response, rl_info = await _try_single_tier(tier, body, status_msg_id, failures)
-        if response is not None:
-            await _notify_tier_change(tier["name"])
-            return response
-        if rl_info is not None:
-            rate_limit_resets.append(rl_info)
-        print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
+# (tier name, seconds until its rate limit resets, None when unknown)
+RateLimits = list[tuple[str, int | None]]
 
-    # Race the remaining tiers concurrently — first success wins
+
+async def _race_tiers(
+    tiers: list[dict],
+    body: dict,
+    status_msg_id: int | None,
+    failures: dict[str, str],
+    resets: RateLimits,
+) -> JSONResponse | None:
+    """Call every tier at once; the first good reply wins, the rest are
+    cancelled. None when none answered: ``failures`` and ``resets`` then hold
+    each tier's reason and rate limit."""
     tasks = {
         asyncio.create_task(
             _try_single_tier(tier, body, status_msg_id, failures),
             name=f"tier:{tier['name']}",
         ): tier["name"]
-        for tier in available
+        for tier in tiers
     }
     if tasks:
         print(f"[PROXY] racing {len(tasks)} tiers: {list(tasks.values())}", flush=True)
@@ -2215,47 +2199,50 @@ async def _handle_non_streaming(
                     await _notify_tier_change(winner)
                     return response
                 if rl_info is not None:
-                    rate_limit_resets.append(rl_info)
+                    resets.append(rl_info)
     finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
+    return None
 
-    # All tiers failed — auto-retry if a short reset window exists
-    if _attempt == 0 and rate_limit_resets:
-        known = [secs for _, secs in rate_limit_resets if secs is not None]
-        if known:
-            wait = max(min(known), 2)  # at least 2s to avoid hammering
-            if wait <= MAX_AUTO_RETRY_WAIT:
-                print(f"[PROXY] auto-retrying in {wait}s", flush=True)
-                _background_notify(
-                    "auto-retry",
-                    f"All tiers rate-limited — auto-retrying in {wait}s",
-                )
-                if status_msg_id:
-                    _spawn_background(
-                        telegram.edit_status(
-                            status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
-                        )
-                    )
-                await asyncio.sleep(wait)
-                # Only tiers whose reset window has elapsed by now; a tier
-                # with a longer (or unknown) reset stays tripped.
-                for name, secs in rate_limit_resets:
-                    if secs is not None and secs <= wait:
-                        _circuit_state.pop(name, None)
-                return await _handle_non_streaming(
-                    body,
-                    forced_tier,
-                    _attempt=1,
-                    status_msg_id=status_msg_id,
-                )
 
-    print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
-    raced = {name: failures.get(name, "failed") for name in [*tried, *tasks.values()]}
+def _retry_wait(resets: RateLimits) -> int | None:
+    """Seconds to wait for the soonest known reset, None if not worth it."""
+    known = [secs for _, secs in resets if secs is not None]
+    if not known:
+        return None
+    wait = max(min(known), 2)  # at least 2s to avoid hammering
+    return wait if wait <= MAX_AUTO_RETRY_WAIT else None
+
+
+async def _wait_for_reset(
+    wait: int, resets: RateLimits, status_msg_id: int | None
+) -> None:
+    """Hold the request until the soonest reset, then reopen those tiers."""
+    print(f"[PROXY] auto-retrying in {wait}s", flush=True)
+    _background_notify(
+        "auto-retry", f"All tiers rate-limited — auto-retrying in {wait}s"
+    )
+    if status_msg_id:
+        _spawn_background(
+            telegram.edit_status(
+                status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
+            )
+        )
+    await asyncio.sleep(wait)
+    # Only tiers whose reset window has elapsed by now; a tier with a longer
+    # (or unknown) reset stays tripped.
+    for name, secs in resets:
+        if secs is not None and secs <= wait:
+            _circuit_state.pop(name, None)
+
+
+def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
+    """What the user reads when every tier called has failed."""
     retry = (
         "Try again later."
-        if forced_tier
+        if forced
         else "Send !paid or !claude to use the paid tier, or try again later."
     )
     if all(why.startswith("rate-limited") for why in raced.values()):
@@ -2266,6 +2253,58 @@ async def _handle_non_streaming(
     return _synthetic_response(
         f"I'm temporarily on pause — no tier answered ({_failure_summary(raced)}). "
         f"{retry}"
+    )
+
+
+async def _handle_non_streaming(
+    body: dict,
+    forced_tier: str | None = None,
+    _attempt: int = 0,
+    status_msg_id: int | None = None,
+) -> JSONResponse:
+    """Handle non-streaming requests: preferred tier first, then a race.
+
+    A preferred tier (the Claude subscription) that is available answers
+    alone, so its quota is spent only on replies it actually serves. If it
+    fails (usage limit, busy, error), the remaining free tiers race: they
+    are dispatched together and the first success wins, so their timeouts
+    do not compound. A usage limit trips the preferred tier's breaker at
+    once, so while it lasts requests go straight to the race.
+    """
+    available, failures = await _available_tiers(forced_tier)
+    if not available:
+        print(f"[PROXY] no tiers available: {failures}", flush=True)
+        return _synthetic_response(
+            "I'm temporarily on pause — no LLM tiers are available right now"
+            + (f" ({_failure_summary(failures)})" if failures else "")
+            + ". Try again later."
+        )
+
+    called = [t["name"] for t in _preferred_first(available)]
+    resets: RateLimits = []
+    for tier in [t for t in available if t.get("preferred")]:
+        available.remove(tier)
+        response, rl_info = await _try_single_tier(tier, body, status_msg_id, failures)
+        if response is not None:
+            await _notify_tier_change(tier["name"])
+            return response
+        if rl_info is not None:
+            resets.append(rl_info)
+        print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
+
+    winner = await _race_tiers(available, body, status_msg_id, failures, resets)
+    if winner is not None:
+        return winner
+
+    if _attempt == 0 and (wait := _retry_wait(resets)) is not None:
+        await _wait_for_reset(wait, resets, status_msg_id)
+        return await _handle_non_streaming(
+            body, forced_tier, _attempt=1, status_msg_id=status_msg_id
+        )
+
+    print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
+    return _no_answer_reply(
+        {name: failures.get(name, "failed") for name in called}, bool(forced_tier)
     )
 
 
