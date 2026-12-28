@@ -571,11 +571,13 @@ def _get_rate_limit_detail(resp: httpx.Response) -> str:
 
 # ─── Response Sanitization ────────────────────────────────────────
 
-# Tool keywords the model commonly hallucinates
-_TOOL_KEYWORDS = (
-    r"exec|web_search|web_fetch|cron|write|read|edit|search|browse|"
-    r"tool_call|function_call|subagents?|web_browse"
+# Tool keywords the model commonly hallucinates. The second group are also
+# ordinary words (and <search> is an HTML element), so prose may hold them.
+_TOOL_ONLY_WORDS = (
+    r"exec|web_search|web_fetch|web_browse|tool_call|function_call|subagents?"
 )
+_ORDINARY_TOOL_WORDS = r"cron|write|read|edit|search|browse"
+_TOOL_KEYWORDS = rf"{_TOOL_ONLY_WORDS}|{_ORDINARY_TOOL_WORDS}"
 
 # Closed blocks: [[keyword ... ]] or [[keyword ... [/keyword]]
 _CLOSED_TOOL_BLOCK = re.compile(
@@ -605,25 +607,32 @@ _INNER_TAG = re.compile(
 _XML_TOOL_TAG_NAMES = (
     r"exec|tool_call|function_call|search|browse|cron|write|read|subagents?"
 )
+# A tag right after a backtick is being quoted, not called.
+_NOT_QUOTED = rf"(?!(?<=`)<(?:{_ORDINARY_TOOL_WORDS})\b)"
 _XML_TOOL_TAG = re.compile(
-    rf"<(?P<n1>{_XML_TOOL_TAG_NAMES}):(?P<sx>\w+)\b[^>]*>"
+    rf"{_NOT_QUOTED}<(?P<n1>{_XML_TOOL_TAG_NAMES}):(?P<sx>\w+)\b[^>]*>"
     r"[\s\S]*?"
     r"</(?P=n1):(?P=sx)>"
     r"|"
-    rf"<(?P<n2>{_XML_TOOL_TAG_NAMES})\b[^>]*>"
+    rf"{_NOT_QUOTED}<(?P<n2>{_XML_TOOL_TAG_NAMES})\b[^>]*>"
     r"[\s\S]*?"
     r"</(?P=n2)>",
     re.IGNORECASE,
 )
 # Self-closing XML tags: <exec command="..."/> and <tool_call:paste .../> variants
 _XML_SELF_CLOSING = re.compile(
-    r"<(?:exec|tool_call|function_call|search|browse|cron|write|read|subagents?)"
-    r"(?::\w+)?\b[^/]*/\s*>",
+    rf"{_NOT_QUOTED}<(?:{_XML_TOOL_TAG_NAMES})(?::\w+)?\b[^/<]*/\s*>",
     re.IGNORECASE,
 )
-# Unclosed XML tool tags: <exec ...> or <exec ... (runs to end of string)
+# Unclosed XML tool tags: <exec ...> or <exec ... (runs to end of string).
+# An ordinary word is cut only when it looks like a call: an attribute
+# follows, content sits right against the ">", or the text ends there.
+# "the <search> element" and "a <search element" are prose.
 _XML_UNCLOSED_TAG = re.compile(
-    rf"<(?:{_TOOL_KEYWORDS})\b[\s\S]*$",
+    rf"(?:<(?:{_TOOL_ONLY_WORDS})\b"
+    rf"|{_NOT_QUOTED}<(?:{_ORDINARY_TOOL_WORDS})\b(?::\w+)?"
+    r"(?=\s+[\w-]+\s*=|\s*>(?![ \t,.;:)])|\s*$))"
+    r"[\s\S]*$",
     re.IGNORECASE,
 )
 # Hallucinated metadata tags: <session_status>...</session_status>,
@@ -650,11 +659,23 @@ def _sanitize_response(text: str) -> str:
     return cleaned.strip()
 
 
+# Text that needs no spaces: URLs, and the scripts written without them
+# (Thai, Lao, Tibetan, Burmese, Khmer, Japanese and Chinese, with their
+# punctuation and full-width forms).
+_SPACELESS_TEXT = re.compile(
+    r"https?://\S+"
+    r"|[\u0e00-\u0fff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u9fff"
+    r"\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]+"
+)
+
+
 def _is_garbled(text: str) -> bool:
     """Detect responses with missing spaces (common GLM tokenization issue).
 
-    Normal English has ~15-20% spaces. Below 5% on a 50+ char response is garbled.
+    Normal English has ~15-20% spaces. Below 5% on a 50+ char response is
+    garbled. Each run that needs no spaces counts as one space.
     """
+    text = _SPACELESS_TEXT.sub(" ", text)
     if len(text) < 50:
         return False
     return text.count(" ") / len(text) < 0.05

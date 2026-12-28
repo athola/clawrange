@@ -239,3 +239,61 @@ def _last_finish(choice: dict) -> str:
 def test_a_cut_off_reply_is_not_streamed_as_finished(upstream, sent):
     msg = {"role": "assistant", "content": "cut"}
     assert _last_finish({"message": msg, "finish_reason": upstream}) == sent
+
+
+# ─── The sanitizer and the garbled check ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Use the <search element in HTML. It is new. More text",
+        "HTML has a `<search>` element for this. Wrap the form in it.",
+        "Put the form in `<search>` and close it with `</search>`. Done.",
+        "The <search> element is a landmark. It needs no role.",
+        "Use <search for this. Break lines with <br/> as before.",
+        "Pick a value <read the docs> or ask.",
+    ],
+)
+def test_prose_about_a_tag_is_kept(text):
+    assert llm_proxy._sanitize_response(text) == text
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        '<search query="weather">',
+        '<search\n  query="weather">\nresults',
+        "<search>weather in Paris",
+        "<search>\nweather in Paris",
+        "<search>weather in Paris</search>",
+        '<search query="weather"/>',
+        "<web_search weather in Paris",
+        "<exec ls -la",
+        "<read",
+    ],
+)
+def test_an_invented_tool_call_is_still_cut(call):
+    assert llm_proxy._sanitize_response(f"Checking.\n{call}") == "Checking."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "これは日本語の長い返答です。東京の天気は晴れで、気温は二十度くらいになる"
+        "見込みです。傘は必要ありませんが、夜は冷えるので上着を持って出かけてください。",
+        "Python3.12でFastAPIとSQLiteを使ってOpenRouterにHTTPSで接続し、結果をJSONで"
+        "保存してTelegramに送信します。設定はdocker-compose.ymlにあります。",
+        "กรุงเทพมหานครวันนี้อากาศร้อนมากและมีฝนตกในช่วงบ่ายควรพกร่มติดตัวไปด้วยเสมอนะครับ",
+        "https://example.com/" + "a" * 90,
+        "Here: https://example.com/" + "a/b" * 60,
+    ],
+    ids=["japanese", "japanese with ascii words", "thai", "url", "label and url"],
+)
+def test_text_that_needs_no_spaces_is_not_garbled(text):
+    assert llm_proxy._is_garbled(text) is False
+
+
+def test_run_together_english_with_a_url_is_still_garbled():
+    text = "Idon'tseeanyactiveresearchsub-agentsrunningrightnow.Letmecheckthat: "
+    assert llm_proxy._is_garbled(text + "https://example.com/a") is True
