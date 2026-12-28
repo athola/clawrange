@@ -163,17 +163,22 @@ persona-export: ## Export approved persona learnings to learned.yaml (PROFILE=<n
 # NAME, FORCE and ALL count only when typed on the make command line. Make
 # also imports shell variables, WSL exports NAME=<hostname>, and a stray
 # FORCE or ALL would skip the secret check or revoke everything.
-cli = $(if $(filter command,$(origin $(1))),$($(1)))
+# They travel as shell variables too, like P above.
+cli = $(if $(filter command,$(origin $(1))),$(value $(1)))
+unexport NAME FORCE ALL
+export GRANT_NAME := $(call cli,NAME)
+export GRANT_FORCE := $(call cli,FORCE)
+export GRANT_ALL := $(call cli,ALL)
 
 grant: ## Let OpenClaw read one file, read-only (P=<path> [NAME=<name>] [FORCE=1])
 	@test -n "$$GRANT_PATH" || { echo "usage: make grant P=<path>"; exit 1; }
-	@NAME="$(call cli,NAME)" FORCE="$(call cli,FORCE)" ./scripts/grant.sh grant "$$GRANT_PATH"
+	@NAME="$$GRANT_NAME" FORCE="$$GRANT_FORCE" ./scripts/grant.sh grant "$$GRANT_PATH"
 
 grants: ## List the files OpenClaw may read
 	@./scripts/grant.sh list
 
 revoke: ## Remove a granted file (NAME=<name>, or ALL=1)
-	@ALL="$(call cli,ALL)" ./scripts/grant.sh revoke "$(call cli,NAME)"
+	@ALL="$$GRANT_ALL" ./scripts/grant.sh revoke "$$GRANT_NAME"
 
 # PROFILE is passed as argv, never interpolated into the Python source.
 # Renders brain approvals plus learned.yaml (overlay only, with a warning,

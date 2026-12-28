@@ -72,6 +72,16 @@ def test_make_hands_over_the_text_it_was_given(make, target, var, source, value)
     assert not (work / "PWNED").exists()
 
 
+@pytest.mark.parametrize("value", HOSTILE)
+def test_make_revoke_never_runs_text_in_the_name(make, value):
+    run, work = make
+    _, argv = run("revoke", f"NAME={value}")
+    assert f"[{value}]" in argv
+    assert not (work / "PWNED").exists()
+    run("grant", "P=a.md", f"NAME={value}")
+    assert not (work / "PWNED").exists()
+
+
 @pytest.mark.parametrize("value", [*HOSTILE, "a/../b", "x&y"])
 @pytest.mark.parametrize("target", ["persona", "profile", "persona-export"])
 def test_make_refuses_a_profile_that_is_not_a_name(make, target, value):

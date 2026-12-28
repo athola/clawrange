@@ -48,28 +48,9 @@ def test_target_loads_env_before_running(target, args):
 STRAY = {"NAME": "stray-host", "FORCE": "1", "ALL": "1"}
 
 
-@pytest.mark.parametrize("target", ["grant", "revoke"])
-def test_grant_targets_ignore_shell_variables(target):
-    out = subprocess.run(
-        ["make", "-n", "-C", ROOT, target, "P=notes.md"],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**os.environ, **STRAY},
-    ).stdout
-    assert "stray-host" not in out
-    assert 'FORCE="1"' not in out and 'ALL="1"' not in out
-
-
-def test_grant_targets_take_command_line_values():
-    out = _dry_run("grant", ["P=notes.md", "NAME=n.md", "FORCE=1"])
-    assert 'NAME="n.md"' in out and 'FORCE="1"' in out
-    assert 'ALL="1"' in _dry_run("revoke", ["ALL=1"])
-
-
-def test_stray_variables_never_reach_grant_sh(tmp_path):
-    """End to end: make passes its environment on, so the recipe must
-    override a stray FORCE or ALL, not merely leave it unset."""
+@pytest.fixture
+def grants(tmp_path):
+    """Run real grant targets against a throwaway home and grants folder."""
     home = tmp_path / "home"
     home.mkdir()
     (home / "api-token.txt").write_text("secret")
@@ -88,11 +69,31 @@ def test_stray_variables_never_reach_grant_sh(tmp_path):
             env={**env, **extra},
         )
 
+    return make, home, tmp_path / "grants"
+
+
+def test_grant_targets_take_command_line_values(grants):
+    make, home, folder = grants
+    secret = f"P={home / 'api-token.txt'}"
+    assert make("grant", secret, "NAME=n.md").returncode != 0
+    assert make("grant", secret, "NAME=n.md", "FORCE=1").returncode == 0
+    assert (folder / "n.md").is_file()
+    assert make("grant", f"P={home / 'a.md'}").returncode == 0
+    assert make("revoke", "NAME=n.md").returncode == 0
+    assert not (folder / "n.md").exists() and (folder / "a.md").is_file()
+    assert make("revoke", "ALL=1").returncode == 0
+    assert not (folder / "a.md").exists()
+
+
+def test_stray_variables_never_reach_grant_sh(grants):
+    """Make passes its environment on, so the recipe must override a stray
+    FORCE or ALL, not merely leave it unset."""
+    make, home, folder = grants
     assert make("grant", f"P={home / 'a.md'}", **STRAY).returncode == 0
-    assert (tmp_path / "grants" / "a.md").is_file()
+    assert (folder / "a.md").is_file()
     assert make("grant", f"P={home / 'api-token.txt'}", **STRAY).returncode != 0
     assert make("revoke", **STRAY).returncode != 0
-    assert (tmp_path / "grants" / "a.md").is_file()
+    assert (folder / "a.md").is_file()
 
 
 def test_persona_comment_sits_above_its_target():

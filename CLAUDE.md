@@ -253,6 +253,7 @@ make arb-test         # all flasharb tests (fork tests skip without MAINNET_RPC_
 
 # Python quality — uv-managed (ruff + mypy + pytest via pyproject.toml/uv.lock)
 make lint             # ShellCheck + ruff + mypy (mirrors the pre-commit gate)
+make compose-check    # validate every compose file (pre-commit and CI run it)
 make format           # check YAML/JSON + ruff format (no writes)
 make format-fix       # apply ruff formatting + safe auto-fixes
 make typecheck        # uv run mypy workflows scripts tests

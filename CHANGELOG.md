@@ -298,8 +298,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Security
 
-- `make` targets no longer let the shell run text from `P`, `TOPIC` or
-  `PROFILE`; `make setup` creates `.env` readable by you only;
+- `make` targets no longer let the shell run text from `P`, `NAME`,
+  `TOPIC` or `PROFILE`; `make setup` creates `.env` readable by you only;
   `make grant` refuses more kinds of secret file; CI jobs only read the
   repository; `.env.example` is scanned for secrets; and the connector's
   no-auth development mode serves this machine only.
