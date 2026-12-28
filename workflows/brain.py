@@ -8,10 +8,13 @@ MUST be defined before the catch-all {slug:path} routes, otherwise
 Starlette's path converter will greedily consume the sub-path segment.
 """
 
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+import brain_db
 import embeddings
 from brain_db import BrainDB, LinkType, PageType, clamp_limit
 
@@ -37,6 +40,10 @@ class LinkCreate(BaseModel):
 
 class TagsUpdate(BaseModel):
     tags: list[str]
+
+
+# SQLite reads a negative LIMIT as "no limit".
+Limit = Annotated[int, Query(ge=1)]
 
 
 # ─── Router Factory ───────────────────────────────────────────────
@@ -104,7 +111,7 @@ def create_brain_router(db: BrainDB) -> APIRouter:
 
     # Page listing (no slug conflict — matches before {slug:path})
     @router.get("/pages")
-    def list_pages(page_type: PageType | None = None, limit: int = 50):
+    def list_pages(page_type: PageType | None = None, limit: Limit = 50):
         # Typed as the enum so an unknown ?page_type= is a 422, not a 500.
         pages = db.list_pages(page_type, limit)
         return {"pages": pages, "total": len(pages)}
@@ -128,7 +135,7 @@ def create_brain_router(db: BrainDB) -> APIRouter:
         return db.append_timeline(slug, body.content, body.source)
 
     @router.get("/pages/{slug:path}/timeline")
-    def get_timeline(slug: str, limit: int = 50):
+    def get_timeline(slug: str, limit: Limit = 50):
         if not db.get_page(slug):
             raise HTTPException(404, "Page not found")
         entries = db.get_timeline(slug, limit)
@@ -209,7 +216,14 @@ def create_brain_router(db: BrainDB) -> APIRouter:
             except ValueError:
                 raise HTTPException(400, f"Invalid link_type: {link_type}")
         nodes = db.traverse_graph(slug, depth=depth, link_type=lt)
-        return {"root": slug, "depth": depth, "nodes": nodes, "total": len(nodes)}
+        return {
+            "root": slug,
+            "depth": depth,
+            "nodes": nodes,
+            "total": len(nodes),
+            # At the cap there may be more pages than these.
+            "truncated": len(nodes) >= brain_db.MAX_GRAPH_NODES,
+        }
 
     # ─── Catch-all slug routes LAST ──────────────────────────────
 

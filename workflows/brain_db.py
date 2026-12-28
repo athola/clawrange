@@ -152,6 +152,7 @@ def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> lis
 
 
 MAX_SEARCH_LIMIT = 100
+MAX_GRAPH_NODES = 500  # pages one graph search returns
 
 # Chunks the embedding provider refused (per model table), so the backfill
 # stops re-sending them. A rewritten chunk gets a new id and is tried again;
@@ -623,11 +624,17 @@ class BrainDB:
         chash = _content_hash(title, compiled)
 
         existing = self._conn.execute(
-            "SELECT content_hash FROM pages WHERE slug = ?", (slug,)
+            "SELECT content_hash, page_type FROM pages WHERE slug = ?", (slug,)
         ).fetchone()
 
         if existing and existing["content_hash"] == chash:
-            # Idempotent: same content, no update needed
+            # Same text: no new version or chunks, only a changed type is saved.
+            if existing["page_type"] != pt:
+                self._conn.execute(
+                    "UPDATE pages SET page_type=?, updated_at=? WHERE slug=?",
+                    (pt, now, slug),
+                )
+                self._conn.commit()
             page = self._conn.execute(
                 "SELECT * FROM pages WHERE slug = ?", (slug,)
             ).fetchone()
@@ -653,10 +660,10 @@ class BrainDB:
             (slug, compiled, chash, now),
         )
 
-        self._conn.commit()
-
-        # Auto-chunk page content for embedding pipeline
+        # Chunks for the embedding pipeline, in the same transaction: a page
+        # saved without them is skipped as unchanged when it is saved again.
         self._rechunk_page(slug)
+        self._conn.commit()
 
         page = self._conn.execute(
             "SELECT * FROM pages WHERE slug = ?", (slug,)
@@ -704,7 +711,7 @@ class BrainDB:
     # ─── Content Chunks ─────────────────────────────────────────
 
     def _rechunk_page(self, slug: str) -> list[dict[str, Any]]:
-        """Re-chunk a page's content. Called automatically on upsert.
+        """Re-chunk a page's content. Called on upsert, which commits.
 
         Idempotent: uses content_hash to skip unchanged chunks.
         """
@@ -723,7 +730,6 @@ class BrainDB:
             self._conn.execute(
                 "DELETE FROM content_chunks WHERE page_slug = ?", (slug,)
             )
-            self._conn.commit()
             return []
 
         now = utcnow_iso()
@@ -762,7 +768,6 @@ class BrainDB:
             "DELETE FROM content_chunks WHERE page_slug = ? AND chunk_index >= ?",
             (slug, len(chunks)),
         )
-        self._conn.commit()
         return result
 
     def get_chunks(self, slug: str) -> list[dict[str, Any]]:
@@ -992,6 +997,10 @@ class BrainDB:
         except sqlite3.OperationalError as exc:
             # Escaping above should make this unreachable; a query FTS5 still
             # refuses has no keyword matches rather than being a server error.
+            # A missing index, a locked database or a disk error is not "no
+            # matches", so it is raised.
+            if not str(exc).startswith("fts5: syntax error"):
+                raise
             logging.getLogger("clawrange.brain").warning(
                 "FTS5 rejected query %r: %s", query[:200], exc
             )
@@ -1087,24 +1096,19 @@ class BrainDB:
     ) -> dict[str, Any]:
         now = utcnow_iso()
         lt = link_type.value if isinstance(link_type, LinkType) else link_type
-        try:
-            cursor = self._conn.execute(
-                "INSERT INTO links (from_slug, to_slug, link_type, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (from_slug, to_slug, lt, now),
-            )
-            self._conn.commit()
-            row = self._conn.execute(
-                "SELECT * FROM links WHERE id = ?", (cursor.lastrowid,)
-            ).fetchone()
-            return self._row_to_dict(row)
-        except sqlite3.IntegrityError:
-            # Duplicate link — return existing
-            row = self._conn.execute(
-                "SELECT * FROM links WHERE from_slug=? AND to_slug=? AND link_type=?",
-                (from_slug, to_slug, lt),
-            ).fetchone()
-            return self._row_to_dict(row)
+        # A duplicate link returns the one already there.
+        self._conn.execute(
+            "INSERT INTO links (from_slug, to_slug, link_type, created_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(from_slug, to_slug, link_type) DO NOTHING",
+            (from_slug, to_slug, lt, now),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM links WHERE from_slug=? AND to_slug=? AND link_type=?",
+            (from_slug, to_slug, lt),
+        ).fetchone()
+        return self._row_to_dict(row)
 
     def get_links(self, slug: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -1125,82 +1129,58 @@ class BrainDB:
         depth: int = 2,
         link_type: LinkType | str | None = None,
     ) -> list[dict[str, Any]]:
-        """Traverse knowledge graph from a starting page using recursive CTE.
+        """Pages within `depth` hops (1 to 5) of a page, links read both ways.
 
-        Returns nodes reachable within `depth` hops, with path information.
+        Breadth-first, so each page appears once, at its smallest depth and
+        with one shortest path to it. Ordered by depth, then slug. Stops at
+        MAX_GRAPH_NODES pages.
         """
-        depth = max(1, min(depth, 5))  # Clamp to [1, 5]
+        depth = max(1, min(depth, 5))
         lt = link_type.value if isinstance(link_type, LinkType) else link_type
+        type_clause = " AND link_type = ?" if lt else ""
 
-        if lt:
-            rows = self._conn.execute(
-                """
-                WITH RECURSIVE reachable(slug, depth, path) AS (
-                    SELECT to_slug, 1, from_slug || ' -> ' || to_slug
-                    FROM links WHERE from_slug = ? AND link_type = ?
-                    UNION
-                    SELECT from_slug, 1, to_slug || ' -> ' || from_slug
-                    FROM links WHERE to_slug = ? AND link_type = ?
-                    UNION
-                    SELECT l.to_slug, r.depth + 1, r.path || ' -> ' || l.to_slug
-                    FROM reachable r
-                    JOIN links l ON l.from_slug = r.slug AND l.link_type = ?
-                    WHERE r.depth < ?
-                    UNION
-                    SELECT l.from_slug, r.depth + 1, r.path || ' -> ' || l.from_slug
-                    FROM reachable r
-                    JOIN links l ON l.to_slug = r.slug AND l.link_type = ?
-                    WHERE r.depth < ?
-                )
-                SELECT DISTINCT p.slug, p.title, p.page_type, r.depth, r.path
-                FROM reachable r
-                JOIN pages p ON p.slug = r.slug
-                WHERE r.slug != ?
-                ORDER BY r.depth, p.slug
-                """,
-                (start_slug, lt, start_slug, lt, lt, depth, lt, depth, start_slug),
+        paths = {start_slug: start_slug}
+        frontier = [start_slug]
+        nodes: list[dict[str, Any]] = []
+        for hop in range(1, depth + 1):
+            marks = ",".join("?" * len(frontier))
+            links = self._conn.execute(
+                "SELECT from_slug, to_slug FROM links "
+                f"WHERE (from_slug IN ({marks}) OR to_slug IN ({marks}))"
+                f"{type_clause} ORDER BY from_slug, to_slug",
+                (*frontier, *frontier, *([lt] if lt else [])),
             ).fetchall()
-        else:
-            rows = self._conn.execute(
-                """
-                WITH RECURSIVE reachable(slug, depth, path) AS (
-                    SELECT to_slug, 1, from_slug || ' -> ' || to_slug
-                    FROM links WHERE from_slug = ?
-                    UNION
-                    SELECT from_slug, 1, to_slug || ' -> ' || from_slug
-                    FROM links WHERE to_slug = ?
-                    UNION
-                    SELECT l.to_slug, r.depth + 1, r.path || ' -> ' || l.to_slug
-                    FROM reachable r
-                    JOIN links l ON l.from_slug = r.slug
-                    WHERE r.depth < ?
-                    UNION
-                    SELECT l.from_slug, r.depth + 1, r.path || ' -> ' || l.from_slug
-                    FROM reachable r
-                    JOIN links l ON l.to_slug = r.slug
-                    WHERE r.depth < ?
-                )
-                SELECT DISTINCT p.slug, p.title, p.page_type, r.depth, r.path
-                FROM reachable r
-                JOIN pages p ON p.slug = r.slug
-                WHERE r.slug != ?
-                ORDER BY r.depth, p.slug
-                """,
-                (start_slug, start_slug, depth, depth, start_slug),
+            here = set(frontier)
+            found: dict[str, str] = {}
+            for a, b in links:
+                for near, far in ((a, b), (b, a)):
+                    if near in here and far not in paths:
+                        found.setdefault(far, f"{paths[near]} -> {far}")
+            frontier = sorted(found)[: MAX_GRAPH_NODES - len(nodes)]
+            if not frontier:
+                break
+            paths.update((slug, found[slug]) for slug in frontier)
+            marks = ",".join("?" * len(frontier))
+            pages = self._conn.execute(
+                "SELECT slug, title, page_type FROM pages "
+                f"WHERE slug IN ({marks}) ORDER BY slug",
+                frontier,
             ).fetchall()
-
-        return [self._row_to_dict(r) for r in rows]
+            nodes += [
+                {**dict(p), "depth": hop, "path": paths[p["slug"]]} for p in pages
+            ]
+        return nodes
 
     # ─── Tags ────────────────────────────────────────────────────
 
     def _ensure_tag(self, name: str) -> int:
+        """The tag's id, created if new. The caller commits."""
         row = self._conn.execute(
             "SELECT id FROM tags WHERE name = ?", (name,)
         ).fetchone()
         if row:
             return row["id"]
         cursor = self._conn.execute("INSERT INTO tags (name) VALUES (?)", (name,))
-        self._conn.commit()
         rowid = cursor.lastrowid
         assert rowid is not None, "INSERT produced no rowid"
         return rowid
@@ -1493,9 +1473,10 @@ class BrainDB:
         return [self._row_to_dict(r) for r in rows]
 
     def get_schedule(self, schedule_id: str) -> dict[str, Any] | None:
+        """The schedule with this id, else the one with this name."""
         row = self._conn.execute(
-            "SELECT * FROM schedules WHERE id = ? OR name = ?",
-            (schedule_id, schedule_id),
+            "SELECT * FROM schedules WHERE id = ? OR name = ? ORDER BY id = ? DESC",
+            (schedule_id, schedule_id, schedule_id),
         ).fetchone()
         return self._row_to_dict(row) if row else None
 
