@@ -329,36 +329,39 @@ _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 def parse_reply(text: str, tool_names: set[str]) -> tuple[dict, str]:
     """Turn reply text into an OpenAI message and finish_reason."""
-    match = _BLOCK.search(text)
-    if not match:
-        if "<tool_calls" in text:
-            raise BridgeError(
-                502, "claude: unterminated <tool_calls> block", "bad_reply"
-            )
-        content = text.strip()
-        if not content:
+    blocks = _BLOCK.findall(text)
+    # What is left once the blocks are out is the reply text. The contract
+    # asks for one block; a model that sends two means every call in them.
+    rest = _BLOCK.sub("", text).strip()
+    if "<tool_calls" in rest:
+        raise BridgeError(502, "claude: unterminated <tool_calls> block", "bad_reply")
+    if not blocks:
+        if not rest:
             raise BridgeError(502, "claude: empty reply", "bad_reply")
-        return {"role": "assistant", "content": content}, "stop"
+        return {"role": "assistant", "content": rest}, "stop"
     if not tool_names:
         raise BridgeError(
             502, "claude: called a function none were offered", "bad_reply"
         )
-    try:
-        calls = json.loads(_FENCE.sub("", match.group(1)))
-    except ValueError as exc:
-        raise BridgeError(
-            502, f"claude: malformed <tool_calls> JSON ({exc})", "bad_reply"
-        ) from exc
-    if isinstance(calls, dict):
-        calls = [calls]
-    if not isinstance(calls, list) or not calls:
-        raise BridgeError(
-            502, "claude: <tool_calls> is not a list of calls", "bad_reply"
-        )
+    calls: list[Any] = []
+    for block in blocks:
+        try:
+            parsed = json.loads(_FENCE.sub("", block))
+        except ValueError as exc:
+            raise BridgeError(
+                502, f"claude: malformed <tool_calls> JSON ({exc})", "bad_reply"
+            ) from exc
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        if not isinstance(parsed, list) or not parsed:
+            raise BridgeError(
+                502, "claude: <tool_calls> is not a list of calls", "bad_reply"
+            )
+        calls += parsed
     out = []
     for call in calls:
         name = call.get("name") if isinstance(call, dict) else None
-        if name not in tool_names:
+        if not isinstance(name, str) or name not in tool_names:
             raise BridgeError(
                 502, f"claude: called unknown function {name!r}", "bad_reply"
             )
@@ -381,8 +384,8 @@ def parse_reply(text: str, tool_names: set[str]) -> tuple[dict, str]:
                 "function": {"name": name, "arguments": json.dumps(args)},
             }
         )
-    rest = (text[: match.start()] + text[match.end() :]).strip() or None
-    return {"role": "assistant", "content": rest, "tool_calls": out}, "tool_calls"
+    message = {"role": "assistant", "content": rest or None, "tool_calls": out}
+    return message, "tool_calls"
 
 
 # ─── Transcript ──────────────────────────────────────────────────
