@@ -39,6 +39,11 @@ _OPS_TEMPLATE_PATH = _TEMPLATES / "soul-ops.template.md"
 _IDENTITY_TEMPLATE_PATH = _TEMPLATES / "identity.template.md"
 
 
+def _text(value: str | None, default: str) -> str:
+    """A profile field, or the default when it was left blank."""
+    return value if value and value.strip() else default
+
+
 def _template() -> str:
     return _TEMPLATE_PATH.read_text()
 
@@ -84,8 +89,8 @@ def render_persona(profile: Profile) -> str:
     rendered = _template()
     substitutions = {
         "{{name}}": a.get("name", "Assistant"),
-        "{{role}}": a.get("role", "operations assistant"),
-        "{{channel}}": a.get("channel", "telegram"),
+        "{{role}}": _text(a.get("role"), "operations assistant"),
+        "{{channel}}": _text(a.get("channel"), "telegram"),
         "{{owner_clause}}": _owner_clause(owner),
         "{{owner_block}}": _owner_block(owner),
         "{{capabilities_block}}": _capabilities_block(a.get("capabilities") or []),

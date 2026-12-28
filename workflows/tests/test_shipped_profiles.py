@@ -27,6 +27,18 @@ def test_shipped_profile_loads(name):
     assert p.name == name
 
 
+def test_marketing_ships_its_identity_and_no_dead_command():
+    """No identity block means IDENTITY.md is never rendered, and `!remember`
+    is not a command: the persona would promise something nothing handles."""
+    p = load_profile(
+        "marketing", profiles_dir=PROFILES, known_generator_kinds=set(GENERATORS)
+    )
+    identity = p.assistant.get("identity") or {}
+    assert identity.get("name") == p.assistant["name"]
+    assert identity.get("creature") and identity.get("vibe") and identity.get("emoji")
+    assert "!remember" not in (PROFILES / "marketing/profile.yaml").read_text()
+
+
 def test_lead_lookup_treats_wildcards_literally(tmp_path):
     p = load_profile(
         "lead-crm", profiles_dir=PROFILES, known_generator_kinds=set(GENERATORS)
