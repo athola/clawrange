@@ -40,6 +40,9 @@ QUERY_TIMEOUT = 4.0
 # Statuses that blame the input itself (too long, malformed). Only these mark
 # a chunk as rejected; anything else is an outage and is retried next run.
 REJECTED_STATUSES = frozenset({400, 413, 422})
+# An input every working model accepts. Sent when a batch is refused before
+# anything was stored, to tell a refused chunk from a refused model.
+CHECK_INPUT = "hello"
 
 
 @dataclass(frozen=True)
@@ -147,9 +150,10 @@ async def backfill(brain_db, cfg: EmbedConfig | None = None, limit: int = 256) -
     those are marked so ``missing_embeddings`` stops returning them. Any
     other failure (an outage) ends the run; the rest is retried next time.
 
-    Marks are written only when the same run stored at least one vector: if
-    every request is refused, the fault is the request (a wrong EMBED_URL,
-    a bad model), not the chunks, and nothing is marked.
+    A refusal is blamed on the chunks only when the same run proved the
+    provider works: a vector was stored, or CHECK_INPUT was accepted. If that
+    is refused too, the fault is the request (a wrong EMBED_URL, a bad model):
+    the run stops there and nothing is marked.
 
     Also drops vectors whose chunk was rewritten (re-chunking replaces chunk
     rows, so the old vector no longer points at anything).
@@ -165,15 +169,16 @@ async def backfill(brain_db, cfg: EmbedConfig | None = None, limit: int = 256) -
     refused: list[int] = []
     out: dict = {"pruned": pruned}
     for start in range(0, len(missing), BATCH):
+        batch = missing[start : start + BATCH]
         s, r, ok = await _store_or_isolate(
-            brain_db, missing[start : start + BATCH], cfg
+            brain_db, batch, cfg, proven=bool(stored or refused)
         )
         stored += s
         refused += r
         if not ok:
             out["failed"] = len(missing) - start - s - len(r)
             break
-    if refused and stored:
+    if refused:
         brain_db.mark_embedding_rejected(refused)
         logger.warning(
             "embeddings: provider refused %d chunk(s) %s; skipping them",
@@ -181,13 +186,6 @@ async def backfill(brain_db, cfg: EmbedConfig | None = None, limit: int = 256) -
             refused[:10],
         )
         out["rejected"] = len(refused)
-    elif refused:
-        logger.error(
-            "embeddings: provider refused every input this run (%d chunks); "
-            "check EMBED_URL / EMBED_MODEL. Nothing marked.",
-            len(refused),
-        )
-        out["failed"] = out.get("failed", 0) + len(refused)
     out["stored"] = stored
     if stored:
         logger.info("embeddings: stored %d vectors in %s", stored, cfg.table)
@@ -195,12 +193,14 @@ async def backfill(brain_db, cfg: EmbedConfig | None = None, limit: int = 256) -
 
 
 async def _store_or_isolate(
-    brain_db, rows: list[dict], cfg: EmbedConfig
+    brain_db, rows: list[dict], cfg: EmbedConfig, *, proven: bool
 ) -> tuple[int, list[int], bool]:
     """Embed and store ``rows``; isolate the ones the provider refuses.
 
     Returns (stored, refused chunk ids, ok); ok is False on a non-input
     failure, which stops the caller rather than bisecting during an outage.
+    ``proven`` says the provider accepted some input in this run; until then
+    a refusal is checked with CHECK_INPUT before any chunk is blamed.
     """
     vectors, refused = await _embed_batch([r["content"] for r in rows], cfg)
     if vectors is not None:
@@ -208,11 +208,20 @@ async def _store_or_isolate(
         return len(rows), [], True
     if not refused:
         return 0, [], False
+    if not proven:
+        vectors, refused = await _embed_batch([CHECK_INPUT], cfg)
+        if vectors is None:
+            if refused:
+                logger.error(
+                    "embeddings: provider refused every input this run; "
+                    "check EMBED_URL / EMBED_MODEL. Nothing marked."
+                )
+            return 0, [], False
     if len(rows) == 1:
         return 0, [rows[0]["id"]], True
     mid = len(rows) // 2
-    s1, r1, ok = await _store_or_isolate(brain_db, rows[:mid], cfg)
+    s1, r1, ok = await _store_or_isolate(brain_db, rows[:mid], cfg, proven=True)
     if not ok:
         return s1, r1, False
-    s2, r2, ok = await _store_or_isolate(brain_db, rows[mid:], cfg)
+    s2, r2, ok = await _store_or_isolate(brain_db, rows[mid:], cfg, proven=True)
     return s1 + s2, r1 + r2, ok
