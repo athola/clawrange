@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 
+from .base import NothingKept
+
 logger = logging.getLogger("clawrange.connectors.pipeline")
 
 
@@ -30,6 +32,11 @@ def run_connector(spec: dict, crm, *, http_client=None) -> dict:
             raise ValueError(f"unknown transform kind {tf_spec.get('kind')!r}")
         rows = transform(rows, tf_spec)
     kept = len(rows)
+    if fetched and not kept:
+        raise NothingKept(
+            f"kept none of {fetched} fetched rows; check the column mapping, "
+            "the required fields and the created_at format"
+        )
 
     sink_spec = spec.get("sink") or {}
     sink = SINKS.get(sink_spec.get("kind") or "")

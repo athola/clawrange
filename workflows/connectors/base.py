@@ -21,6 +21,14 @@ class ConnectorNotConfigured(ValueError):
     """
 
 
+class NothingKept(ValueError):
+    """Rows were fetched but the transform kept none of them.
+
+    Usually a renamed column or an unreadable date format, so it is an error
+    rather than "ok (0 written)". The message holds counts only, no row data.
+    """
+
+
 # A row at any stage of the pipeline. Sources emit raw rows (source-column
 # keys); transforms emit CRM-field rows; sinks consume those.
 Record = dict[str, Any]
