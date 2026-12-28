@@ -8,6 +8,13 @@ the latter and let the caller decide how to surface it.
 
 import httpx
 
+# How ``http_reason`` starts when no reply came back at all. The homelab watch
+# reads these to tell a silent source from one that answered with an error.
+TIMED_OUT = "timed out"
+CONNECTION_FAILED = "connection failed"
+REQUEST_FAILED = "request failed"
+NO_ANSWER = (TIMED_OUT, CONNECTION_FAILED, REQUEST_FAILED)
+
 
 class UpstreamError(RuntimeError):
     """An external dependency failed, so no result is available."""
@@ -28,14 +35,16 @@ def describe(exc: BaseException) -> str:
 def http_reason(exc: Exception) -> str:
     """A short description of a fetch failure that never holds a URL."""
     if isinstance(exc, httpx.TimeoutException):
-        return "timed out"
+        return TIMED_OUT
     if isinstance(exc, httpx.HTTPStatusError):
         return f"HTTP {exc.response.status_code}"
     if isinstance(exc, httpx.ConnectError):
         cause = str(exc).lower()
         if "certificate" in cause or "ssl" in cause or "tls" in cause:
             return "TLS verification failed"
-        return "connection failed"
+        return CONNECTION_FAILED
     if isinstance(exc, ValueError):
         return "response was not valid JSON"
-    return f"request failed ({type(exc).__name__})"
+    if isinstance(exc, httpx.DecodingError | httpx.TooManyRedirects):
+        return f"unusable response ({type(exc).__name__})"
+    return f"{REQUEST_FAILED} ({type(exc).__name__})"

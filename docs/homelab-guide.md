@@ -56,8 +56,9 @@ still work for direct API callers on port 5678.
   service domain and the entity domain: `lock`, `cover`,
   `alarm_control_panel`, `valve`, `siren`, `camera`, `homeassistant`,
   `hassio`, `shell_command`, `rest_command`, `python_script`, `pyscript`,
-  `recorder`, `system_log`. `script.*` and `automation.*` globs fail profile
-  validation, so name scripts by exact entity id.
+  `recorder`, `system_log`. `script.*`, `automation.*` and `scene.*` globs
+  fail validation, because each can act on a lock or cover: name those by
+  exact entity id.
 - **Confirmation codes bypass the model.** `/home do` and `/home confirm`
   must each be the whole message. The 6-digit code goes straight to Telegram
   from workflows, never through the assistant's reply. It is valid for
@@ -69,20 +70,22 @@ still work for direct API callers on port 5678.
   `failures` and `incomplete` (a URL without its token, for example), plus
   top-level `status`, `problems` (names only), `census_when` and
   `last_run`. It goes `degraded` when a source fails, is incomplete, or a
-  census file is stale, or when no watch ran in 15 minutes. It never shows
+  census file is stale, when no watch ran in 15 minutes, or when this
+  machine has no internet (`offline` in `problems`). It never shows
   URLs; error text and census `part_errors` need the bearer token.
 - **Outages are outages.** A census with no lease/ARP table, a Kuma reply
   without heartbeats, or an HTTP 401 count as a failing source (the down
   alert says "rejected the credentials" for 401/403), never as an empty
   house. Alerts are stored before sending and retried from an outbox.
 - **Offline machine.** When this machine has no internet, a Home Assistant
-  or Kuma that does not answer is not counted as failing. Once back online
-  you get one line, "This machine was offline from about ...", if it
-  lasted 3 checks (TR-033). Quiet mode holds the line until it ends.
+  or Kuma that does not answer is not counted as failing. An HTTP error, a
+  TLS failure or an unreadable reply is an answer, so it still counts. Once
+  back online you get one line, "This machine was offline from about ...",
+  if it lasted 3 checks (TR-033). Quiet mode holds the line until it ends.
 - **Away from home.** When Home Assistant and Kuma both stop answering while
   this machine's internet works, you get one alert that says it is probably
-  on another network, or their host or network is down, and one line when
-  both are back.
+  on another network, or their host or network is down. If both return in
+  the same check you get one line; otherwise each gets its own.
 - **Census network.** `scanjson` joins `clawrange-homelab`, an internal
   network that only the workflows container is on. OpenClaw (whose agents
   have `web_fetch`) and DeerFlow are not, so the census never reaches a model.
@@ -216,7 +219,9 @@ checkout.
    ids stay out of the committed profile (the repository is public). Put
    them in `config/homelab/ha-local.yaml` (gitignored, mounted read-only),
    set `HOMELAB_HA_LOCAL=/config/homelab/ha-local.yaml` in `.env`, and
-   recreate workflows once (`docker compose up -d --no-deps workflows`).
+   recreate workflows once: `make start` in dev, `make start-prod` in
+   production (a plain `docker compose up` there drops the production
+   overlay).
    After that the watch, the chat commands and the `/homelab/*` routes
    (so Claude too) re-read the file on every use, with no restart. The file may hold only `ignore_entities` and `actions`, which are
    added to the profile's lists and checked by the same rules,

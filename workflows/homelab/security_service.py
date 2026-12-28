@@ -136,6 +136,8 @@ async def _current_ports(cfg: HomelabConfig) -> tuple[int, ...] | None:
         census = await sources.fetch_census(cfg)
     except UpstreamError as exc:
         raise ValueError(f"the census could not be read ({exc})") from exc
+    if census.mgmt_ports is not None and "ports" in census.part_errors:
+        raise ValueError("the port scan was only partly readable; try the next one")
     return census.mgmt_ports
 
 
@@ -253,7 +255,7 @@ async def confirm(
             ports,
             load_history(brain_db),
         )
-        if fresh["summary"] != proposed["summary"]:
+        if any(fresh.get(k) != proposed.get(k) for k in ("summary", "undoes")):
             raise ValueError(
                 "Settings changed since this was proposed; nothing applied. "
                 "Propose it again."

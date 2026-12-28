@@ -1,8 +1,10 @@
-"""Homelab integration: a pure functional core for watching the home.
+"""Homelab watch over Home Assistant, Uptime Kuma and the router census.
 
-Everything here is side-effect free (no network, DB, env or Telegram); the
-imperative shell injects observations and the clock. See
-``docs/homelab-integration-plan.md``.
+A pure core (``models``, ``parse``, ``findings``, ``report``, ``security``)
+gets its observations and clock from the shell around it: ``config`` reads
+the private file, ``sources`` fetches, ``service`` and ``security_service``
+keep state in the brain database and send to Telegram. See
+``docs/homelab-guide.md``.
 """
 
 # First line of every !home / !net reply. llm_proxy drops assistant turns that
