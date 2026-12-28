@@ -34,8 +34,9 @@ _WINDOW_WEEKS = 4
 MIN_MARKS = 4
 # Oldest newest-bar a source may return, in days. A Kraken bar carries its
 # first day and completes a week later, so it is up to 13 days old just
-# before the next one; a Tiingo bar carries its last day (up to 8). The rest
-# is slack for late publishing and holidays.
+# before the next one; a Tiingo bar carries its last day (up to 8, or 11
+# when a holiday Friday holds the week back until Monday's prices are out).
+# The rest is slack for late publishing and holidays.
 MAX_BAR_AGE_DAYS = {"kraken": 17, "tiingo": 12}
 
 
