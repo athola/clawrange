@@ -406,7 +406,7 @@ async def _fetch_github(topic: str, **kwargs: Any) -> list[Finding]:
     ]
 
 
-_ARXIV_API = "http://export.arxiv.org/api/query"
+_ARXIV_API = "https://export.arxiv.org/api/query"
 _S2_API = "https://api.semanticscholar.org/graph/v1/paper/search"
 _ACADEMIC_TIMEOUT_S = 10.0  # per request, arXiv and Semantic Scholar
 
@@ -414,9 +414,10 @@ _ACADEMIC_TIMEOUT_S = 10.0  # per request, arXiv and Semantic Scholar
 async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
     """Query arXiv (Atom) and Semantic Scholar (JSON) in parallel.
 
-    Both endpoints are public/no-key. One source failing is logged and
-    the other's findings are returned; UpstreamError is raised only when
-    both failed, so the orchestrator reports the channel as an error.
+    Both endpoints are public/no-key. When one source fails its reason is
+    appended to the ``partial`` list (if given) and the other's findings are
+    returned; UpstreamError is raised only when both failed, so the
+    orchestrator reports the channel as an error.
     """
 
     limit = int(kwargs.get("limit", 5))
@@ -523,6 +524,9 @@ async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
         flat.extend(r)
     if len(failures) == len(results):
         raise UpstreamError("; ".join(failures))
+    partial = kwargs.get("partial")
+    if partial is not None:
+        partial.extend(failures)
     return flat
 
 
@@ -637,7 +641,9 @@ async def orchestrate_research(
           "total": int,
         }
 
-    A failed channel lands in ``errors`` and the rest still report.
+    A failed channel lands in ``errors`` and the rest still report. So does
+    a channel that lost one of its sources, as ``partial: <source>: ...``,
+    with the findings it did get.
     Raises UpstreamError when every requested channel failed, so a full
     outage never reads as "no findings".
     """
@@ -659,29 +665,36 @@ async def orchestrate_research(
 
     fetchers = []
     used_channels: list[str] = []
+    partials: list[list[str]] = []
     for ch in selected:
         fname = _CHANNEL_FETCHER_NAMES.get(ch)
         if fname is None:
             logger.warning("research: skipping unknown channel %s", ch)
             continue
         fn = getattr(mod, fname)
-        fetchers.append(fn(topic, **kwargs))
+        partial: list[str] = []
+        fetchers.append(fn(topic, **{**kwargs, "partial": partial}))
+        partials.append(partial)
         used_channels.append(ch)
 
     raw = await asyncio.gather(*fetchers, return_exceptions=True)
 
     errors: dict[str, str] = {}
     channel_findings: list[list[Finding]] = []
-    for ch, result in zip(used_channels, raw):
+    failed = 0
+    for ch, partial, result in zip(used_channels, partials, raw):
         if isinstance(result, BaseException):
             if not isinstance(result, Exception):
                 raise result  # cancellation is not a channel failure
             errors[ch] = str(result) or type(result).__name__
+            failed += 1
             channel_findings.append([])
             continue
+        if partial:
+            errors[ch] = "partial: " + "; ".join(partial)
         channel_findings.append(result)
 
-    if used_channels and len(errors) == len(used_channels):
+    if used_channels and failed == len(used_channels):
         detail = "; ".join(f"{ch}: {msg}" for ch, msg in errors.items())
         raise UpstreamError(f"every research channel failed ({detail})")
 
