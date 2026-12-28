@@ -1644,6 +1644,8 @@ async def _try_single_tier(
         reasons[tier_name] = "malformed reply"
         return None, None
     finally:
+        # Ours to give back: a call ends (PROVIDER_TIMEOUT) well before a
+        # breaker that tripped meanwhile could hand the probe to someone else.
         _release_probe(tier_name)
 
 
