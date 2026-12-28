@@ -744,23 +744,13 @@ def _detect_tier_hint(messages: list[dict]) -> str | None:
     """Check the last user message for an explicit ``!keyword`` routing command.
 
     Only matches keywords prefixed with ``!`` (e.g. ``!paid``, ``!claude``,
-    ``!sub``).  The sender metadata block is stripped first so that
-    incidental mentions of provider names in conversation context never
-    trigger routing.
+    ``!sub``). OpenClaw's envelopes are stripped first, so a display name or
+    a quoted message in its metadata never picks a tier.
     """
-    for text in _user_texts(messages):
-        # Strip sender metadata blocks to avoid false matches
-        text = re.sub(
-            r"sender \(untrusted metadata\):.*?```.*?```",
-            "",
-            text,
-            flags=re.DOTALL,
-        )
-        text_lower = text.lower()
-        for keyword, tier in TIER_HINTS.items():
-            if re.search(rf"(?<!\S)!{re.escape(keyword)}\b", text_lower):
-                return tier
-        break
+    text = _get_last_user_message(messages).lower()
+    for keyword, tier in TIER_HINTS.items():
+        if re.search(rf"(?<!\S)!{re.escape(keyword)}\b", text):
+            return tier
     return None
 
 
