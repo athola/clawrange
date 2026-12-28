@@ -43,6 +43,9 @@ _alert_source: ContextVar[str] = ContextVar("alert_source", default="")
 # True while a send must not be recorded: inside notify_long (it records
 # the whole report once) and inside a private() block.
 _unrecorded: ContextVar[bool] = ContextVar("alert_unrecorded", default=False)
+# What the alert log stores instead of the text sent, when that text carries
+# something that changes between tries (the digest header's item count).
+_recorded_as: ContextVar[str | None] = ContextVar("alert_recorded_as", default=None)
 
 
 def set_alert_sink(sink: AlertSink | None) -> None:
@@ -59,6 +62,19 @@ def alert_source(name: str) -> Iterator[None]:
         yield
     finally:
         _alert_source.reset(token)
+
+
+@contextmanager
+def recorded_as(text: str) -> Iterator[None]:
+    """Log messages sent inside this block as ``text``.
+
+    The log takes a second try as the same alert only when its text is the
+    same, so the part that changes between tries stays out of it."""
+    token = _recorded_as.set(text)
+    try:
+        yield
+    finally:
+        _recorded_as.reset(token)
 
 
 async def _record(text: str, delivered: bool) -> None:
@@ -103,7 +119,7 @@ async def notify(text: str) -> bool:
     """
     delivered = await _send(text)
     if not _unrecorded.get():
-        await _record(text, delivered)
+        await _record(_recorded_as.get() or text, delivered)
     return delivered
 
 

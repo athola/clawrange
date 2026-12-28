@@ -301,6 +301,15 @@ def _clip_result(text: str, limit: int = 500) -> str:
     return text[: cut + 1].rstrip() + "…"
 
 
+_HEADER_RE = re.compile(r"^Heartbeat digest \(\d+ items? this hour\):\n\n")
+
+
+def _without_header(message: str) -> str:
+    """A planned message as the alert log keeps it. The header's count
+    changes on the next try, and another item may carry the header then."""
+    return _HEADER_RE.sub("", message)
+
+
 def _digest_plan(lines: list[str]) -> tuple[list[str], list[int | None], int]:
     """Plan the direct sends for the buffered items, oldest first.
 

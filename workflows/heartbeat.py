@@ -1138,7 +1138,14 @@ async def _flush_digest(
     try:
         with telegram.alert_source("heartbeat"):
             for i, msg in enumerate(messages):
-                if not await telegram.notify(msg):
+                if owners[i] is None:
+                    # "N more follow" is no news of its own, and its count
+                    # changes each time: keep it out of the alert log.
+                    ok = await telegram.notify_private(msg)
+                else:
+                    with telegram.recorded_as(digest._without_header(msg)):
+                        ok = await telegram.notify(msg)
+                if not ok:
                     failed_idx.add(i)
     except BaseException:
         # Interrupted mid-burst: nothing unsent may be lost.
