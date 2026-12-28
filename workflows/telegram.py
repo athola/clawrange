@@ -168,6 +168,11 @@ async def _send(text: str) -> bool:
     return False
 
 
+def text_units(text: str) -> int:
+    """Length as Telegram counts it: UTF-16 units, so most emoji are two."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def split_text(text: str, limit: int = MAX_CHARS) -> list[str]:
     """Split a long report into sendable chunks.
 
@@ -247,24 +252,31 @@ async def notify_long(
     Each chunk is retried with exponential backoff. Returns
     `(chunks_sent, chunks_total)` so callers can record partial delivery
     instead of treating it as success. The alert log gets the whole report
-    once, delivered only when every chunk was, unless this runs inside a
-    private() block.
+    once; when only some chunks got through, it gets those as one delivered
+    row and the missing ones as one undelivered row. Inside a private()
+    block nothing is recorded.
     """
     sleep = _sleep or asyncio.sleep
     chunks = split_text(text)
-    sent = 0
+    arrived: list[str] = []
+    missing: list[str] = []
     record = not _unrecorded.get()
     with private():
-        for chunk in chunks:
+        for number, chunk in enumerate(chunks, 1):
             for attempt in range(attempts):
                 if await notify(chunk):
-                    sent += 1
+                    arrived.append(chunk)
                     break
                 if attempt < attempts - 1:
                     await sleep(backoff * (2**attempt))
-    if record:
-        await _record(text, sent == len(chunks))
-    return sent, len(chunks)
+            else:
+                missing.append(f"(part {number} of {len(chunks)}) {chunk}")
+    if record and arrived and missing:
+        await _record("\n".join(arrived), True)
+        await _record("\n".join(missing), False)
+    elif record:
+        await _record(text, not missing)
+    return len(arrived), len(chunks)
 
 
 async def send_typing() -> bool:
