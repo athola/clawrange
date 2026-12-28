@@ -10,6 +10,26 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Upgrading
 
+- **The stack refuses the old example `OPENCLAW_GATEWAY_TOKEN`.** If `.env`
+  still holds `testbed-token-change-me`, `make start` stops. Generate one
+  with `openssl rand -hex 32`.
+- **Stricter requests.** `PATCH /sched/{id}` answers 422 to a field it does
+  not know. Task priorities outside 1 to 5 and limits below 1 are 422
+  instead of being adjusted. A duplicate schedule name or project repo is
+  409. `/brain/search` answers 500 when the index is broken instead of an
+  empty list, and `POST /persona/reflect` 502 when no LLM answered.
+- **Profiles are checked harder.** Settings that used to load and then break
+  something are refused at load: homelab text settings, `role` or
+  `channel` that are not text, and a volatile asset (BTC, ETH) under
+  `paper.stable_assets`. A `LIKE :<name>_like` query needs `ESCAPE '\'`.
+  `scene.*` in the Home Assistant action list no longer works: name each
+  scene.
+- **Restart the connector for its changes** (`make connector-start`, after
+  workflows). `brain_save_page` now needs the page body.
+  `CONNECTOR_ALLOWED_GITHUB_IDS` is optional and ties a login to its
+  numeric account id.
+- **`OPENROUTER_BALANCE_FLOOR` now reaches the container.** It was read but
+  never passed. Recreate the workflows container to use a value from `.env`.
 - **`GET /homelab/status` changed what `counts.unavailable` means.** It
   was every entity in state `unavailable` or `unknown`; it is now only
   watched entities in state `unavailable`. Read `counts.unknown` and
@@ -187,11 +207,52 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- **Review of the whole codebase (#69).** The ones you might notice:
+  - Homelab: a private file that is not UTF-8 no longer stops the service
+    from starting. The security summary says `attention` when router data
+    is old and `partial` when some was never published, instead of `ok`. A
+    damaged port baseline or alert queue is reported, not silently
+    replaced. A hardening step that can be rolled back says what it undoes.
+  - Schedules: `every 1 month` is rejected (it ran every 5 minutes),
+    `every 24h` works, a good run clears an earlier error, pausing by name
+    pauses, and statuses say `skipped: ...` or name what failed.
+  - Chat: a tier word in a display name or quoted text no longer picks the
+    paid tier. Replies that mention `<search>`, are in Japanese or hold a
+    long URL are no longer cut or thrown away. A reply cut at the token
+    limit says so to streaming clients. A recovered tier is used again at
+    once. `/projects add` keeps the settings you do not retype
+    (`--subs ""` clears one). A `/task` write on the last line of other text
+    is refused.
+  - Heartbeat: a cancelled heartbeat gives its task back at once, and
+    `HEARTBEAT_WATCH_ACTIVE` hours may cross midnight.
+  - Brain: page graphs no longer explode on linked pages (500 at most), and
+    a failed write no longer leaks into the next one. A chunk the embeddings
+    provider refuses is skipped until its page is rewritten, but only after
+    the provider has accepted a test input.
+  - CRM: a CSV with a byte-order mark keeps its first column, blank cells no
+    longer erase stored details, dates are stored as ISO (`YYYY-MM-DD` or
+    `MM/DD/YYYY`; others are left out and counted), addresses match
+    whatever their case, and a sync that keeps nothing is an error.
+  - Ledger: totals are kept apart per currency, and an impossible month is
+    refused.
+  - Paper: a week with late Friday prices no longer breaks the track, and
+    zero, negative or infinite prices are refused.
+  - Deals: words match whole ("adapter" is not an RTX 6000 Ada, "unlocked"
+    is not "locked"). Stored rows are judged again when read, so 30-day
+    medians may move.
+  - Research: arXiv answers again (https), and a lost source is named in
+    `errors`.
+  - Scripts: `setup_gateway.sh` keeps a Caddyfile you have edited,
+    `make stop` and `make reset` stop with an error when Docker fails, and
+    `make start` says when the stack is up but degraded.
+  - Telegram: a long report of which only some parts arrived has its missing
+    parts summed up later.
 - `POST /persona/render` and approving a persona learning failed with a 500
   in the container, because the templates they fill lived in `openclaw/`,
   which only the host has. They moved to `workflows/persona_templates/`.
-- The marketing profile has its own identity (John-117), so a render also
-  replaces an `IDENTITY.md` left by another profile.
+- The marketing profile has its own identity (John-117), so
+  `POST /persona/render`, or approving a learning, also replaces an
+  `IDENTITY.md` left by another profile.
 
 - **A monitoring change cancelled by wrong codes is logged as `homelab`.**
   The notice reached Telegram but the alert log filed it under `other`,
@@ -237,6 +298,11 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Security
 
+- `make` targets no longer let the shell run text from `P`, `TOPIC` or
+  `PROFILE`; `make setup` creates `.env` readable by you only;
+  `make grant` refuses more kinds of secret file; CI jobs only read the
+  repository; `.env.example` is scanned for secrets; and the connector's
+  no-auth development mode serves this machine only.
 - The connector image installs a hash-checked lock of every package,
   indirect ones included (`connector/requirements.in`, re-pinned with
   `make connector-lock`). The connector tests run at pre-push too.

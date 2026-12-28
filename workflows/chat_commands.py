@@ -108,7 +108,7 @@ LEDGER (needs a profile with a ledger block; each its own message)
 
 PERSONA
   /persona <feedback>      Queue a persona enhancement as a [DRAFT] proposal
-  /persona reflect         Review recent activity and queue suggestions
+  /persona reflect         Ask the LLM for one persona suggestion
 
 SYSTEM STATUS
   /tier                    Show LLM tier status and balance ("status" works too)

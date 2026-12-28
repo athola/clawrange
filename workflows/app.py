@@ -208,8 +208,8 @@ router = APIRouter()
 def _persona_render_targets(profile):
     """Where an approved learning re-renders the persona.
 
-    The repo's rendered openclaw/ files are replaced only on the host
-    (``make persona``): the container has app.py at /app and of openclaw/ sees
+    The files ``make persona`` renders into the repo's openclaw/ are replaced
+    only on the host: the container has app.py at /app and of openclaw/ sees
     only soul.md, read-only at /opt/soul.md, so those targets are skipped
     rather than failing on every approve. Workspace targets are the main
     agent's ``workspace`` and, when the profile declares ``assistant.ops``,
