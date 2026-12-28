@@ -25,13 +25,15 @@
 #                      tailscale via a 0600 temp file (--auth-key=file:...),
 #                      never on the command line. If unset and stdin is a
 #                      terminal you are prompted; otherwise interactive login.
+#   CADDYFILE          where Caddy reads its config (default /etc/caddy/Caddyfile)
+#   CADDY_LOG_DIR      Caddy's log directory (default /var/log/caddy)
 #
 # What this does:
 #   1. Updates system packages
 #   2. Installs and joins Tailscale
 #   3. Installs Caddy (reverse proxy with auto-TLS)
 #   4. Configures UFW firewall
-#   5. Creates Caddyfile template
+#   5. Creates a Caddyfile template, unless you have already configured one
 
 set -euo pipefail
 
@@ -42,6 +44,8 @@ NODE_TAILSCALE_IP="${NODE_TAILSCALE_IP:-}"
 OPENCLAW_PORT="${OPENCLAW_PORT:-3000}"
 WORKFLOWS_PORT="${WORKFLOWS_PORT:-5678}"
 TS_AUTHKEY="${TS_AUTHKEY:-}"
+CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
+CADDY_LOG_DIR="${CADDY_LOG_DIR:-/var/log/caddy}"
 RESET_FIREWALL=false
 
 for arg in "$@"; do
@@ -180,15 +184,26 @@ info "UFW configured and enabled."
 ufw status numbered
 
 # ─── 5. Create Caddyfile ────────────────────────────────────────
-info "Creating Caddyfile template..."
+# Yours to keep once it holds anything but the Debian package's default page
+# or this script's template with the site line still to fill in.
+caddyfile_configured() {
+    [ -f "$CADDYFILE" ] || return 1
+    ! grep -q '^YOUR_DOMAIN' "$CADDYFILE" || return 1
+    local live
+    live=$(sed 's/#.*//' "$CADDYFILE" | tr -d '[:space:]')
+    [ -n "$live" ] && [ "$live" != ":80{root*/usr/share/caddyfile_server}" ]
+}
 
-# Back up existing Caddyfile if present
-if [ -f /etc/caddy/Caddyfile ]; then
-    cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
-    info "Backed up existing Caddyfile to /etc/caddy/Caddyfile.bak"
-fi
+write_caddyfile() {
+    if [ -f "$CADDYFILE" ]; then
+        # A name of its own each time, so a rerun never replaces an older backup.
+        local backup
+        backup=$(mktemp "${CADDYFILE}.bak.$(date +%Y%m%d-%H%M%S).XXXXXX")
+        cp -p "$CADDYFILE" "$backup"
+        info "Backed up existing Caddyfile to $backup"
+    fi
 
-cat > /etc/caddy/Caddyfile << 'CADDYEOF'
+    cat > "$CADDYFILE" << 'CADDYEOF'
 # ClawRange Gateway — Reverse Proxy Configuration
 #
 # Replace YOUR_DOMAIN with your actual domain (e.g., ai.example.com)
@@ -200,8 +215,8 @@ cat > /etc/caddy/Caddyfile << 'CADDYEOF'
 # ─── OpenClaw API ────────────────────────────────────────────────
 # Main AI chat endpoint. This is what your website/app calls.
 YOUR_DOMAIN {
-    # Rate limiting: 20 requests per second per IP
-    # (install caddy-ratelimit module for production)
+    # No rate limit is set: Caddy has none built in. The caddy-ratelimit
+    # module adds one.
 
     # Security headers
     header {
@@ -227,7 +242,7 @@ YOUR_DOMAIN {
 
     # Request logging
     log {
-        output file /var/log/caddy/openclaw-access.log {
+        output file CADDY_LOG_DIR_PLACEHOLDER/openclaw-access.log {
             roll_size 10mb
             roll_keep 5
         }
@@ -247,17 +262,29 @@ YOUR_DOMAIN {
 # }
 CADDYEOF
 
-# Replace placeholder with actual node IP
-sed -i -e "s/NODE_TAILSCALE_IP_PLACEHOLDER/${NODE_TAILSCALE_IP}/g" \
-    -e "s/OPENCLAW_PORT_PLACEHOLDER/${OPENCLAW_PORT}/g" \
-    -e "s/WORKFLOWS_PORT_PLACEHOLDER/${WORKFLOWS_PORT}/g" /etc/caddy/Caddyfile
+    # Replace placeholder with actual node IP
+    sed -i -e "s|CADDY_LOG_DIR_PLACEHOLDER|${CADDY_LOG_DIR}|g" \
+        -e "s/NODE_TAILSCALE_IP_PLACEHOLDER/${NODE_TAILSCALE_IP}/g" \
+        -e "s/OPENCLAW_PORT_PLACEHOLDER/${OPENCLAW_PORT}/g" \
+        -e "s/WORKFLOWS_PORT_PLACEHOLDER/${WORKFLOWS_PORT}/g" "$CADDYFILE"
 
-info "Caddyfile created at /etc/caddy/Caddyfile (node IP: ${NODE_TAILSCALE_IP})"
-warn "EDIT /etc/caddy/Caddyfile — replace YOUR_DOMAIN with your actual domain"
+    info "Caddyfile created at $CADDYFILE (node IP: ${NODE_TAILSCALE_IP})"
+    warn "EDIT $CADDYFILE — replace YOUR_DOMAIN with your actual domain"
+}
+
+if caddyfile_configured; then
+    info "$CADDYFILE is already configured: left as it is."
+    if ! grep -qF "$NODE_TAILSCALE_IP" "$CADDYFILE"; then
+        warn "It does not mention ${NODE_TAILSCALE_IP}. If the node's IP changed, update it."
+    fi
+else
+    info "Creating Caddyfile template..."
+    write_caddyfile
+fi
 
 # Create log directory
-mkdir -p /var/log/caddy
-chown caddy:caddy /var/log/caddy
+mkdir -p "$CADDY_LOG_DIR"
+chown caddy:caddy "$CADDY_LOG_DIR"
 
 # ─── 6. Summary ──────────────────────────────────────────────────
 echo ""
@@ -270,14 +297,14 @@ echo "  Node Tailscale IP:     ${NODE_TAILSCALE_IP}"
 echo ""
 echo "  Next steps:"
 echo "  1. Point your domain's DNS A record to this droplet's public IP"
-echo "  2. Edit /etc/caddy/Caddyfile — replace YOUR_DOMAIN"
+echo "  2. Edit $CADDYFILE — replace YOUR_DOMAIN (unless already done)"
 echo "  3. Reload Caddy:  systemctl reload caddy"
 echo "  4. Test:  curl https://YOUR_DOMAIN/healthz"
 echo ""
 echo "  Useful commands:"
 echo "    systemctl status caddy          # Check Caddy status"
 echo "    journalctl -u caddy -f          # Caddy logs"
-echo "    caddy validate --config /etc/caddy/Caddyfile  # Validate config"
+echo "    caddy validate --config $CADDYFILE  # Validate config"
 echo "    tailscale status                # Check VPN status"
 echo "    ufw status                      # Check firewall"
 echo ""

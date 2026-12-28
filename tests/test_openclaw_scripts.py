@@ -573,6 +573,7 @@ class TestStartSoul:
         (root / ".env").write_text(
             "OPENROUTER_API_KEY=sk-test\nCLAWRANGE_PROFILE=starter\n"
             "PROXY_AUTH_TOKEN=a-real-token\n"
+            "OPENCLAW_GATEWAY_TOKEN=a-real-gateway-token\n"
         )
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()

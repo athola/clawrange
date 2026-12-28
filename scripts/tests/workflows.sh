@@ -55,43 +55,39 @@ fi
 # Tests 3-4: lead lookup and morning digest. These replaced the n8n
 # lead-status and morning-briefing webhooks with CRM query templates
 # (lead_lookup) and the crm_digest schedule. The CRM router is mounted only
-# when the active profile defines `crm`, so skip, not fail, without one.
+# when the active profile defines `crm`, so a 404 on its health route skips
+# them. Any other non-200 is a broken CRM (503) or no answer (000): fail.
 skip() { echo "  SKIP: $1"; }
 CRM_HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 15 "${BASE}/healthz/crm" 2>/dev/null) || CRM_HEALTH="000"
 
-echo ""
-echo "Test 3: Lead lookup (CRM lead_lookup template)"
-if [ "$CRM_HEALTH" != "200" ]; then
-  skip "active profile defines no crm (GET /healthz/crm -> ${CRM_HEALTH})"
-else
+crm_template_test() {  # $1 = template, $2 = params JSON
+  if [ "$CRM_HEALTH" = "404" ]; then
+    skip "active profile defines no crm (GET /healthz/crm -> 404)"
+    return
+  fi
+  if [ "$CRM_HEALTH" != "200" ]; then
+    fail "the CRM is not healthy (GET /healthz/crm -> ${CRM_HEALTH})"
+    return
+  fi
   RESPONSE=$(curl -sf --connect-timeout 5 --max-time 15 -X POST "${BASE}/crm/query/run" \
     -H @"$WF_AUTH_HEADER" \
     -H "Content-Type: application/json" \
-    -d '{"template": "lead_lookup", "params": {"q": "@"}}' 2>/dev/null) || RESPONSE=""
+    -d "{\"template\": \"$1\", \"params\": $2}" 2>/dev/null) || RESPONSE=""
   if grep -q '"rows"' <<<"$RESPONSE"; then
-    pass "lead_lookup answered"
+    pass "$1 answered"
   else
-    fail "lead_lookup did not return rows"
+    fail "$1 did not return rows"
     echo "  Response: $(echo "$RESPONSE" | head -c 300)"
   fi
-fi
+}
+
+echo ""
+echo "Test 3: Lead lookup (CRM lead_lookup template)"
+crm_template_test lead_lookup '{"q": "@"}'
 
 echo ""
 echo "Test 4: Morning digest query (CRM new_leads_count template)"
-if [ "$CRM_HEALTH" != "200" ]; then
-  skip "active profile defines no crm (GET /healthz/crm -> ${CRM_HEALTH})"
-else
-  RESPONSE=$(curl -sf --connect-timeout 5 --max-time 15 -X POST "${BASE}/crm/query/run" \
-    -H @"$WF_AUTH_HEADER" \
-    -H "Content-Type: application/json" \
-    -d '{"template": "new_leads_count", "params": {}}' 2>/dev/null) || RESPONSE=""
-  if grep -q '"rows"' <<<"$RESPONSE"; then
-    pass "new_leads_count answered"
-  else
-    fail "new_leads_count did not return rows"
-    echo "  Response: $(echo "$RESPONSE" | head -c 300)"
-  fi
-fi
+crm_template_test new_leads_count '{}'
 
 echo ""
 echo "Workflow Tests: ${PASS} passed, ${FAIL} failed"
