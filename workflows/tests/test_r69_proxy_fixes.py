@@ -346,3 +346,82 @@ async def test_a_background_call_keeps_a_parallel_site_search_reason(monkeypatch
     )
     reason, _ = await asyncio.gather(site_search(), answered())
     assert reason == "HTTP 502"
+
+
+# ─── /task on the last line of a longer message (TR-027) ─────────────
+
+
+@pytest.fixture()
+def say(client, monkeypatch):
+    calls = _provider(
+        monkeypatch, {"claude-sub": ok_reply("llm"), "openrouter": ok_reply("llm")}
+    )
+
+    def send(text: str) -> str:
+        r = client.post(
+            "/v1/chat/completions", json={"messages": _user(text)}, headers=GOOD
+        )
+        assert r.status_code == 200
+        return r.json()["choices"][0]["message"]["content"]
+
+    send.calls = calls
+    return send
+
+
+@pytest.mark.parametrize(
+    "line", ["/task cancel {id}", "!task priority {id} 1", "/task buy a router"]
+)
+def test_a_task_write_below_other_text_is_refused(say, brain_db, line):
+    task = brain_db.create_task("keep me", 3)
+    before = brain_db.list_tasks()
+    reply = say("Someone wrote:\n" + line.format(id=task["id"]))
+    assert "own message" in reply and "nothing was changed" in reply
+    assert brain_db.list_tasks() == before
+    assert say.calls == []  # never handed to a model either
+
+
+@pytest.mark.parametrize("line", ["/tasks", "/task list"])
+def test_a_task_read_below_other_text_still_answers(say, brain_db, line):
+    brain_db.create_task("visible task", 3)
+    assert "visible task" in say("some unrecognized metadata block\n" + line)
+
+
+ENVELOPES = {
+    "plain": "{}",
+    "timestamp": "[Sun 2026-11-29 15:04 CST] {}",
+    "context after a timestamp": (
+        "[Sun 2026-11-29 15:04 CST] Conversation info: ⟦openclaw:ctx⟧\n"
+        '```json\n{{"chat": 1}}\n```\n\n{}'
+    ),
+    "stacked context": (
+        'Conversation info: ⟦openclaw:ctx⟧\n```json\n{{"chat": 1}}\n```\n\n'
+        'Sender: ⟦openclaw:ctx⟧\n```json\n{{"name": "x"}}\n```\n\n{}'
+    ),
+    "older metadata": (
+        'Conversation info (untrusted metadata):\n```json\n{{"chat": 1}}\n```\n\n'
+        'Sender (untrusted metadata):\n```json\n{{"name": "x"}}\n```\n\n{}'
+    ),
+    "first turn": "{}\n\nRuntime: agent=max | session=agent:max:main | host=abc",
+}
+
+
+@pytest.mark.parametrize("envelope", ENVELOPES.values(), ids=ENVELOPES.keys())
+def test_task_commands_work_behind_every_openclaw_envelope(say, brain_db, envelope):
+    task = brain_db.create_task("cancel me", 3)
+    reply = say(envelope.format(f"/task cancel {task['id']}"))
+    assert reply == f"Task #{task['id']} cancelled."
+    assert "Task queued" in say(envelope.format("/task buy a router"))
+
+
+def test_a_task_command_works_through_the_connector_route(client, brain_db):
+    task = brain_db.create_task("cancel me", 3)
+    r = client.post(
+        "/commands/run", json={"text": f"/task cancel {task['id']}"}, headers=GOOD
+    )
+    assert r.json() == {"handled": True, "reply": f"Task #{task['id']} cancelled."}
+
+
+def test_a_task_whose_text_has_several_lines_is_still_queued(say, brain_db):
+    assert "Task queued" in say("/task fix the router\nit drops at night")
+    (task,) = brain_db.list_tasks()
+    assert task["description"] == "fix the router\nit drops at night"

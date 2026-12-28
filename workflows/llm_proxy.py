@@ -1799,6 +1799,9 @@ _FILE_ACCESS_HINT = (
 )
 
 
+TASK_OWN_MESSAGE = "Send `/task` as its own message; nothing was changed."
+
+
 async def _answer_by_code(
     last_user_msg: str, state: Any, *, heartbeat_ok: bool
 ) -> JSONResponse | None:
@@ -1859,12 +1862,15 @@ async def _answer_by_code(
             brain_db=brain_db, profile=getattr(state, "profile", None)
         )
 
-    # Intercept !task commands — enqueue, list, cancel, reprioritize
-    # Check both full message and last line (fallback when metadata stripping fails)
-    raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
-    task_action = chat_commands._extract_task_command(
-        last_user_msg
-    ) or chat_commands._extract_task_command(raw_last_line)
+    # Intercept !task commands — enqueue, list, cancel, reprioritize. On the
+    # last line of other text only a read runs: that text may be quoted, so
+    # a write is refused, and never handed to a model (TR-027).
+    task_action = chat_commands._extract_task_command(last_user_msg)
+    if task_action is None:
+        raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
+        task_action = chat_commands._extract_task_command(raw_last_line)
+        if task_action is not None and task_action["type"] not in ("list", "tail"):
+            return chat_commands._reply(TASK_OWN_MESSAGE)
     if task_action is not None:
         return await chat_commands._dispatch_task_command(
             task_action, brain_db=brain_db
