@@ -140,3 +140,55 @@ class TestBackfill:
         monkeypatch.setattr(embeddings, "request", _fake_request(4, status=500))
         out = asyncio.run(embeddings.backfill(db, _cfg(EMBED_DIM="4")))
         assert out["stored"] == 0 and db.embedding_count() == 0
+
+    def _refusing(self, monkeypatch, refuses):
+        """A provider that answers 400 when ``refuses(text)`` holds for any
+        input. Returns the list of requests it got."""
+        calls: list[list[str]] = []
+        good = _fake_request(4)
+
+        async def fake(inputs, cfg):
+            calls.append(list(inputs))
+            if any(refuses(t) for t in inputs):
+                return httpx.Response(400, json={"error": "refused"})
+            return await good(inputs, cfg)
+
+        monkeypatch.setattr(embeddings, "request", fake)
+        return calls
+
+    def test_a_refused_model_costs_two_requests_a_run(self, db, monkeypatch):
+        """GIVEN a model the provider refuses, so every request gets a 400
+        WHEN the backfill runs over many chunks
+        THEN it stops after the batch and one check, and marks nothing."""
+        for i in range(20):
+            db.upsert_page(f"p/{i}", f"P{i}", "note", f"body {i}")
+        calls = self._refusing(monkeypatch, lambda text: True)
+        out = asyncio.run(embeddings.backfill(db, _cfg(EMBED_DIM="4")))
+        assert len(calls) == 2
+        assert out["stored"] == 0 and out["failed"] == 20
+        assert len(db.missing_embeddings(50)) == 20
+
+    def test_a_lone_refused_chunk_is_not_retried_forever(self, db, monkeypatch):
+        """GIVEN one chunk left, which the provider refuses
+        WHEN the backfill runs
+        THEN the chunk is marked and the next run sends nothing."""
+        db.upsert_page("a", "Alpha", "note", "POISON body")
+        calls = self._refusing(monkeypatch, lambda text: "POISON" in text)
+        out = asyncio.run(embeddings.backfill(db, _cfg(EMBED_DIM="4")))
+        assert out["rejected"] == 1 and out["stored"] == 0
+        assert db.missing_embeddings(10) == []
+        calls.clear()
+        asyncio.run(embeddings.backfill(db, _cfg(EMBED_DIM="4")))
+        assert calls == []
+
+    def test_an_outage_during_the_check_marks_nothing(self, db, monkeypatch):
+        db.upsert_page("a", "Alpha", "note", "alpha body")
+        replies = [httpx.Response(400), httpx.Response(503)]
+
+        async def fake(inputs, cfg):
+            return replies.pop(0)
+
+        monkeypatch.setattr(embeddings, "request", fake)
+        out = asyncio.run(embeddings.backfill(db, _cfg(EMBED_DIM="4")))
+        assert out["failed"] == 1 and "rejected" not in out
+        assert len(db.missing_embeddings(10)) == 1

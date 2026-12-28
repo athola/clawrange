@@ -1,11 +1,12 @@
 """OpenAI-compatible LLM proxy with tiered routing (models.json).
 
-Sits between OpenClaw and the LLM providers. Chat requests race every
-available free tier concurrently and return the first good reply
-(streaming or not); a paid tier is used only when the message asks for it
-(!paid / !claude) and the OpenRouter balance is above the floor.
-Background calls (_llm_call) try the free tiers in order. Tier events
-are logged, not sent to Telegram.
+Sits between OpenClaw and the LLM providers. A chat request goes to the
+preferred tier (the claude-sub subscription) alone first, unless its
+breaker is open; when it does not answer, the remaining free tiers race
+and the first good reply wins (streaming or not). A paid tier is used only
+when the message asks for it (!paid / !claude) and the OpenRouter balance
+is above the floor. Background calls (_llm_call) try the free tiers one at
+a time, preferred first. Tier events are logged, not sent to Telegram.
 """
 
 import asyncio
@@ -14,6 +15,7 @@ import logging
 import os
 import re
 import time
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -122,7 +124,8 @@ def _circuit_open(tier_name: str, probe: bool = True) -> bool:
     through as a probe (``probe=True`` claims it). A failure during the probe
     re-trips immediately (the failure count is still at threshold); a success
     closes the breaker. ``probe=False`` is a read-only status check that
-    never claims the probe slot.
+    never claims the probe slot. Claim only right before the call, and give
+    the slot back with ``_release_probe`` when the call ends.
     """
     state = _circuit_state.get(tier_name)
     if not state:
@@ -140,6 +143,18 @@ def _circuit_open(tier_name: str, probe: bool = True) -> bool:
     if probe:
         state["probe_at"] = now
     return False
+
+
+def _release_probe(tier_name: str) -> None:
+    """Give back a claimed probe whose call said nothing about the tier.
+
+    A lost race, a cancelled request, a busy bridge and a non-answer record
+    neither success nor failure; without this the slot stays taken for a
+    whole cooldown and a recovered tier is skipped. After a recorded result
+    there is no slot left, so calling it then changes nothing.
+    """
+    if state := _circuit_state.get(tier_name):
+        state.pop("probe_at", None)
 
 
 def _record_failure(tier_name: str) -> None:
@@ -272,8 +287,7 @@ def _background_notify(tier_name: str, message: str) -> None:
     logged (no debounce: a dropped line hides the failure being debugged).
     Explicit admin alerts (balance guard) use telegram.notify() directly.
     """
-    clean = message.replace("*", "").replace("`", "")
-    logger.warning("[tier] %s: %s", tier_name, clean)
+    logger.warning("[tier] %s: %s", tier_name, message)
 
 
 async def _balance_guard_alert(remaining: float) -> None:
@@ -397,44 +411,87 @@ def _classify_failure(resp: httpx.Response) -> str:
 # Why each tier last failed (kept until it succeeds), so a skip behind an
 # open breaker can still say what tripped it.
 _tier_failure_reason: dict[str, str] = {}
-# Per-tier outcome of the most recent background _llm_call that failed;
-# empty after one that answered. Read by describe_last_failure().
+# Why each tier did not answer in the current task's latest background call;
+# empty after one that answered. A task's own record, so calls running in
+# parallel cannot erase or mix each other's reasons.
+_call_failures: ContextVar[dict[str, str] | None] = ContextVar(
+    "call_failures", default=None
+)
+# The same record of the call that finished last, whichever task made it:
+# what a caller sees that made no background call itself.
 _last_call_failures: dict[str, str] = {}
+
+
+def _failures() -> dict[str, str]:
+    """The record this task's caller reads: its own, else the last one."""
+    own = _call_failures.get()
+    return _last_call_failures if own is None else own
 
 
 def _note_failure(tier_name: str, reason: str) -> None:
     _tier_failure_reason[tier_name] = reason
-    _last_call_failures[tier_name] = reason
+    _failures()[tier_name] = reason
+
+
+def _fail(tier_name: str, reason: str) -> None:
+    """A background attempt failed: count it against the breaker, keep why."""
+    _record_failure(tier_name)
+    _note_failure(tier_name, reason)
+
+
+def _note_breaker_open(tier_name: str) -> None:
+    """A tier skipped behind its open breaker still says what tripped it."""
+    cause = _tier_failure_reason.get(tier_name)
+    _failures()[tier_name] = f"{cause} (breaker open)" if cause else "breaker open"
 
 
 def describe_last_failure() -> str:
-    """'tier: cause; ...' for the last background call that got no answer."""
-    return _failure_summary(_last_call_failures)
+    """'tier: cause; ...' for this task's last background call, if unanswered."""
+    return _failure_summary(_failures())
 
 
 def tier_failure(tier_name: str) -> str:
     """Why this tier's last call got no answer, or '' after one that did."""
-    return _last_call_failures.get(tier_name, "")
+    return _failures().get(tier_name, "")
 
 
 _RESET_HEADERS = ("x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset")
 
-# Patterns to extract timing from OpenRouter error messages
-_RESET_SECONDS_RE = re.compile(r"(\d+)\s*(?:second|sec|s\b)", re.IGNORECASE)
-_RESET_MINUTES_RE = re.compile(r"(\d+)\s*(?:minute|min|m\b)", re.IGNORECASE)
-_RESET_HOURS_RE = re.compile(r"(\d+)\s*(?:hour|hr|h\b)", re.IGNORECASE)
+# Patterns to extract timing from OpenRouter error messages. Six digits at
+# most: a longer number is no wait time, and would overflow the date math.
+_RESET_SECONDS_RE = re.compile(r"(?<!\d)(\d{1,6})\s*(?:second|sec|s\b)", re.IGNORECASE)
+_RESET_MINUTES_RE = re.compile(r"(?<!\d)(\d{1,6})\s*(?:minute|min|m\b)", re.IGNORECASE)
+_RESET_HOURS_RE = re.compile(r"(?<!\d)(\d{1,6})\s*(?:hour|hr|h\b)", re.IGNORECASE)
+
+
+def _reset_number_at(value: float) -> datetime | None:
+    """When a numeric reset header means, UTC; None if it makes no sense.
+
+    Providers send seconds from now, epoch seconds or epoch milliseconds
+    (OpenRouter), told apart by size: 1e9 seconds is 31 years as a wait and
+    2001 as a date, and 1e11 is the year 5138 as a date.
+    """
+    if not 0 <= value < 1e14:  # also false for nan
+        return None
+    if value < 1e9:
+        return datetime.now(UTC) + timedelta(seconds=value)
+    return datetime.fromtimestamp(value / 1000 if value >= 1e11 else value, tz=UTC)
 
 
 def _header_reset_at(resp: httpx.Response) -> datetime | None:
-    """First reset timestamp in the rate-limit headers (epoch or ISO), UTC."""
+    """First usable reset time in the rate-limit headers, UTC."""
     for header in _RESET_HEADERS:
         value = resp.headers.get(header)
         if not value:
             continue
         try:
-            return datetime.fromtimestamp(float(value), tz=UTC)
-        except (ValueError, OSError):
+            number = float(value)
+        except ValueError:
             pass
+        else:
+            if at := _reset_number_at(number):
+                return at
+            continue
         try:
             at = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
@@ -538,11 +595,13 @@ def _get_rate_limit_detail(resp: httpx.Response) -> str:
 
 # ─── Response Sanitization ────────────────────────────────────────
 
-# Tool keywords the model commonly hallucinates
-_TOOL_KEYWORDS = (
-    r"exec|web_search|web_fetch|cron|write|read|edit|search|browse|"
-    r"tool_call|function_call|subagents?|web_browse"
+# Tool keywords the model commonly hallucinates. The second group are also
+# ordinary words (and <search> is an HTML element), so prose may hold them.
+_TOOL_ONLY_WORDS = (
+    r"exec|web_search|web_fetch|web_browse|tool_call|function_call|subagents?"
 )
+_ORDINARY_TOOL_WORDS = r"cron|write|read|edit|search|browse"
+_TOOL_KEYWORDS = rf"{_TOOL_ONLY_WORDS}|{_ORDINARY_TOOL_WORDS}"
 
 # Closed blocks: [[keyword ... ]] or [[keyword ... [/keyword]]
 _CLOSED_TOOL_BLOCK = re.compile(
@@ -572,25 +631,32 @@ _INNER_TAG = re.compile(
 _XML_TOOL_TAG_NAMES = (
     r"exec|tool_call|function_call|search|browse|cron|write|read|subagents?"
 )
+# A tag right after a backtick is being quoted, not called.
+_NOT_QUOTED = rf"(?!(?<=`)<(?:{_ORDINARY_TOOL_WORDS})\b)"
 _XML_TOOL_TAG = re.compile(
-    rf"<(?P<n1>{_XML_TOOL_TAG_NAMES}):(?P<sx>\w+)\b[^>]*>"
+    rf"{_NOT_QUOTED}<(?P<n1>{_XML_TOOL_TAG_NAMES}):(?P<sx>\w+)\b[^>]*>"
     r"[\s\S]*?"
     r"</(?P=n1):(?P=sx)>"
     r"|"
-    rf"<(?P<n2>{_XML_TOOL_TAG_NAMES})\b[^>]*>"
+    rf"{_NOT_QUOTED}<(?P<n2>{_XML_TOOL_TAG_NAMES})\b[^>]*>"
     r"[\s\S]*?"
     r"</(?P=n2)>",
     re.IGNORECASE,
 )
 # Self-closing XML tags: <exec command="..."/> and <tool_call:paste .../> variants
 _XML_SELF_CLOSING = re.compile(
-    r"<(?:exec|tool_call|function_call|search|browse|cron|write|read|subagents?)"
-    r"(?::\w+)?\b[^/]*/\s*>",
+    rf"{_NOT_QUOTED}<(?:{_XML_TOOL_TAG_NAMES})(?::\w+)?\b[^/<]*/\s*>",
     re.IGNORECASE,
 )
-# Unclosed XML tool tags: <exec ...> or <exec ... (runs to end of string)
+# Unclosed XML tool tags: <exec ...> or <exec ... (runs to end of string).
+# An ordinary word is cut only when it looks like a call: an attribute
+# follows, content sits right against the ">", or the text ends there.
+# "the <search> element" and "a <search element" are prose.
 _XML_UNCLOSED_TAG = re.compile(
-    rf"<(?:{_TOOL_KEYWORDS})\b[\s\S]*$",
+    rf"(?:<(?:{_TOOL_ONLY_WORDS})\b"
+    rf"|{_NOT_QUOTED}<(?:{_ORDINARY_TOOL_WORDS})\b(?::\w+)?"
+    r"(?=\s+[\w-]+\s*=|\s*>(?![ \t,.;:)])|\s*$))"
+    r"[\s\S]*$",
     re.IGNORECASE,
 )
 # Hallucinated metadata tags: <session_status>...</session_status>,
@@ -617,11 +683,23 @@ def _sanitize_response(text: str) -> str:
     return cleaned.strip()
 
 
+# Text that needs no spaces: URLs, and the scripts written without them
+# (Thai, Lao, Tibetan, Burmese, Khmer, Japanese and Chinese, with their
+# punctuation and full-width forms).
+_SPACELESS_TEXT = re.compile(
+    r"https?://\S+"
+    r"|[\u0e00-\u0fff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u9fff"
+    r"\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]+"
+)
+
+
 def _is_garbled(text: str) -> bool:
     """Detect responses with missing spaces (common GLM tokenization issue).
 
-    Normal English has ~15-20% spaces. Below 5% on a 50+ char response is garbled.
+    Normal English has ~15-20% spaces. Below 5% on a 50+ char response is
+    garbled. Each run that needs no spaces counts as one space.
     """
+    text = _SPACELESS_TEXT.sub(" ", text)
     if len(text) < 50:
         return False
     return text.count(" ") / len(text) < 0.05
@@ -743,23 +821,13 @@ def _detect_tier_hint(messages: list[dict]) -> str | None:
     """Check the last user message for an explicit ``!keyword`` routing command.
 
     Only matches keywords prefixed with ``!`` (e.g. ``!paid``, ``!claude``,
-    ``!sub``).  The sender metadata block is stripped first so that
-    incidental mentions of provider names in conversation context never
-    trigger routing.
+    ``!sub``). OpenClaw's envelopes are stripped first, so a display name or
+    a quoted message in its metadata never picks a tier.
     """
-    for text in _user_texts(messages):
-        # Strip sender metadata blocks to avoid false matches
-        text = re.sub(
-            r"sender \(untrusted metadata\):.*?```.*?```",
-            "",
-            text,
-            flags=re.DOTALL,
-        )
-        text_lower = text.lower()
-        for keyword, tier in TIER_HINTS.items():
-            if re.search(rf"(?<!\S)!{re.escape(keyword)}\b", text_lower):
-                return tier
-        break
+    text = _get_last_user_message(messages).lower()
+    for keyword, tier in TIER_HINTS.items():
+        if re.search(rf"(?<!\S)!{re.escape(keyword)}\b", text):
+            return tier
     return None
 
 
@@ -798,6 +866,12 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
     content = message.get("content") or ""
     tool_calls = message.get("tool_calls") or []
     tier = data.get("_clawrange_tier", "")
+    if tool_calls:
+        finish_reason = "tool_calls"
+    elif first_choice.get("finish_reason") == "length":
+        finish_reason = "length"  # cut off at max_tokens: not a finished reply
+    else:
+        finish_reason = "stop"
 
     def _make_chunk(delta: dict, finish_reason: str | None = None) -> str:
         chunk = {
@@ -824,7 +898,7 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
                 {"tool_calls": [{"index": i, **tc} for i, tc in enumerate(tool_calls)]}
             )
         # Final chunk
-        yield _make_chunk({}, finish_reason="tool_calls" if tool_calls else "stop")
+        yield _make_chunk({}, finish_reason=finish_reason)
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -935,13 +1009,23 @@ async def _llm_call(
     tier (OpenRouter `:online`) that performs server-side web search.
     The claude-sub bridge runs with no tools, so it cannot search.
     """
-    _last_call_failures.clear()
-    if web_search:
-        text = await _llm_call_search(prompt, max_tokens)
+    failures: dict[str, str] = {}
+    _call_failures.set(failures)
+    try:
+        if web_search:
+            text = await _llm_call_search(prompt, max_tokens)
+        else:
+            text = await _llm_call_tiers(prompt, max_tokens)
         if text:
-            _last_call_failures.clear()
+            failures.clear()
         return text
+    finally:
+        _last_call_failures.clear()
+        _last_call_failures.update(failures)
 
+
+async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
+    """Try the free tiers one at a time, preferred first, under one deadline."""
     # The tier being tried, so the overall deadline can charge it.
     inflight: list[str] = []
 
@@ -953,7 +1037,7 @@ async def _llm_call(
             # message (!paid / !claude). web_search=True does spend paid
             # :online credit, behind the floor in _llm_call_search.
             if tier.get("paid"):
-                _last_call_failures[tier_name] = "not tried (paid is opt-in)"
+                _failures()[tier_name] = "not tried (paid is opt-in)"
                 continue
             provider = tier["provider"]
             if provider not in PROVIDER_URLS:
@@ -975,7 +1059,7 @@ async def _llm_call(
                         tier_name,
                         describe_balance(),
                     )
-                    _last_call_failures[tier_name] = (
+                    _failures()[tier_name] = (
                         f"out of credit (balance {describe_balance()})"
                     )
                     continue
@@ -985,30 +1069,25 @@ async def _llm_call(
                 logger.info(
                     "background LLM: skip %s: %s is not set", tier_name, env_key
                 )
-                _last_call_failures[tier_name] = f"{env_key} not set"
+                _failures()[tier_name] = f"{env_key} not set"
                 continue
-            # Last gate, so a claimed half-open probe is always really used.
-            if _circuit_open(tier_name):
-                logger.info("background LLM: skip %s: breaker open", tier_name)
-                cause = _tier_failure_reason.get(tier_name)
-                _last_call_failures[tier_name] = (
-                    f"{cause} (breaker open)" if cause else "breaker open"
-                )
-                continue
-
             # If the overall deadline fires first instead, the handler below
             # charges the in-flight tier, so a hang always reaches the breaker.
             budget = min(BACKGROUND_ATTEMPT_TIMEOUT, deadline_at - time.monotonic())
             if budget <= 0:
                 logger.warning("background LLM: deadline reached before %s", tier_name)
                 return None
+            # Last gate, so a claimed half-open probe is always really used.
+            if _circuit_open(tier_name):
+                logger.info("background LLM: skip %s: breaker open", tier_name)
+                _note_breaker_open(tier_name)
+                continue
             inflight[:] = [tier_name]
             text = await _background_attempt(
                 tier_name, provider, tier["models"], prompt, max_tokens, budget
             )
             inflight.clear()
             if text:
-                _last_call_failures.clear()
                 return text
         return None
 
@@ -1024,10 +1103,7 @@ async def _llm_call(
             inflight or "none",
         )
         for tier_name in inflight:
-            _record_failure(tier_name)
-            _note_failure(
-                tier_name, f"no reply within the {LLM_CALL_DEADLINE}s deadline"
-            )
+            _fail(tier_name, f"no reply within the {LLM_CALL_DEADLINE}s deadline")
         return None
 
 
@@ -1078,19 +1154,21 @@ async def _background_attempt(
         )
     except TimeoutError:
         logger.warning("background LLM: %s: no reply within %.0fs", tier_name, timeout)
-        _record_failure(tier_name)
-        _note_failure(tier_name, f"no reply within {timeout:.0f}s")
+        _fail(tier_name, f"no reply within {timeout:.0f}s")
         return None
+    except asyncio.CancelledError:
+        _release_probe(tier_name)
+        raise
     except Exception as exc:
         logger.warning("background LLM: %s: %s: %s", tier_name, type(exc).__name__, exc)
-        _record_failure(tier_name)
-        _note_failure(tier_name, f"connection failed ({type(exc).__name__})")
+        _fail(tier_name, f"connection failed ({type(exc).__name__})")
         return None
 
     if resp.status_code != 200:
         _note_failure(tier_name, _classify_failure(resp))
         if _bridge_skip(resp):
             logger.warning("background LLM: %s: %s", tier_name, resp.text[:200])
+            _release_probe(tier_name)
             return None
         if _is_rate_limited(resp):
             _record_rate_limit(tier_name)
@@ -1127,26 +1205,23 @@ async def _background_attempt(
             type(exc).__name__,
             resp.text[:200],
         )
-        _record_failure(tier_name)
-        _note_failure(tier_name, "malformed reply")
+        _fail(tier_name, "malformed reply")
         return None
     if annotations_out is not None and len(annotations_out) == cited_before:
         logger.warning(
             "background LLM: %s: reply cited no pages: %s", tier_name, resp.text[:200]
         )
-        _record_failure(tier_name)
-        _note_failure(tier_name, "reply cited no pages")
+        _fail(tier_name, "reply cited no pages")
         return None
     if not text and annotations_out is None:
         logger.warning(
             "background LLM: %s: empty reply: %s", tier_name, resp.text[:200]
         )
-        _record_failure(tier_name)
         # A reasoning model can spend all of max_tokens before it answers.
         cause = "empty reply"
         if finish == "length":
             cause += " (max_tokens spent before any answer)"
-        _note_failure(tier_name, cause)
+        _fail(tier_name, cause)
         return None
     _record_success(tier_name)
     _tier_failure_reason.pop(tier_name, None)
@@ -1180,7 +1255,7 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
     """
     search_cfg = CONFIG.get("search")
     if not search_cfg:
-        _last_call_failures[tier_name] = "no search tier configured"
+        _failures()[tier_name] = "no search tier configured"
         return None
 
     # The balance lookup and the attempt share one LLM_CALL_DEADLINE.
@@ -1188,7 +1263,7 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
     env_key = CONFIG["providers"][search_cfg["provider"]]["env_key"]
     if not os.getenv(env_key, ""):
         logger.info("background search: skip: %s is not set", env_key)
-        _last_call_failures[tier_name] = f"{env_key} not set"
+        _failures()[tier_name] = f"{env_key} not set"
         return None
     if not await search_allowed():
         logger.warning(
@@ -1196,21 +1271,18 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
             describe_balance(),
             OPENROUTER_BALANCE_FLOOR,
         )
-        _last_call_failures[tier_name] = (
+        _failures()[tier_name] = (
             f"held by the balance floor (balance {describe_balance()})"
         )
         return None
     budget = deadline_at - time.monotonic()
     if budget <= 0:
         logger.warning("background search: deadline reached before the attempt")
-        _last_call_failures[tier_name] = "deadline reached before the attempt"
+        _failures()[tier_name] = "deadline reached before the attempt"
         return None
     if _circuit_open(tier_name):
         logger.info("background search: skip: %s breaker open", tier_name)
-        cause = _tier_failure_reason.get(tier_name)
-        _last_call_failures[tier_name] = (
-            f"{cause} (breaker open)" if cause else "breaker open"
-        )
+        _note_breaker_open(tier_name)
         return None
     return budget
 
@@ -1268,7 +1340,19 @@ async def search_citations(
     `tier_name` is the breaker and failure key: SITE_SEARCH_TIER for the
     pulse, RESEARCH_SEARCH_TIER for research.
     """
-    _last_call_failures.pop(tier_name, None)
+    failures: dict[str, str] = {}
+    _call_failures.set(failures)
+    try:
+        return await _site_search(query, include_domains, max_results, tier_name)
+    finally:
+        _last_call_failures.pop(tier_name, None)
+        _last_call_failures.update(failures)
+
+
+async def _site_search(
+    query: str, include_domains: list[str], max_results: int, tier_name: str
+) -> list[dict] | None:
+    """The gates, the call and the citation filter of search_citations."""
     budget = await _search_budget(tier_name)
     if budget is None:
         return None
@@ -1357,7 +1441,7 @@ async def _notify_tier_change(tier_name: str) -> None:
     if _last_tier_used is not None and _last_tier_used != tier_name:
         _background_notify(
             f"tier-change:{_last_tier_used}:{tier_name}",
-            f"*Tier switch*: `{_last_tier_used}` to `{tier_name}`",
+            f"Tier switch: {_last_tier_used} to {tier_name}",
         )
     _last_tier_used = tier_name
 
@@ -1393,6 +1477,10 @@ async def _try_single_tier(
 
     When ``failures`` is given, a failed attempt stores a short reason under
     the tier name, so the caller can say what actually went wrong.
+
+    The half-open breaker probe is claimed here, right before the call: a
+    tier that waits behind the preferred one must not hold it, and another
+    request may have taken it in the meantime.
     """
     tier_name = tier["name"]
     provider = tier["provider"]
@@ -1400,6 +1488,10 @@ async def _try_single_tier(
     provider_config = CONFIG["providers"][provider]
     api_key = os.getenv(provider_config["env_key"], "")
     reasons = failures if failures is not None else {}
+
+    if _circuit_open(tier_name):
+        reasons[tier_name] = "breaker open after repeated failures"
+        return None, None
 
     if status_msg_id:
         _spawn_background(telegram.send_typing())
@@ -1423,7 +1515,7 @@ async def _try_single_tier(
         except TimeoutError:
             _record_failure(tier_name)
             reasons[tier_name] = f"no reply within {PROVIDER_TIMEOUT}s"
-            _background_notify(tier_name, f"*Timeout* on `{tier_name}`")
+            _background_notify(tier_name, f"Timeout on {tier_name}")
             return None, None
 
         if resp.status_code == 200:
@@ -1512,7 +1604,7 @@ async def _try_single_tier(
             reasons[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
             _background_notify(
                 tier_name,
-                f"*Rate limited* on `{tier_name}`"
+                f"Rate limited on {tier_name}"
                 + (f"\nResets {reset}" if reset else "")
                 + (f"\n{detail}" if detail else ""),
             )
@@ -1530,16 +1622,14 @@ async def _try_single_tier(
         )
         _background_notify(
             tier_name,
-            f"*Error* on `{tier_name}` (HTTP {resp.status_code}): {resp.text[:200]}",
+            f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
         )
         return None, None
 
     except httpx.HTTPError as exc:
         _record_failure(tier_name)
         reasons[tier_name] = f"network error ({type(exc).__name__})"
-        _background_notify(
-            tier_name, f"*Network error* on `{tier_name}`: {describe(exc)}"
-        )
+        _background_notify(tier_name, f"Network error on {tier_name}: {describe(exc)}")
         return None, None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         # A 200 with a non-JSON body, an empty/odd `choices`, or a non-dict
@@ -1553,6 +1643,10 @@ async def _try_single_tier(
         _record_failure(tier_name)
         reasons[tier_name] = "malformed reply"
         return None, None
+    finally:
+        # Ours to give back: a call ends (PROVIDER_TIMEOUT) well before a
+        # breaker that tripped meanwhile could hand the probe to someone else.
+        _release_probe(tier_name)
 
 
 # ─── Proxy Endpoint ───────────────────────────────────────────────
@@ -1648,13 +1742,13 @@ _TIER_COMMANDS = frozenset(
     }
 )
 
-# Assistant history turns containing these are our own synthetic replies or
-# hallucinated tool syntax; they are stripped before the next request.
 _CONFIRM_CODE_RE = re.compile(
     r"([!/]home\s+confirm\s+)\S+"
 )  # one-time codes stay out of logs
 # Wider than the command itself: any mention hides the line from the log.
 _LEDGER_MENTION_RE = re.compile(r"[!/]ledger\b", re.IGNORECASE)
+# Assistant history turns containing these are our own synthetic replies or
+# hallucinated tool syntax; they are stripped before the next request.
 _POISON_MARKERS: tuple[str, ...] = (
     "temporarily on pause",
     "took too long to respond",
@@ -1702,6 +1796,9 @@ _FILE_ACCESS_HINT = (
     "need a file that is not there, ask the owner to run `make grant "
     "P=<path>` on the host, and never guess what a file contains."
 )
+
+
+TASK_OWN_MESSAGE = "Send `/task` as its own message; nothing was changed."
 
 
 async def _answer_by_code(
@@ -1764,12 +1861,15 @@ async def _answer_by_code(
             brain_db=brain_db, profile=getattr(state, "profile", None)
         )
 
-    # Intercept !task commands — enqueue, list, cancel, reprioritize
-    # Check both full message and last line (fallback when metadata stripping fails)
-    raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
-    task_action = chat_commands._extract_task_command(
-        last_user_msg
-    ) or chat_commands._extract_task_command(raw_last_line)
+    # Intercept !task commands — enqueue, list, cancel, reprioritize. On the
+    # last line of other text only a read runs: that text may be quoted, so
+    # a write is refused, and never handed to a model (TR-027).
+    task_action = chat_commands._extract_task_command(last_user_msg)
+    if task_action is None:
+        raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
+        task_action = chat_commands._extract_task_command(raw_last_line)
+        if task_action is not None and task_action["type"] not in ("list", "tail"):
+            return chat_commands._reply(TASK_OWN_MESSAGE)
     if task_action is not None:
         return await chat_commands._dispatch_task_command(
             task_action, brain_db=brain_db
@@ -1883,6 +1983,42 @@ async def run_command(
     return {"handled": True, "reply": reply}
 
 
+def _is_code_answered(msg: dict) -> bool:
+    """A user turn answered by code: /ledger, or a registered command."""
+    if msg.get("role") != "user":
+        return False
+    text = _get_last_user_message([msg])
+    return (
+        chat_commands._extract_ledger_command(text) is not None
+        or REGISTRY.match(text) is not None
+    )
+
+
+def _is_poisoned(msg: dict) -> bool:
+    """An assistant turn no model should see again.
+
+    Either it holds one of _POISON_MARKERS (synthetic replies, private
+    replies, invented tool syntax), also when its content is a list of text
+    parts, or it defers instead of answering (_is_non_answer), which would
+    teach the model to defer again. A turn with tool_calls is always kept:
+    its tool results would be orphaned, and providers reject that history
+    with a 400.
+    """
+    if msg.get("role") != "assistant" or msg.get("tool_calls"):
+        return False
+    content = msg.get("content")
+    text = _content_text(content)
+    return any(marker in text for marker in _POISON_MARKERS) or (
+        isinstance(content, str) and _is_non_answer(content)
+    )
+
+
+def _forwardable_history(messages: list[dict]) -> list[dict]:
+    """The chat history a model may see: no turn that code answered (money,
+    lists, homelab names) and no poisoned assistant turn."""
+    return [m for m in messages if not _is_code_answered(m) and not _is_poisoned(m)]
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -1911,47 +2047,7 @@ async def chat_completions(
     if answered is not None:
         return _wrap_json_as_sse(answered) if is_stream else answered
 
-    # Earlier /ledger commands are the operator's money, and /todo and /shop
-    # turns were answered by code: drop those user turns from forwarded
-    # history along with their marked replies.
-    def answered_by_code(msg: dict) -> bool:
-        if msg.get("role") != "user":
-            return False
-        text = _get_last_user_message([msg])
-        return (
-            chat_commands._extract_ledger_command(text) is not None
-            or REGISTRY.match(text) is not None
-        )
-
-    messages = [msg for msg in messages if not answered_by_code(msg)]
-
-    # Strip poisoned assistant messages from conversation history.
-    # Uses both static markers (synthetic responses, tool hallucinations)
-    # AND the deferral detector — any assistant message that would fail
-    # _is_non_answer() gets stripped so the model doesn't see its own
-    # previous failures and generate apologies or continued deferrals.
-    # Never drop an assistant turn that carries tool_calls: its tool results
-    # would be left orphaned and providers reject that history with a 400.
-    # Markers are also checked in list-shaped content (text parts), so a
-    # replayed `[homelab]` turn cannot reach a model in either shape.
-    messages = [
-        msg
-        for msg in messages
-        if not (
-            msg.get("role") == "assistant"
-            and not msg.get("tool_calls")
-            and (
-                any(
-                    marker in _content_text(msg.get("content"))
-                    for marker in _POISON_MARKERS
-                )
-                or (
-                    isinstance(msg.get("content"), str)
-                    and _is_non_answer(msg["content"])
-                )
-            )
-        )
-    ]
+    messages = _forwardable_history(messages)
 
     # Allowlist body fields
     body = {k: v for k, v in raw_body.items() if k in ALLOWED_BODY_FIELDS}
@@ -2005,9 +2101,7 @@ async def chat_completions(
             except Exception as exc:
                 logger.warning("status message delete failed: %s", describe(exc))
 
-    if is_stream and isinstance(result, JSONResponse):
-        return _wrap_json_as_sse(result)
-    return result
+    return _wrap_json_as_sse(result) if is_stream else result
 
 
 def _preferred_first(tiers: list[dict]) -> list[dict]:
@@ -2015,24 +2109,14 @@ def _preferred_first(tiers: list[dict]) -> list[dict]:
     return sorted(tiers, key=lambda t: not t.get("preferred"))
 
 
-async def _handle_non_streaming(
-    body: dict,
-    forced_tier: str | None = None,
-    _attempt: int = 0,
-    status_msg_id: int | None = None,
-):
-    """Handle non-streaming requests: preferred tier first, then a race.
+async def _available_tiers(
+    forced_tier: str | None,
+) -> tuple[list[dict], dict[str, str]]:
+    """The tiers this request may call, and why each other one is skipped.
 
-    A preferred tier (the Claude subscription) that is available answers
-    alone, so its quota is spent only on replies it actually serves. If it
-    fails (usage limit, busy, error), the remaining free tiers race: they
-    are dispatched together and the first success wins, so their timeouts
-    do not compound. A usage limit trips the preferred tier's breaker at
-    once, so while it lasts requests go straight to the race.
+    A tier with no key, no URL or no OpenRouter credit is left out silently.
     """
-    # Determine which tiers are available right now
     available: list[dict] = []
-    # Why a tier is not answering: skipped here or failed in the race.
     failures: dict[str, str] = {}
     for tier in CONFIG["tiers"]:
         tier_name = tier["name"]
@@ -2067,41 +2151,34 @@ async def _handle_non_streaming(
                     f"the ${OPENROUTER_BALANCE_FLOOR:.2f} paid floor"
                 )
                 continue
-        # Last gate: claiming the half-open probe slot must mean the tier
-        # really is going to be called.
-        if _circuit_open(tier_name):
+        # Read-only: _try_single_tier claims the half-open probe when it calls.
+        if _circuit_open(tier_name, probe=False):
             failures[tier_name] = "breaker open after repeated failures"
             continue
         available.append(tier)
+    return available, failures
 
-    if not available:
-        print(f"[PROXY] no tiers available: {failures}", flush=True)
-        return _synthetic_response(
-            "I'm temporarily on pause — no LLM tiers are available right now"
-            + (f" ({_failure_summary(failures)})" if failures else "")
-            + ". Try again later."
-        )
 
-    rate_limit_resets: list[tuple[str, int | None]] = []
-    tried: list[str] = []
-    for tier in [t for t in available if t.get("preferred")]:
-        available.remove(tier)
-        tried.append(tier["name"])
-        response, rl_info = await _try_single_tier(tier, body, status_msg_id, failures)
-        if response is not None:
-            await _notify_tier_change(tier["name"])
-            return response
-        if rl_info is not None:
-            rate_limit_resets.append(rl_info)
-        print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
+# (tier name, seconds until its rate limit resets, None when unknown)
+RateLimits = list[tuple[str, int | None]]
 
-    # Race the remaining tiers concurrently — first success wins
+
+async def _race_tiers(
+    tiers: list[dict],
+    body: dict,
+    status_msg_id: int | None,
+    failures: dict[str, str],
+    resets: RateLimits,
+) -> JSONResponse | None:
+    """Call every tier at once; the first good reply wins, the rest are
+    cancelled. None when none answered: ``failures`` and ``resets`` then hold
+    each tier's reason and rate limit."""
     tasks = {
         asyncio.create_task(
             _try_single_tier(tier, body, status_msg_id, failures),
             name=f"tier:{tier['name']}",
         ): tier["name"]
-        for tier in available
+        for tier in tiers
     }
     if tasks:
         print(f"[PROXY] racing {len(tasks)} tiers: {list(tasks.values())}", flush=True)
@@ -2124,47 +2201,50 @@ async def _handle_non_streaming(
                     await _notify_tier_change(winner)
                     return response
                 if rl_info is not None:
-                    rate_limit_resets.append(rl_info)
+                    resets.append(rl_info)
     finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
+    return None
 
-    # All tiers failed — auto-retry if a short reset window exists
-    if _attempt == 0 and rate_limit_resets:
-        known = [secs for _, secs in rate_limit_resets if secs is not None]
-        if known:
-            wait = max(min(known), 2)  # at least 2s to avoid hammering
-            if wait <= MAX_AUTO_RETRY_WAIT:
-                print(f"[PROXY] auto-retrying in {wait}s", flush=True)
-                _background_notify(
-                    "auto-retry",
-                    f"All tiers rate-limited — auto-retrying in {wait}s",
-                )
-                if status_msg_id:
-                    _spawn_background(
-                        telegram.edit_status(
-                            status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
-                        )
-                    )
-                await asyncio.sleep(wait)
-                # Only tiers whose reset window has elapsed by now; a tier
-                # with a longer (or unknown) reset stays tripped.
-                for name, secs in rate_limit_resets:
-                    if secs is not None and secs <= wait:
-                        _circuit_state.pop(name, None)
-                return await _handle_non_streaming(
-                    body,
-                    forced_tier,
-                    _attempt=1,
-                    status_msg_id=status_msg_id,
-                )
 
-    print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
-    raced = {name: failures.get(name, "failed") for name in [*tried, *tasks.values()]}
+def _retry_wait(resets: RateLimits) -> int | None:
+    """Seconds to wait for the soonest known reset, None if not worth it."""
+    known = [secs for _, secs in resets if secs is not None]
+    if not known:
+        return None
+    wait = max(min(known), 2)  # at least 2s to avoid hammering
+    return wait if wait <= MAX_AUTO_RETRY_WAIT else None
+
+
+async def _wait_for_reset(
+    wait: int, resets: RateLimits, status_msg_id: int | None
+) -> None:
+    """Hold the request until the soonest reset, then reopen those tiers."""
+    print(f"[PROXY] auto-retrying in {wait}s", flush=True)
+    _background_notify(
+        "auto-retry", f"All tiers rate-limited — auto-retrying in {wait}s"
+    )
+    if status_msg_id:
+        _spawn_background(
+            telegram.edit_status(
+                status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
+            )
+        )
+    await asyncio.sleep(wait)
+    # Only tiers whose reset window has elapsed by now; a tier with a longer
+    # (or unknown) reset stays tripped.
+    for name, secs in resets:
+        if secs is not None and secs <= wait:
+            _circuit_state.pop(name, None)
+
+
+def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
+    """What the user reads when every tier called has failed."""
     retry = (
         "Try again later."
-        if forced_tier
+        if forced
         else "Send !paid or !claude to use the paid tier, or try again later."
     )
     if all(why.startswith("rate-limited") for why in raced.values()):
@@ -2175,6 +2255,58 @@ async def _handle_non_streaming(
     return _synthetic_response(
         f"I'm temporarily on pause — no tier answered ({_failure_summary(raced)}). "
         f"{retry}"
+    )
+
+
+async def _handle_non_streaming(
+    body: dict,
+    forced_tier: str | None = None,
+    _attempt: int = 0,
+    status_msg_id: int | None = None,
+) -> JSONResponse:
+    """Handle non-streaming requests: preferred tier first, then a race.
+
+    A preferred tier (the Claude subscription) that is available answers
+    alone, so its quota is spent only on replies it actually serves. If it
+    fails (usage limit, busy, error), the remaining free tiers race: they
+    are dispatched together and the first success wins, so their timeouts
+    do not compound. A usage limit trips the preferred tier's breaker at
+    once, so while it lasts requests go straight to the race.
+    """
+    available, failures = await _available_tiers(forced_tier)
+    if not available:
+        print(f"[PROXY] no tiers available: {failures}", flush=True)
+        return _synthetic_response(
+            "I'm temporarily on pause — no LLM tiers are available right now"
+            + (f" ({_failure_summary(failures)})" if failures else "")
+            + ". Try again later."
+        )
+
+    called = [t["name"] for t in _preferred_first(available)]
+    resets: RateLimits = []
+    for tier in [t for t in available if t.get("preferred")]:
+        available.remove(tier)
+        response, rl_info = await _try_single_tier(tier, body, status_msg_id, failures)
+        if response is not None:
+            await _notify_tier_change(tier["name"])
+            return response
+        if rl_info is not None:
+            resets.append(rl_info)
+        print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
+
+    winner = await _race_tiers(available, body, status_msg_id, failures, resets)
+    if winner is not None:
+        return winner
+
+    if _attempt == 0 and (wait := _retry_wait(resets)) is not None:
+        await _wait_for_reset(wait, resets, status_msg_id)
+        return await _handle_non_streaming(
+            body, forced_tier, _attempt=1, status_msg_id=status_msg_id
+        )
+
+    print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
+    return _no_answer_reply(
+        {name: failures.get(name, "failed") for name in called}, bool(forced_tier)
     )
 
 
