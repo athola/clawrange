@@ -14,6 +14,8 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import NamedTuple
 
+from errors import NO_ANSWER
+
 from .models import (
     SOURCES,
     Alert,
@@ -75,7 +77,6 @@ def _ports_text(ports: list[int] | tuple[int, ...] | set[int]) -> str:
 # Sources reached over this machine's own network. The census is served on an
 # internal Docker network, so being offline never explains its failure.
 NETWORK_SOURCES = frozenset({"ha", "kuma"})
-_NO_ANSWER = ("timed out", "connection failed", "request failed")
 
 
 def unanswered(obs: Observation) -> bool:
@@ -88,7 +89,7 @@ def _unanswered(obs: Observation, source: str) -> bool:
         source in NETWORK_SOURCES
         and source in obs.configured
         and getattr(obs, source) is None
-        and obs.errors.get(source, "").startswith(_NO_ANSWER)
+        and obs.errors.get(source, "").startswith(NO_ANSWER)
     )
 
 
