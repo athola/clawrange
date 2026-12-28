@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import time
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -411,24 +412,36 @@ def _classify_failure(resp: httpx.Response) -> str:
 # Why each tier last failed (kept until it succeeds), so a skip behind an
 # open breaker can still say what tripped it.
 _tier_failure_reason: dict[str, str] = {}
-# Per-tier outcome of the most recent background _llm_call that failed;
-# empty after one that answered. Read by describe_last_failure().
+# Why each tier did not answer in the current task's latest background call;
+# empty after one that answered. A task's own record, so calls running in
+# parallel cannot erase or mix each other's reasons.
+_call_failures: ContextVar[dict[str, str] | None] = ContextVar(
+    "call_failures", default=None
+)
+# The same record of the call that finished last, whichever task made it:
+# what a caller sees that made no background call itself.
 _last_call_failures: dict[str, str] = {}
+
+
+def _failures() -> dict[str, str]:
+    """The record this task's caller reads: its own, else the last one."""
+    own = _call_failures.get()
+    return _last_call_failures if own is None else own
 
 
 def _note_failure(tier_name: str, reason: str) -> None:
     _tier_failure_reason[tier_name] = reason
-    _last_call_failures[tier_name] = reason
+    _failures()[tier_name] = reason
 
 
 def describe_last_failure() -> str:
-    """'tier: cause; ...' for the last background call that got no answer."""
-    return _failure_summary(_last_call_failures)
+    """'tier: cause; ...' for this task's last background call, if unanswered."""
+    return _failure_summary(_failures())
 
 
 def tier_failure(tier_name: str) -> str:
     """Why this tier's last call got no answer, or '' after one that did."""
-    return _last_call_failures.get(tier_name, "")
+    return _failures().get(tier_name, "")
 
 
 _RESET_HEADERS = ("x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset")
@@ -985,13 +998,23 @@ async def _llm_call(
     tier (OpenRouter `:online`) that performs server-side web search.
     The claude-sub bridge runs with no tools, so it cannot search.
     """
-    _last_call_failures.clear()
-    if web_search:
-        text = await _llm_call_search(prompt, max_tokens)
+    failures: dict[str, str] = {}
+    _call_failures.set(failures)
+    try:
+        if web_search:
+            text = await _llm_call_search(prompt, max_tokens)
+        else:
+            text = await _llm_call_tiers(prompt, max_tokens)
         if text:
-            _last_call_failures.clear()
+            failures.clear()
         return text
+    finally:
+        _last_call_failures.clear()
+        _last_call_failures.update(failures)
 
+
+async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
+    """Try the free tiers one at a time, preferred first, under one deadline."""
     # The tier being tried, so the overall deadline can charge it.
     inflight: list[str] = []
 
@@ -1003,7 +1026,7 @@ async def _llm_call(
             # message (!paid / !claude). web_search=True does spend paid
             # :online credit, behind the floor in _llm_call_search.
             if tier.get("paid"):
-                _last_call_failures[tier_name] = "not tried (paid is opt-in)"
+                _failures()[tier_name] = "not tried (paid is opt-in)"
                 continue
             provider = tier["provider"]
             if provider not in PROVIDER_URLS:
@@ -1025,7 +1048,7 @@ async def _llm_call(
                         tier_name,
                         describe_balance(),
                     )
-                    _last_call_failures[tier_name] = (
+                    _failures()[tier_name] = (
                         f"out of credit (balance {describe_balance()})"
                     )
                     continue
@@ -1035,7 +1058,7 @@ async def _llm_call(
                 logger.info(
                     "background LLM: skip %s: %s is not set", tier_name, env_key
                 )
-                _last_call_failures[tier_name] = f"{env_key} not set"
+                _failures()[tier_name] = f"{env_key} not set"
                 continue
             # If the overall deadline fires first instead, the handler below
             # charges the in-flight tier, so a hang always reaches the breaker.
@@ -1047,7 +1070,7 @@ async def _llm_call(
             if _circuit_open(tier_name):
                 logger.info("background LLM: skip %s: breaker open", tier_name)
                 cause = _tier_failure_reason.get(tier_name)
-                _last_call_failures[tier_name] = (
+                _failures()[tier_name] = (
                     f"{cause} (breaker open)" if cause else "breaker open"
                 )
                 continue
@@ -1057,7 +1080,6 @@ async def _llm_call(
             )
             inflight.clear()
             if text:
-                _last_call_failures.clear()
                 return text
         return None
 
@@ -1233,7 +1255,7 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
     """
     search_cfg = CONFIG.get("search")
     if not search_cfg:
-        _last_call_failures[tier_name] = "no search tier configured"
+        _failures()[tier_name] = "no search tier configured"
         return None
 
     # The balance lookup and the attempt share one LLM_CALL_DEADLINE.
@@ -1241,7 +1263,7 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
     env_key = CONFIG["providers"][search_cfg["provider"]]["env_key"]
     if not os.getenv(env_key, ""):
         logger.info("background search: skip: %s is not set", env_key)
-        _last_call_failures[tier_name] = f"{env_key} not set"
+        _failures()[tier_name] = f"{env_key} not set"
         return None
     if not await search_allowed():
         logger.warning(
@@ -1249,21 +1271,19 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
             describe_balance(),
             OPENROUTER_BALANCE_FLOOR,
         )
-        _last_call_failures[tier_name] = (
+        _failures()[tier_name] = (
             f"held by the balance floor (balance {describe_balance()})"
         )
         return None
     budget = deadline_at - time.monotonic()
     if budget <= 0:
         logger.warning("background search: deadline reached before the attempt")
-        _last_call_failures[tier_name] = "deadline reached before the attempt"
+        _failures()[tier_name] = "deadline reached before the attempt"
         return None
     if _circuit_open(tier_name):
         logger.info("background search: skip: %s breaker open", tier_name)
         cause = _tier_failure_reason.get(tier_name)
-        _last_call_failures[tier_name] = (
-            f"{cause} (breaker open)" if cause else "breaker open"
-        )
+        _failures()[tier_name] = f"{cause} (breaker open)" if cause else "breaker open"
         return None
     return budget
 
@@ -1321,7 +1341,19 @@ async def search_citations(
     `tier_name` is the breaker and failure key: SITE_SEARCH_TIER for the
     pulse, RESEARCH_SEARCH_TIER for research.
     """
-    _last_call_failures.pop(tier_name, None)
+    failures: dict[str, str] = {}
+    _call_failures.set(failures)
+    try:
+        return await _site_search(query, include_domains, max_results, tier_name)
+    finally:
+        _last_call_failures.pop(tier_name, None)
+        _last_call_failures.update(failures)
+
+
+async def _site_search(
+    query: str, include_domains: list[str], max_results: int, tier_name: str
+) -> list[dict] | None:
+    """The gates, the call and the citation filter of search_citations."""
     budget = await _search_budget(tier_name)
     if budget is None:
         return None

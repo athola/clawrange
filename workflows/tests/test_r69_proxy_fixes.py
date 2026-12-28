@@ -297,3 +297,52 @@ def test_text_that_needs_no_spaces_is_not_garbled(text):
 def test_run_together_english_with_a_url_is_still_garbled():
     text = "Idon'tseeanyactiveresearchsub-agentsrunningrightnow.Letmecheckthat: "
     assert llm_proxy._is_garbled(text + "https://example.com/a") is True
+
+
+# ─── Failure reasons of parallel background calls ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_parallel_calls_keep_their_own_failure_reasons(monkeypatch):
+    async def no_key_call() -> str:
+        """Fails at once, while the other call is still waiting."""
+        await asyncio.sleep(0.01)
+        with monkeypatch.context() as m:
+            m.setattr(llm_proxy, "CONFIG", {**llm_proxy.CONFIG, "search": None})
+            assert await llm_proxy._llm_call("q", web_search=True) is None
+        await asyncio.sleep(0.05)
+        return llm_proxy.describe_last_failure()
+
+    async def slow_call() -> str:
+        assert await llm_proxy._llm_call("q") is None
+        await asyncio.sleep(0.05)
+        return llm_proxy.describe_last_failure()
+
+    async def slow_500():
+        await asyncio.sleep(0.02)
+        return httpx.Response(500, text="down")
+
+    _provider(monkeypatch, {"claude-sub": slow_500, "openrouter": slow_500})
+    slow, search = await asyncio.gather(slow_call(), no_key_call())
+    assert f"{SUB}: HTTP 500" in slow and f"{FREE}: HTTP 500" in slow
+    assert "search" not in slow
+    assert search == "search: no search tier configured"
+
+
+@pytest.mark.asyncio
+async def test_a_background_call_keeps_a_parallel_site_search_reason(monkeypatch):
+    async def site_search() -> str:
+        assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
+        await asyncio.sleep(0.03)
+        return llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER)
+
+    async def answered() -> None:
+        await asyncio.sleep(0.01)
+        assert await llm_proxy._llm_call("q") == "sub"
+
+    _provider(
+        monkeypatch,
+        {"claude-sub": ok_reply("sub"), "openrouter": httpx.Response(502, text="x")},
+    )
+    reason, _ = await asyncio.gather(site_search(), answered())
+    assert reason == "HTTP 502"
