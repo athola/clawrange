@@ -287,8 +287,7 @@ def _background_notify(tier_name: str, message: str) -> None:
     logged (no debounce: a dropped line hides the failure being debugged).
     Explicit admin alerts (balance guard) use telegram.notify() directly.
     """
-    clean = message.replace("*", "").replace("`", "")
-    logger.warning("[tier] %s: %s", tier_name, clean)
+    logger.warning("[tier] %s: %s", tier_name, message)
 
 
 async def _balance_guard_alert(remaining: float) -> None:
@@ -432,6 +431,18 @@ def _failures() -> dict[str, str]:
 def _note_failure(tier_name: str, reason: str) -> None:
     _tier_failure_reason[tier_name] = reason
     _failures()[tier_name] = reason
+
+
+def _fail(tier_name: str, reason: str) -> None:
+    """A background attempt failed: count it against the breaker, keep why."""
+    _record_failure(tier_name)
+    _note_failure(tier_name, reason)
+
+
+def _note_breaker_open(tier_name: str) -> None:
+    """A tier skipped behind its open breaker still says what tripped it."""
+    cause = _tier_failure_reason.get(tier_name)
+    _failures()[tier_name] = f"{cause} (breaker open)" if cause else "breaker open"
 
 
 def describe_last_failure() -> str:
@@ -1069,10 +1080,7 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
             # Last gate, so a claimed half-open probe is always really used.
             if _circuit_open(tier_name):
                 logger.info("background LLM: skip %s: breaker open", tier_name)
-                cause = _tier_failure_reason.get(tier_name)
-                _failures()[tier_name] = (
-                    f"{cause} (breaker open)" if cause else "breaker open"
-                )
+                _note_breaker_open(tier_name)
                 continue
             inflight[:] = [tier_name]
             text = await _background_attempt(
@@ -1095,10 +1103,7 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
             inflight or "none",
         )
         for tier_name in inflight:
-            _record_failure(tier_name)
-            _note_failure(
-                tier_name, f"no reply within the {LLM_CALL_DEADLINE}s deadline"
-            )
+            _fail(tier_name, f"no reply within the {LLM_CALL_DEADLINE}s deadline")
         return None
 
 
@@ -1149,16 +1154,14 @@ async def _background_attempt(
         )
     except TimeoutError:
         logger.warning("background LLM: %s: no reply within %.0fs", tier_name, timeout)
-        _record_failure(tier_name)
-        _note_failure(tier_name, f"no reply within {timeout:.0f}s")
+        _fail(tier_name, f"no reply within {timeout:.0f}s")
         return None
     except asyncio.CancelledError:
         _release_probe(tier_name)
         raise
     except Exception as exc:
         logger.warning("background LLM: %s: %s: %s", tier_name, type(exc).__name__, exc)
-        _record_failure(tier_name)
-        _note_failure(tier_name, f"connection failed ({type(exc).__name__})")
+        _fail(tier_name, f"connection failed ({type(exc).__name__})")
         return None
 
     if resp.status_code != 200:
@@ -1202,26 +1205,23 @@ async def _background_attempt(
             type(exc).__name__,
             resp.text[:200],
         )
-        _record_failure(tier_name)
-        _note_failure(tier_name, "malformed reply")
+        _fail(tier_name, "malformed reply")
         return None
     if annotations_out is not None and len(annotations_out) == cited_before:
         logger.warning(
             "background LLM: %s: reply cited no pages: %s", tier_name, resp.text[:200]
         )
-        _record_failure(tier_name)
-        _note_failure(tier_name, "reply cited no pages")
+        _fail(tier_name, "reply cited no pages")
         return None
     if not text and annotations_out is None:
         logger.warning(
             "background LLM: %s: empty reply: %s", tier_name, resp.text[:200]
         )
-        _record_failure(tier_name)
         # A reasoning model can spend all of max_tokens before it answers.
         cause = "empty reply"
         if finish == "length":
             cause += " (max_tokens spent before any answer)"
-        _note_failure(tier_name, cause)
+        _fail(tier_name, cause)
         return None
     _record_success(tier_name)
     _tier_failure_reason.pop(tier_name, None)
@@ -1282,8 +1282,7 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
         return None
     if _circuit_open(tier_name):
         logger.info("background search: skip: %s breaker open", tier_name)
-        cause = _tier_failure_reason.get(tier_name)
-        _failures()[tier_name] = f"{cause} (breaker open)" if cause else "breaker open"
+        _note_breaker_open(tier_name)
         return None
     return budget
 
@@ -1442,7 +1441,7 @@ async def _notify_tier_change(tier_name: str) -> None:
     if _last_tier_used is not None and _last_tier_used != tier_name:
         _background_notify(
             f"tier-change:{_last_tier_used}:{tier_name}",
-            f"*Tier switch*: `{_last_tier_used}` to `{tier_name}`",
+            f"Tier switch: {_last_tier_used} to {tier_name}",
         )
     _last_tier_used = tier_name
 
@@ -1516,7 +1515,7 @@ async def _try_single_tier(
         except TimeoutError:
             _record_failure(tier_name)
             reasons[tier_name] = f"no reply within {PROVIDER_TIMEOUT}s"
-            _background_notify(tier_name, f"*Timeout* on `{tier_name}`")
+            _background_notify(tier_name, f"Timeout on {tier_name}")
             return None, None
 
         if resp.status_code == 200:
@@ -1605,7 +1604,7 @@ async def _try_single_tier(
             reasons[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
             _background_notify(
                 tier_name,
-                f"*Rate limited* on `{tier_name}`"
+                f"Rate limited on {tier_name}"
                 + (f"\nResets {reset}" if reset else "")
                 + (f"\n{detail}" if detail else ""),
             )
@@ -1623,16 +1622,14 @@ async def _try_single_tier(
         )
         _background_notify(
             tier_name,
-            f"*Error* on `{tier_name}` (HTTP {resp.status_code}): {resp.text[:200]}",
+            f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
         )
         return None, None
 
     except httpx.HTTPError as exc:
         _record_failure(tier_name)
         reasons[tier_name] = f"network error ({type(exc).__name__})"
-        _background_notify(
-            tier_name, f"*Network error* on `{tier_name}`: {describe(exc)}"
-        )
+        _background_notify(tier_name, f"Network error on {tier_name}: {describe(exc)}")
         return None, None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         # A 200 with a non-JSON body, an empty/odd `choices`, or a non-dict
@@ -1743,13 +1740,13 @@ _TIER_COMMANDS = frozenset(
     }
 )
 
-# Assistant history turns containing these are our own synthetic replies or
-# hallucinated tool syntax; they are stripped before the next request.
 _CONFIRM_CODE_RE = re.compile(
     r"([!/]home\s+confirm\s+)\S+"
 )  # one-time codes stay out of logs
 # Wider than the command itself: any mention hides the line from the log.
 _LEDGER_MENTION_RE = re.compile(r"[!/]ledger\b", re.IGNORECASE)
+# Assistant history turns containing these are our own synthetic replies or
+# hallucinated tool syntax; they are stripped before the next request.
 _POISON_MARKERS: tuple[str, ...] = (
     "temporarily on pause",
     "took too long to respond",
@@ -2106,9 +2103,7 @@ async def chat_completions(
             except Exception as exc:
                 logger.warning("status message delete failed: %s", describe(exc))
 
-    if is_stream and isinstance(result, JSONResponse):
-        return _wrap_json_as_sse(result)
-    return result
+    return _wrap_json_as_sse(result) if is_stream else result
 
 
 def _preferred_first(tiers: list[dict]) -> list[dict]:
@@ -2121,7 +2116,7 @@ async def _handle_non_streaming(
     forced_tier: str | None = None,
     _attempt: int = 0,
     status_msg_id: int | None = None,
-):
+) -> JSONResponse:
     """Handle non-streaming requests: preferred tier first, then a race.
 
     A preferred tier (the Claude subscription) that is available answers
