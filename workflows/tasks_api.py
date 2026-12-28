@@ -9,7 +9,7 @@ from brain_db import TaskStatus
 
 class TaskCreate(BaseModel):
     description: str = Field(min_length=1, max_length=4000)
-    priority: int = 3  # 1=urgent, 3=normal, 5=low
+    priority: int = Field(default=3, ge=1, le=5)  # 1=urgent, 3=normal, 5=low
     # user (via !task / API) or system (heartbeat-generated). Internal
     # producers (persona, schedule, scan) write via brain_db directly, so the
     # public API can't impersonate them.

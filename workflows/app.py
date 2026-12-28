@@ -3,12 +3,13 @@
 import json
 import logging
 import os
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 import auth
 import embeddings
@@ -101,6 +102,7 @@ def init_profile(
     the connector-sync route can be tested offline.
     """
     app.state.profile_error = None
+    app.state.persona_error = None
     if profile is None:
         try:
             profile = load_profile()
@@ -137,7 +139,11 @@ def init_profile(
             if render_all(profile, {"soul": soul}, approved).get("soul"):
                 logger.info("init_profile: rendered persona -> %s", soul)
     except Exception as exc:
-        logger.warning("init_profile: persona render skipped: %s", exc)
+        # A path that can't be written is only logged by render_all: in the
+        # read-only container that is every boot. Raising means the persona
+        # itself is broken, so no other render will work either.
+        app.state.persona_error = f"{type(exc).__name__}: {exc}"
+        logger.error("init_profile: persona render failed: %s", exc)
 
     if profile.crm:
         crm = get_adapter(profile.crm)
@@ -169,6 +175,8 @@ async def lifespan(app: FastAPI):
     problems = list(scheduler_mod.scheduler_state()["errors"])
     if getattr(app.state, "profile_error", None):
         problems.append(f"profile: {app.state.profile_error}")
+    if getattr(app.state, "persona_error", None):
+        problems.append(f"persona render: {app.state.persona_error}")
     if problems:
         with telegram.alert_source("startup"):
             await notify("Workflows started degraded:\n- " + "\n- ".join(problems))
@@ -447,15 +455,21 @@ def get_project(slug: str, brain_db: Brain):
 
 @router.post("/projects")
 def upsert_project(body: ProjectCreate, brain_db: Brain):
-    return brain_db.upsert_project(
-        body.slug,
-        body.owner,
-        body.repo,
-        body.topics,
-        body.subreddits,
-        body.search_terms,
-        body.posture,
-    )
+    try:
+        return brain_db.upsert_project(
+            body.slug,
+            body.owner,
+            body.repo,
+            body.topics,
+            body.subreddits,
+            body.search_terms,
+            body.posture,
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"another project already tracks {body.owner}/{body.repo}",
+        ) from exc
 
 
 @router.delete("/projects/{slug}")
@@ -477,6 +491,9 @@ class ScheduleCreate(BaseModel):
 
 
 class SchedulePatch(BaseModel):
+    # A misspelled field is an error, not a 200 that changed nothing.
+    model_config = ConfigDict(extra="forbid")
+
     cron: str | None = None
     kwargs: dict | None = None
     paused: bool | None = None
@@ -538,16 +555,21 @@ async def create_schedule(
         validate_schedule(body.kind, body.cron, body.kwargs)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    sched = await add_schedule(
-        scheduler,
-        brain_db,
-        body.id,
-        body.name,
-        body.kind,
-        body.cron,
-        body.kwargs,
-    )
-    return sched
+    try:
+        return await add_schedule(
+            scheduler,
+            brain_db,
+            body.id,
+            body.name,
+            body.kind,
+            body.cron,
+            body.kwargs,
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"another schedule is already named '{body.name}'",
+        ) from exc
 
 
 @router.patch("/sched/{schedule_id}")
@@ -557,11 +579,15 @@ async def update_schedule(
     """Apply every field in the body: cron and kwargs first, then paused.
 
     A bad edit fails with 400 before anything changes, so a request that
-    also asks to resume cannot leave the old schedule running.
+    also asks to resume cannot leave the old schedule running. A resume
+    whose job cannot be registered is a 409. ``schedule_id`` may be the
+    schedule's name.
     """
     existing = brain_db.get_schedule(schedule_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Schedule not found")
+    # Found by id or name; everything below writes by id.
+    schedule_id = existing["id"]
     result: dict[str, Any] | None = existing
 
     if body.cron is not None or body.kwargs is not None:
@@ -589,18 +615,18 @@ async def update_schedule(
     if body.paused is True:
         result = await pause_schedule(scheduler, brain_db, schedule_id)
     elif body.paused is False:
-        result = await resume_schedule(scheduler, brain_db, schedule_id)
+        try:
+            result = await resume_schedule(scheduler, brain_db, schedule_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return result
 
 
 @router.delete("/sched/{schedule_id}")
 async def delete_schedule(schedule_id: str, brain_db: Brain, scheduler: LiveScheduler):
-    if not await remove_schedule(
-        scheduler,
-        brain_db,
-        schedule_id,
-    ):
+    existing = brain_db.get_schedule(schedule_id)
+    if not existing or not await remove_schedule(scheduler, brain_db, existing["id"]):
         raise HTTPException(status_code=404, detail="Schedule not found")
     return {"deleted": True}
 
@@ -621,16 +647,37 @@ def _bad_gateway(source: str, exc: Exception | str) -> HTTPException:
     return HTTPException(status_code=502, detail=f"{source} search failed: {exc}")
 
 
+class RedditScan(BaseModel):
+    topic: str = ""
+    subreddits: list[str] | None = None
+    project_slug: str | None = None
+    since: str = "7d"
+    limit: int = Field(default=25, ge=1)
+    deliver_to_telegram: bool = True
+
+
+class GithubScan(BaseModel):
+    kind: str = "repos"
+    topic: str = ""
+    project_slug: str | None = None
+    min_stars: int = 0
+    language: str | None = None
+    limit: int = Field(default=25, ge=1)
+
+
+class WebScan(BaseModel):
+    prompt: str = ""
+
+
 @router.post("/scan/reddit")
-async def scan_reddit(body: dict[str, Any], brain_db: Brain):
-    topic = body.get("topic", "")
+async def scan_reddit(body: RedditScan, brain_db: Brain):
+    topic = body.topic
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
 
-    subreddits = body.get("subreddits", [])
-    project_slug = body.get("project_slug")
-
-    subreddits = tenant_profile.resolve_subreddits(brain_db, subreddits, project_slug)
+    subreddits = tenant_profile.resolve_subreddits(
+        brain_db, body.subreddits, body.project_slug
+    )
 
     if reddit_search.retired():
         raise HTTPException(status_code=503, detail=reddit_search.RETIRED_REASON)
@@ -638,14 +685,14 @@ async def scan_reddit(body: dict[str, Any], brain_db: Brain):
         results = await reddit_search.search_subreddits(
             topic,
             subreddits,
-            since=body.get("since", "7d"),
-            limit_per_sub=body.get("limit", 25),
+            since=body.since,
+            limit_per_sub=body.limit,
         )
     except UpstreamError as exc:
         raise _bad_gateway("reddit", exc) from exc
 
     task_id = None
-    if body.get("deliver_to_telegram", True) and results:
+    if body.deliver_to_telegram and results:
         desc = f"Reddit scan: '{topic}' found {len(results)} posts across {subreddits}"
         task = brain_db.create_task(desc, priority=3, source="scan")
         task_id = task["id"]
@@ -660,11 +707,11 @@ async def scan_reddit(body: dict[str, Any], brain_db: Brain):
 
 
 @router.post("/scan/github")
-async def scan_github(body: dict[str, Any], brain_db: Brain):
-    kind = body.get("kind", "repos")
+async def scan_github(body: GithubScan, brain_db: Brain):
+    kind = body.kind
 
     if kind == "self_traffic":
-        project_slug = body.get("project_slug")
+        project_slug = body.project_slug
         if not project_slug:
             raise HTTPException(
                 status_code=400, detail="project_slug required for self_traffic"
@@ -677,7 +724,7 @@ async def scan_github(body: dict[str, Any], brain_db: Brain):
         )
         return {"traffic": traffic.model_dump() if traffic else None}
 
-    topic = body.get("topic", "")
+    topic = body.topic
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
 
@@ -690,14 +737,12 @@ async def scan_github(body: dict[str, Any], brain_db: Brain):
         if kind == "repos":
             results: list = await github_search.search_repos(
                 topic,
-                min_stars=body.get("min_stars", 0),
-                language=body.get("language"),
-                limit=body.get("limit", 25),
+                min_stars=body.min_stars,
+                language=body.language,
+                limit=body.limit,
             )
         else:
-            results = await github_search.search_issues(
-                topic, limit=body.get("limit", 25)
-            )
+            results = await github_search.search_issues(topic, limit=body.limit)
     except UpstreamError as exc:
         raise _bad_gateway("github", exc) from exc
     return {
@@ -709,8 +754,8 @@ async def scan_github(body: dict[str, Any], brain_db: Brain):
 
 
 @router.post("/scan/web")
-async def scan_web(body: dict[str, Any]):
-    prompt = body.get("prompt", "")
+async def scan_web(body: WebScan):
+    prompt = body.prompt
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
 
@@ -732,7 +777,7 @@ class ResearchRequest(BaseModel):
     topic: str
     channels: list[research.ResearchChannel] | None = None
     subreddits: list[SubredditName] | None = None
-    limit: int = 10
+    limit: int = Field(default=10, ge=1)
     since: str = "30d"
     min_stars: int = 50
 
