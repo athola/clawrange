@@ -121,10 +121,11 @@ def test_confirm_sends_the_code(monkeypatch):
     ]
 
 
-def test_threshold_text_that_is_not_a_number_never_calls(monkeypatch):
-    with pytest.raises(ToolError):
+@pytest.mark.parametrize("value", ["abc", "\u00b2", "-1"])
+def test_threshold_text_that_is_not_a_number_never_calls(monkeypatch, value):
+    with pytest.raises(ToolError, match="whole number"):
         _run(
             monkeypatch,
             "monitoring_change_propose",
-            {"kind": "threshold", "name": "flood_threshold", "value": "abc"},
+            {"kind": "threshold", "name": "flood_threshold", "value": value},
         )

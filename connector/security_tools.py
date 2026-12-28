@@ -118,7 +118,7 @@ def register(mcp: FastMCP, call: Call) -> None:
             body["name"] = name
         if value is not None:
             if kind == "threshold" and isinstance(value, str):
-                if not value.strip().isdigit():
+                if not value.strip().isdecimal():
                     raise ToolError("A threshold value must be a whole number")
                 value = int(value.strip())
             body["value"] = value
