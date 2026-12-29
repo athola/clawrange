@@ -232,41 +232,20 @@ async def hot_pulse_generator(
             logger.warning("hot_pulse: window: %s", exc)
             return
 
-    held = False
-    searched = True
-    window_label = window
-    if reddit_search.retired() and not reddit_web.configured():
-        best_for_post, outage, source = {}, False, "reddit"
-        searched = False
-        health_note = "reddit retired; web search not configured"
-    elif reddit_search.retired():
-        web = await _collect_web_pulse_candidates(
-            brain_db,
-            projects,
-            scan_subreddits,
-            min_relevance,
-            web_max_age_days,
-            web_max_results,
-            web_min_interval_minutes,
-        )
-        best_for_post = web.candidates
-        outage, source, health_note = web.failed_all, "web search", web.note
-        held = web.held
-        days = min(web_max_age_days, reddit_web.MAX_AGE_DAYS_CAP)
-        window_label = f"{days}d, via web search"
-    else:
-        # One health spans the fire so an outage is visible in the status
-        # row instead of reading as a quiet "0 picks" cycle.
-        health = reddit_search.SearchHealth()
-        best_for_post = await _collect_pulse_candidates(
-            brain_db, projects, scan_subreddits, health, window, min_relevance
-        )
-        outage, source = health.requests > 0 and health.ok == 0, "reddit"
-        health_note = health.summary() if health.requests else "no reddit requests"
-    if searched and not held and not outage:
+    scan = await _scan_for_pulse(
+        brain_db,
+        projects,
+        scan_subreddits,
+        window,
+        min_relevance,
+        web_max_age_days,
+        web_max_results,
+        web_min_interval_minutes,
+    )
+    if scan.searched and not scan.held and not scan.outage:
         post_picks._record_impressions(brain_db, scan_subreddits, project_sub_sets)
     by_project, by_project_by_category = _cap_pulse_picks(
-        best_for_post, max_per_project
+        scan.candidates, max_per_project
     )
     n_picks = sum(len(v) for v in by_project.values())
 
@@ -275,12 +254,12 @@ async def hot_pulse_generator(
     # fires bypass run_schedule_now (which is what normally writes
     # those fields), so without this the schedule looks stale and the
     # operator can't distinguish "scheduler dead" from "no fresh hits".
-    if held:
-        status = f"{source} held, 0 picks ({health_note})"
-    elif outage:
-        status = f"{source} outage, 0 picks ({health_note})"
+    if scan.held:
+        status = f"{scan.source} held, 0 picks ({scan.note})"
+    elif scan.outage:
+        status = f"{scan.source} outage, 0 picks ({scan.note})"
     else:
-        status = f"ok ({n_picks} picks; {health_note})"
+        status = f"ok ({n_picks} picks; {scan.note})"
     common._record_status(brain_db, schedule_id, status)
 
     if not any(by_project.values()):
@@ -292,13 +271,13 @@ async def hot_pulse_generator(
         logger.warning(
             "hot_pulse: heartbeat — no fresh comment-worthy posts in "
             "last %s (scanned %d subs across %d projects)",
-            window_label,
+            scan.window_label,
             len(scan_subreddits),
             len(projects),
         )
         return
 
-    pulse = _render_pulse(projects, by_project_by_category, window_label)
+    pulse = _render_pulse(projects, by_project_by_category, scan.window_label)
     # Split at the 4096-char limit: an oversized message is rejected
     # whole by Telegram and every pick in it would be lost.
     sent, total = await telegram.notify_long(pulse)
@@ -313,24 +292,97 @@ async def hot_pulse_generator(
         )
         return
 
-    # Cross-project mark_seen: a delivered post is marked seen for ALL
-    # tracked projects, not just the one that owned it this fire. Plugs
-    # the cross-fire dedup leak where the same post otherwise pingpongs
-    # between projects on consecutive fires (loser project's
-    # is_seen(post, slug) check returns False because only the owner
-    # was marked).
-    all_slugs = [p["slug"] for p in projects]
-    for slug, picks in by_project.items():
-        for post, _rel in picks:
-            for s in all_slugs:
-                brain_db.mark_seen("reddit_pulse", post.id, s)
-            brain_db.record_subreddit_hit(post.subreddit, slug)
-
+    _mark_pulse_delivered(brain_db, [p["slug"] for p in projects], by_project)
     _LAST_HOT_PULSE_DELIVERY_AT = now
     logger.info(
         "hot_pulse: delivered %d fresh posts across %d projects",
         sum(len(v) for v in by_project.values()),
         sum(1 for v in by_project.values() if v),
+    )
+
+
+def _mark_pulse_delivered(
+    brain_db, slugs: list[str], by_project: dict[str, list[tuple[RedditPost, float]]]
+) -> None:
+    """After a full delivery: never resurface these posts, and count their
+    subreddits' hits.
+
+    A delivered post is marked seen for ALL tracked projects (`slugs`), not
+    just the one that owned it this fire. Plugs the cross-fire dedup leak
+    where the same post otherwise pingpongs between projects on consecutive
+    fires (loser project's is_seen(post, slug) check returns False because
+    only the owner was marked).
+    """
+    for slug, picks in by_project.items():
+        for post, _rel in picks:
+            for s in slugs:
+                brain_db.mark_seen("reddit_pulse", post.id, s)
+            brain_db.record_subreddit_hit(post.subreddit, slug)
+
+
+@dataclass
+class _PulseScan:
+    """One fire's candidates, where they came from and how the search went."""
+
+    candidates: dict[str, tuple[dict, RedditPost, float, str]]
+    source: str
+    note: str
+    window_label: str
+    outage: bool = False
+    held: bool = False
+    searched: bool = True
+
+
+async def _scan_for_pulse(
+    brain_db,
+    projects: list[dict],
+    scan_subreddits: list[str],
+    window: str,
+    min_relevance: float,
+    web_max_age_days: int,
+    web_max_results: int,
+    web_min_interval_minutes: int,
+) -> _PulseScan:
+    """Search Reddit, or the web while Reddit is retired."""
+    if reddit_search.retired() and not reddit_web.configured():
+        return _PulseScan(
+            {},
+            "reddit",
+            "reddit retired; web search not configured",
+            window,
+            searched=False,
+        )
+    if reddit_search.retired():
+        web = await _collect_web_pulse_candidates(
+            brain_db,
+            projects,
+            scan_subreddits,
+            min_relevance,
+            web_max_age_days,
+            web_max_results,
+            web_min_interval_minutes,
+        )
+        days = min(web_max_age_days, reddit_web.MAX_AGE_DAYS_CAP)
+        return _PulseScan(
+            web.candidates,
+            "web search",
+            web.note,
+            f"{days}d, via web search",
+            outage=web.failed_all,
+            held=web.held,
+        )
+    # One health spans the fire so an outage is visible in the status
+    # row instead of reading as a quiet "0 picks" cycle.
+    health = reddit_search.SearchHealth()
+    candidates = await _collect_pulse_candidates(
+        brain_db, projects, scan_subreddits, health, window, min_relevance
+    )
+    return _PulseScan(
+        candidates,
+        "reddit",
+        health.summary() if health.requests else "no reddit requests",
+        window,
+        outage=health.requests > 0 and health.ok == 0,
     )
 
 
