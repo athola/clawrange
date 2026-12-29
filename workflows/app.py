@@ -31,7 +31,7 @@ from brain_db import BrainDB, TaskStatus
 from crm import get_adapter
 from crm_api import create_crm_router
 from errors import UpstreamError, describe
-from generators import seed_from_profile
+from generators.seeding import seed_from_profile
 from homelab_api import create_homelab_router
 from llm_proxy import router as llm_router
 from persona import render_all

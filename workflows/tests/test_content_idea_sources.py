@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-import generators
+from generators import ideas
 
 
 @pytest.fixture
@@ -39,7 +39,7 @@ def _done(db, description: str, result: str, status: str = "completed") -> None:
 
 async def _run(db) -> list[str]:
     """One run; returns every idea queued so far, oldest first."""
-    await generators.content_idea_generator(db, schedule_id="ci")
+    await ideas.content_idea_generator(db, schedule_id="ci")
     tasks = sorted(db.list_tasks(), key=lambda t: t["created_at"])
     return [t["description"] for t in tasks if t["description"].startswith("Content")]
 
@@ -98,8 +98,8 @@ async def test_an_older_strong_session_does_not_hide_newer_research(db):
     _session(db, "strong", 1.0)
     assert len(await _run(db)) == 1
     _done(db, "research:tome: agent memory", TOME)
-    ideas = await _run(db)
-    assert len(ideas) == 2 and "agent memory" in ideas[1]
+    found = await _run(db)
+    assert len(found) == 2 and "agent memory" in found[1]
     assert len(await _run(db)) == 2
     assert "no new findings since" in db.get_schedule("ci")["last_status"]
 

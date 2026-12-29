@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-import generators
+from generators import GENERATORS, money
 from paper import service
 from tenant_profile import Profile
 from tests.helpers import LEDGER_BLOCK, PAPER_BLOCK, log_ledger_entry, pending_descs
@@ -42,12 +42,12 @@ def _status(brain_db):
 
 
 def test_registered_in_generators():
-    assert generators.GENERATORS["paper_sleeves"] is generators.paper_sleeves_generator
+    assert GENERATORS["paper_sleeves"] is money.paper_sleeves_generator
 
 
 @pytest.mark.asyncio
 async def test_success_records_status_and_sends_nothing(paper_env, brain_db):
-    await generators.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
     assert _status(brain_db) == "ok (crypto-trend +6)"
     assert paper_env["sent"] == []
     assert paper_env["runs"][0]["key"] == "k"
@@ -60,8 +60,8 @@ async def test_failure_alerts_once_per_day(paper_env, brain_db):
         "source": "tiingo",
         "reason": "HTTP 503",
     }
-    await generators.paper_sleeves_generator(brain_db)
-    await generators.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
     assert _status(brain_db).startswith("error: etf-dual-momentum (tiingo): HTTP 503")
     assert len(paper_env["sent"]) == 1
     assert (
@@ -79,7 +79,7 @@ async def test_no_paper_block_is_a_no_op(monkeypatch, brain_db):
         raise AssertionError("must not run")
 
     monkeypatch.setattr(service, "run_sleeves", boom)
-    await generators.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
 
 
 @pytest.mark.asyncio
@@ -88,7 +88,7 @@ async def test_queued_review_carries_paper_lines(paper_env, brain_db, monkeypatc
         service, "summary_lines", lambda db, cfg: ["crypto-trend active since x: ok"]
     )
     log_ledger_entry(brain_db)
-    await generators.income_review_generator(brain_db)
+    await money.income_review_generator(brain_db)
     [desc] = pending_descs(brain_db=brain_db)
     assert "Paper (simulated, never traded): crypto-trend active since x: ok." in desc
 
@@ -96,7 +96,7 @@ async def test_queued_review_carries_paper_lines(paper_env, brain_db, monkeypatc
 @pytest.mark.asyncio
 async def test_paper_activity_alone_still_nudges(paper_env, brain_db, monkeypatch):
     monkeypatch.setattr(service, "summary_lines", lambda db, cfg: ["line"])
-    await generators.income_review_generator(brain_db)
+    await money.income_review_generator(brain_db)
     assert pending_descs(brain_db=brain_db) == []
     assert "No ledger entries since" in paper_env["sent"][-1]
 
@@ -112,8 +112,8 @@ async def test_broken_config_is_an_error_not_a_skip(
         return Profile(name="t", raw={"paper": {**PAPER_BLOCK, "fee_bps": -1}})
 
     monkeypatch.setattr("tenant_profile.load_profile", load)
-    await generators.paper_sleeves_generator(brain_db)
-    await generators.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
     assert _status(brain_db).startswith("error: paper config")
     assert paper_env["runs"] == []
     assert len(paper_env["sent"]) == 1
@@ -124,7 +124,7 @@ async def test_no_paper_block_says_so_on_the_schedule(paper_env, brain_db, monke
     monkeypatch.setattr(
         "tenant_profile.load_profile", lambda *a, **k: Profile(name="t", raw={})
     )
-    await generators.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
     assert _status(brain_db) == "skipped: no paper block"
     assert paper_env["sent"] == []
 
@@ -138,7 +138,7 @@ async def test_broken_hash_chain_stops_the_run_and_alerts(
     monkeypatch.setattr(
         store, "verify_chain", lambda db: {"ok": False, "broken_id": 7, "rows": 6}
     )
-    await generators.paper_sleeves_generator(brain_db)
+    await money.paper_sleeves_generator(brain_db)
     assert _status(brain_db).startswith("error: paper_events hash chain breaks at id 7")
     assert paper_env["runs"] == []
     assert len(paper_env["sent"]) == 1
@@ -149,7 +149,7 @@ def test_review_lines_name_a_broken_config(monkeypatch, brain_db):
         "tenant_profile.load_profile",
         lambda *a, **k: Profile(name="t", raw={"paper": {"sleeves": []}}),
     )
-    (line,) = generators._paper_lines(brain_db, None)
+    (line,) = money._paper_lines(brain_db, None)
     assert "unavailable" in line
 
 
@@ -160,5 +160,5 @@ def test_review_lines_name_a_broken_chain(paper_env, brain_db, monkeypatch):
     monkeypatch.setattr(
         store, "verify_chain", lambda db: {"ok": False, "broken_id": 7, "rows": 6}
     )
-    lines = generators._paper_lines(brain_db, None)
+    lines = money._paper_lines(brain_db, None)
     assert "fine" in lines and any("hash chain breaks at id 7" in x for x in lines)

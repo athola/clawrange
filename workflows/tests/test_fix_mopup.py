@@ -15,11 +15,11 @@ import pytest
 from apscheduler.events import EVENT_JOB_ERROR, JobExecutionEvent
 
 import digest
-import generators
 import heartbeat
 import llm_proxy
 import scheduler as sch
 import telegram
+from generators import crm_jobs
 from reddit_search import SearchHealth
 from tenant_profile import Profile
 from tests.helpers import patch_balance
@@ -190,7 +190,7 @@ class TestGeneratorsSurviveMissingSchedule:
     def test_pipeline_unknown_connector_warns(self, db, caplog):
         with caplog.at_level(logging.WARNING, logger="clawrange.generators"):
             out = asyncio.run(
-                generators.pipeline_generator(
+                crm_jobs.pipeline_generator(
                     db, connector="nope", profile=_crm_profile(), schedule_id="gone"
                 )
             )
@@ -200,7 +200,7 @@ class TestGeneratorsSurviveMissingSchedule:
     def test_crm_digest_warns(self, db, crm, caplog):
         with caplog.at_level(logging.WARNING, logger="clawrange.generators"):
             out = asyncio.run(
-                generators.crm_digest_generator(
+                crm_jobs.crm_digest_generator(
                     db, queries=[], profile=_crm_profile(), crm=crm, schedule_id="gone"
                 )
             )
@@ -210,7 +210,7 @@ class TestGeneratorsSurviveMissingSchedule:
     def test_existing_schedule_still_gets_its_status(self, db):
         db.upsert_schedule("lead", "L", "pipeline", "0 * * * *")
         asyncio.run(
-            generators.pipeline_generator(
+            crm_jobs.pipeline_generator(
                 db, connector="nope", profile=_crm_profile(), schedule_id="lead"
             )
         )

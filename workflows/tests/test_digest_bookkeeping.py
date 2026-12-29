@@ -8,12 +8,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import generators
 import reddit_search
 import reddit_web
 import scheduler
 import telegram
 from crm.sqlite_adapter import SQLiteCRM
+from generators import crm_jobs, morning, pulse
 from reddit_search import RedditPost
 from tests.helpers import crm_profile
 
@@ -55,16 +55,16 @@ def wire(monkeypatch):
         reddit_search, "search_all", AsyncMock(side_effect=lambda *a, **k: w.everywhere)
     )
     monkeypatch.setattr(
-        generators.rundown, "gather_other_channels", AsyncMock(return_value=([], []))
+        morning.rundown, "gather_other_channels", AsyncMock(return_value=([], []))
     )
-    monkeypatch.setattr(generators.rundown, "synthesize", AsyncMock(return_value=None))
+    monkeypatch.setattr(morning.rundown, "synthesize", AsyncMock(return_value=None))
     monkeypatch.setattr(telegram, "notify_long", deliver)
-    monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+    monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
     return w
 
 
 async def _digest(db) -> None:
-    await generators.morning_digest_generator(db, extra_subreddits=[])
+    await morning.morning_digest_generator(db, extra_subreddits=[])
 
 
 def _impressions(db) -> int:
@@ -138,26 +138,26 @@ async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
 ):
     _project(brain_db, "p", "x")
 
-    async def pulse() -> int:
-        await generators.hot_pulse_generator(
+    async def run_pulse() -> int:
+        await pulse.hot_pulse_generator(
             brain_db, extra_subreddits=[], quiet_hours_start=0, quiet_hours_end=0
         )
         return _impressions(brain_db)
 
     monkeypatch.setattr(reddit_search, "retired", lambda: True)
     monkeypatch.setattr(reddit_web, "configured", lambda: False)
-    assert await pulse() == 0
+    assert await run_pulse() == 0
 
     web = AsyncMock(
-        return_value=generators._WebPulse({}, "held", failed_all=False, held=True)
+        return_value=pulse._WebPulse({}, "held", failed_all=False, held=True)
     )
     monkeypatch.setattr(reddit_web, "configured", lambda: True)
-    monkeypatch.setattr(generators, "_collect_web_pulse_candidates", web)
-    assert await pulse() == 0
-    web.return_value = generators._WebPulse({}, "down", failed_all=True, held=False)
-    assert await pulse() == 0
-    web.return_value = generators._WebPulse({}, "ok", failed_all=False, held=False)
-    assert await pulse() == 1
+    monkeypatch.setattr(pulse, "_collect_web_pulse_candidates", web)
+    assert await run_pulse() == 0
+    web.return_value = pulse._WebPulse({}, "down", failed_all=True, held=False)
+    assert await run_pulse() == 0
+    web.return_value = pulse._WebPulse({}, "ok", failed_all=False, held=False)
+    assert await run_pulse() == 1
 
 
 @pytest.mark.asyncio
@@ -166,7 +166,7 @@ async def test_a_pulse_with_an_unreadable_window_says_so(brain_db, wire):
     _project(brain_db, "p", "x")
     brain_db.upsert_schedule("hot_pulse", "HP", "hot_pulse", "0 * * * *")
     wire.curated = [_post("zz1", "x")]
-    await generators.hot_pulse_generator(
+    await pulse.hot_pulse_generator(
         brain_db, window="1 day", quiet_hours_start=0, quiet_hours_end=0
     )
     status = brain_db.get_schedule("hot_pulse")["last_status"]
@@ -197,7 +197,7 @@ async def test_the_crm_digest_status_counts_failed_queries(
     brain_db, wire, crm, queries, start, names
 ):
     brain_db.upsert_schedule("cd", "CD", "crm_digest", "0 8 * * *")
-    await generators.crm_digest_generator(
+    await crm_jobs.crm_digest_generator(
         brain_db, queries=queries, profile=crm_profile(), crm=crm, schedule_id="cd"
     )
     status = brain_db.get_schedule("cd")["last_status"]
@@ -211,7 +211,7 @@ async def test_an_undelivered_crm_digest_is_retried_even_when_every_query_failed
     """The boot catch-up re-runs a failed delivery, not an error."""
     brain_db.upsert_schedule("cd", "CD", "crm_digest", "0 8 * * *")
     wire.ok = False
-    await generators.crm_digest_generator(
+    await crm_jobs.crm_digest_generator(
         brain_db, queries=["nope"], profile=crm_profile(), crm=crm, schedule_id="cd"
     )
     status = brain_db.get_schedule("cd")["last_status"]
@@ -220,7 +220,7 @@ async def test_an_undelivered_crm_digest_is_retried_even_when_every_query_failed
 
 @pytest.mark.asyncio
 async def test_lead_data_cannot_break_the_crm_digest_markdown(brain_db, wire, crm):
-    await generators.crm_digest_generator(
+    await crm_jobs.crm_digest_generator(
         brain_db,
         queries=["leads_by_status", "nope_a"],
         profile=crm_profile(),

@@ -35,7 +35,8 @@ import tenant_profile
 import watchdog
 from clock import local_label, utcnow
 from errors import describe
-from generators import GENERATORS, _record_status, _redact_urls
+from generators import GENERATORS
+from generators.common import _record_status, _redact_urls
 from watchdog import register as register_watchdog
 
 logger = logging.getLogger("clawrange.scheduler")

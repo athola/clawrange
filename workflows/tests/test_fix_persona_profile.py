@@ -29,7 +29,7 @@ from crm_api import create_crm_router
 from deal_sources import _ebay_listing
 from deals import Listing, WatchTarget, classify, load_targets
 from errors import UpstreamError
-from generators import pipeline_generator
+from generators.crm_jobs import pipeline_generator
 from persona import render_all
 from persona_api import create_persona_router
 from tenant_profile import Profile, ProfileError, load_profile, validate

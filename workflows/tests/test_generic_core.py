@@ -373,22 +373,22 @@ class TestMarketAndAudienceFromProfile:
 
 class TestIncomeReviewChecklist:
     def test_default_is_generic(self, monkeypatch):
-        import generators
+        from generators import money
 
         monkeypatch.setattr(
             tenant_profile,
             "load_profile",
             lambda name=None: tenant_profile.Profile("x", {}),
         )
-        text = generators._income_review_checklist()
+        text = money._income_review_checklist()
         assert "P&L" in text and "$" not in text
 
     def test_profile_block_overrides(self, monkeypatch):
-        import generators
+        from generators import money
 
         prof = tenant_profile.Profile("x", {"income_review": {"checklist": "Mine."}})
         monkeypatch.setattr(tenant_profile, "load_profile", lambda name=None: prof)
-        assert generators._income_review_checklist() == "Mine."
+        assert money._income_review_checklist() == "Mine."
 
 
 def test_report_header_survives_unknown_scheduler_tz(monkeypatch):

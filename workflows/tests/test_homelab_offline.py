@@ -220,14 +220,14 @@ def test_health_is_not_offline_once_the_stretch_ended_in_quiet_mode(rig):
 
 
 def test_schedule_status_says_offline(rig, monkeypatch):
-    import generators
+    from generators import common, homelab_jobs
 
-    monkeypatch.setattr(generators, "_homelab_config", lambda p: CFG)
+    monkeypatch.setattr(homelab_jobs, "_homelab_config", lambda p: CFG)
     monkeypatch.setattr(telegram, "notify", rig.notify)
     seen = []
-    monkeypatch.setattr(generators, "_record_status", lambda db, sid, s: seen.append(s))
+    monkeypatch.setattr(common, "_record_status", lambda db, sid, s: seen.append(s))
     rig.online, rig.error = False, "connection failed"
-    asyncio.run(generators.homelab_watch_generator(rig.db))
+    asyncio.run(homelab_jobs.homelab_watch_generator(rig.db))
     assert "this machine is offline" in seen[0]
 
 
