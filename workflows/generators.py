@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import statistics
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,10 +24,12 @@ from zoneinfo import ZoneInfo
 import deal_sources
 import deals
 import github_search
+import heartbeat
 import llm_proxy
 import persona_learning as pl
 import reddit_search
 import reddit_web
+import research_router
 import rundown
 import telegram
 import tenant_profile
@@ -48,10 +51,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("clawrange.generators")
 
-# In-memory throttle state for the hot_pulse generator. The cron fires
-# every 5 minutes (heartbeat), but Telegram delivery is gated to once
-# per `min_delivery_interval_minutes` (default 15min) to keep the
-# operator's chat from getting spammed. Resets on workflows restart —
+# In-memory throttle state for the hot_pulse generator. However often the
+# schedule fires, Telegram delivery is gated to once per
+# `min_delivery_interval_minutes` (default 15min) to keep the operator's
+# chat from getting spammed. Resets on workflows restart —
 # acceptable for a single-uvicorn-worker service where restarts are
 # rare and a one-off extra delivery after restart is harmless.
 _LAST_HOT_PULSE_DELIVERY_AT: datetime | None = None
@@ -59,7 +62,7 @@ _LAST_HOT_PULSE_DELIVERY_AT: datetime | None = None
 # Tracks whether the most recent hot_pulse fire was suppressed by the
 # quiet-hours gate. Used so we write the schedule status row exactly
 # once per night (on the boundary fire entering quiet hours) instead
-# of 60 times — keeps the schedule history readable when the operator
+# of on every fire — keeps the schedule history readable when the operator
 # wakes up. Flag flips back to False on the first non-quiet fire,
 # which then naturally writes "ok (N picks)" / "throttled" status as
 # part of the normal flow.
@@ -278,6 +281,74 @@ def _task_text(value: object, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+# Findings without a score of their own, on the research scale: a deep dig
+# outranks most single hits, a routed heartbeat task about equals one.
+_TOME_RELEVANCE = 0.8
+_ROUTED_RELEVANCE = 0.5
+_MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+
+
+def _prose(line: str) -> str:
+    """A Markdown line's words: no links, marks or leading bullet."""
+    text = re.sub(r"https?://\S+", "", _MD_LINK.sub(r"\1", line))
+    text = re.sub(r"[*_`#>|]", "", text)
+    return re.sub(r"^\W*(?:\d+[.)\]]\s+)?", "", text).strip(" -:()[]")
+
+
+def _task_finding(task: dict) -> dict | None:
+    """What a completed research task found, as a finding, or None.
+
+    The tome bridge and the heartbeat's research route leave their answer on
+    the task, not in a research session.
+    """
+    desc, result = task["description"], task.get("result") or ""
+    if tome := heartbeat._TOME_TASK_RE.match(desc):
+        topic = desc[tome.end() :].strip()
+        lines = [ln for ln in result.splitlines() if len(_prose(ln).split()) > 2]
+        if not lines:
+            return None
+        cited = [ln for ln in lines if research_router.links_in(ln)]
+        line = (cited or lines)[0]
+        links = research_router.links_in(line) or research_router.links_in(result)
+        return {
+            "topic": topic,
+            "title": _prose(line),
+            "url": links[0] if links else "",
+            "relevance": _TOME_RELEVANCE,
+        }
+    if result.startswith(research_router.RESEARCH_RESULT_PREFIX):
+        found = research_router.top_finding(result)
+        if found:
+            title, url = found
+            return {
+                "topic": desc,
+                "title": title,
+                "url": url,
+                "relevance": _ROUTED_RELEVANCE,
+            }
+    return None
+
+
+def _best_findings(brain_db, window: int) -> tuple[list[dict], str]:
+    """The best finding of each of the `window` newest pieces of research
+    (sessions and research tasks), strongest first and newest first on a
+    tie, and when the newest of them finished."""
+    found: list[tuple[str, dict]] = []
+    for s in brain_db.list_research_sessions(limit=window):
+        findings = (brain_db.get_research_session(s["id"]) or {}).get("findings")
+        if findings:
+            best = max(findings, key=lambda f: f.get("relevance") or 0)
+            found.append((s.get("created_at") or "", {**best, "topic": s["topic"]}))
+    for task in brain_db.list_tasks(status="completed"):
+        if finding := _task_finding(task):
+            found.append((task.get("completed_at") or "", finding))
+    found.sort(key=lambda item: item[0], reverse=True)
+    found = found[:window]
+    newest = found[0][0] if found else ""
+    found.sort(key=lambda item: item[1].get("relevance") or 0, reverse=True)
+    return [f for _, f in found], newest
+
+
 async def content_idea_generator(
     brain_db,
     project_slugs: list[str] | None = None,
@@ -287,9 +358,12 @@ async def content_idea_generator(
 ) -> None:
     """Turn recent research findings into content ideas per project.
 
-    Reads the most recent `sessions_window` research sessions from
-    the brain and, for each tracked project, enqueues a single
-    content-idea task with the strongest finding from that pool.
+    Reads the `sessions_window` most recent pieces of research from the
+    brain (research sessions, finished tome tasks and research the heartbeat
+    ran) and, for each tracked project, enqueues a single content-idea task:
+    the strongest finding that has not been an idea yet, at most one per
+    piece of research. Without that rule one strong old session would hide
+    everything found after it.
 
     The generated task is intended to be picked up by the assistant (or
     the operator) and elaborated into one of:
@@ -310,22 +384,11 @@ async def content_idea_generator(
         record("skipped: no tracked projects")
         return
 
-    sessions = brain_db.list_research_sessions(limit=sessions_window)
-    candidate_findings: list[dict] = []
-    for s in sessions:
-        loaded = brain_db.get_research_session(s["id"])
-        if not loaded:
-            continue
-        for f in loaded.get("findings", []):
-            candidate_findings.append({**f, "topic": s["topic"]})
-
-    if not candidate_findings:
+    findings, newest = _best_findings(brain_db, sessions_window)
+    if not findings:
         record("skipped: no recent research findings")
         return
 
-    # Highest-relevance first, but still cap one idea per project per run.
-    candidate_findings.sort(key=lambda f: f.get("relevance", 0), reverse=True)
-    top = candidate_findings[0]
     # Every status: a handled idea for the same finding must not come back
     # tomorrow just because it is no longer pending.
     existing = {t["description"] for t in brain_db.list_tasks()}
@@ -337,34 +400,33 @@ async def content_idea_generator(
         topics = project_list(project, "topics")
         topic_hint = ", ".join(topics[:3]) if topics else slug
 
-        # Some channels (e.g. TRIZ analogies) carry no URL; cite without
-        # the parens rather than rendering a dangling "()" in the task.
-        citation = f" ({_task_text(top['url'], 300)})" if top.get("url") else ""
-        desc = (
-            f"Content idea for {slug}: research on '{_task_text(top['topic'])}' "
-            f'surfaced "{_task_text(top["title"])}"{citation}. '
-            f"Draft three angles - "
-            f"(1) technical post tying this to {topic_hint}, "
-            f"(2) useful Reddit/HN comment offering specifics, "
-            f"(3) short X thread on the lesson. "
-            f"Posture: {posture}"
-        )
-        if desc in existing:
-            logger.info("content_idea: %s already has this idea, skipping", slug)
-            continue
-        brain_db.create_task(desc, priority=3, source="schedule")
-        queued += 1
-        logger.info(
-            "content_idea: enqueued idea for %s based on session %s",
-            slug,
-            top.get("session_id", "unknown"),
-        )
-    newest = (sessions[0].get("created_at") or "") if sessions else ""
+        for finding in findings:
+            # Some channels (e.g. TRIZ analogies) carry no URL; cite without
+            # the parens rather than rendering a dangling "()" in the task.
+            url = finding.get("url")
+            citation = f" ({_task_text(url, 300)})" if url else ""
+            desc = (
+                f"Content idea for {slug}: research on "
+                f"'{_task_text(finding['topic'])}' "
+                f'surfaced "{_task_text(finding["title"])}"{citation}. '
+                f"Draft three angles - "
+                f"(1) technical post tying this to {topic_hint}, "
+                f"(2) useful Reddit/HN comment offering specifics, "
+                f"(3) short X thread on the lesson. "
+                f"Posture: {posture}"
+            )
+            if desc not in existing:
+                brain_db.create_task(desc, priority=3, source="schedule")
+                queued += 1
+                logger.info("content_idea: enqueued idea for %s", slug)
+                break
+        else:
+            logger.info("content_idea: %s has every idea already", slug)
     if queued:
         record(f"queued {queued} ideas")
     else:
-        # The same top finding wins until new research lands, so this is
-        # what a stalled research feed looks like from here.
+        # Every finding was an idea already until new research lands, so
+        # this is what a stalled research feed looks like from here.
         record(f"skipped: no new findings since {newest[:10] or '?'}")
 
 
@@ -526,8 +588,6 @@ def _scan_plan(
     tracked project matches. ``scan_subreddits`` is the union of every
     project's subreddits plus the extras; ``project_sub_sets`` holds each
     project's lowercased subreddits for case-insensitive affinity checks.
-    Records one search impression per (subreddit, project) pair, the
-    denominator for the stats table's hit rate.
     """
     projects = _tracked_projects(brain_db, project_slugs)
     if not projects:
@@ -544,6 +604,15 @@ def _scan_plan(
     scan_subreddits = sorted(
         set(extras) | {s for p in projects for s in project_list(p, "subreddits")}
     )
+    return projects, scan_subreddits, project_sub_sets
+
+
+def _record_impressions(
+    brain_db, scan_subreddits: list[str], project_sub_sets: dict[str, set[str]]
+) -> None:
+    """One search impression per (subreddit, project) pair, the denominator
+    of the stats table's hit rate. Call it only when a search got an answer:
+    a run that asked nothing would lower every rate."""
     brain_db.record_subreddit_searches(
         [
             (sub, slug, sub.lower() in subs)
@@ -551,7 +620,6 @@ def _scan_plan(
             for sub in scan_subreddits
         ]
     )
-    return projects, scan_subreddits, project_sub_sets
 
 
 async def morning_digest_generator(
@@ -606,6 +674,8 @@ async def morning_digest_generator(
     best_for_post, scores_by_sub = await _collect_digest_candidates(
         brain_db, projects, scan_subreddits, project_sub_sets, health
     )
+    if not (reddit_search.retired() or (health.requests and not health.ok)):
+        _record_impressions(brain_db, scan_subreddits, project_sub_sets)
     picks_by_project = _tier_digest_picks(
         projects,
         best_for_post,
@@ -621,13 +691,18 @@ async def morning_digest_generator(
     # 🆕 section AND, once delivered, recorded as hits in subreddit_stats
     # so they accumulate toward the auto-promote threshold (≥5 hits in 14d).
     emerging_picks_by_project = await _discover_emerging(
-        brain_db, projects, project_sub_sets, health=health
+        brain_db,
+        projects,
+        project_sub_sets,
+        health=health,
+        taken={p.id for picks in picks_by_project.values() for p, _ in picks},
     )
 
-    # Auto-promote any non-curated subs that have crossed the threshold
-    # since the last digest. Mutates project.subreddits + stamps the
-    # stats row promoted_at, so the next run treats it as curated.
-    newly_promoted = _promote_emerging_subreddits(brain_db, projects)
+    # Non-curated subs that crossed the auto-promote threshold since the
+    # last digest. The report names them, and only a delivered report
+    # promotes them: otherwise a failed send changes the project's list and
+    # the owner is never told.
+    promotions = _find_promotions(brain_db, projects)
 
     # Evidence from every channel. Reddit picks keep their tiering; the
     # other channels degrade independently so one outage never empties
@@ -650,7 +725,7 @@ async def morning_digest_generator(
         evidence=evidence,
         statuses=statuses,
         synthesis=synthesis,
-        coverage=_render_subreddit_report(brain_db, projects, newly_promoted),
+        coverage=_render_subreddit_report(brain_db, projects, promotions),
         now=datetime.now(UTC),
         policy=policy,
     )
@@ -661,7 +736,8 @@ async def morning_digest_generator(
     counts = (
         f"{len(evidence)} items, "
         f"{sum(len(v) for v in picks_by_project.values())} reddit picks, "
-        f"{len(newly_promoted)} promoted, synthesis {'ok' if synthesis else 'off'}"
+        f"{len(promotions) if sent == total else 0} promoted, "
+        f"synthesis {'ok' if synthesis else 'off'}"
     )
     status = _delivery_status(sent, total, counts)
     _record_status(brain_db, schedule_id, status)
@@ -670,7 +746,13 @@ async def morning_digest_generator(
         logger.warning("morning_digest: %s; not marking seen", status)
         return
 
-    _mark_digest_delivered(brain_db, picks_by_project, emerging_picks_by_project)
+    _mark_digest_delivered(
+        brain_db,
+        [p["slug"] for p in projects],
+        picks_by_project,
+        emerging_picks_by_project,
+    )
+    _promote_subreddits(brain_db, promotions)
     logger.info("morning_digest: %s", status)
 
 
@@ -796,18 +878,25 @@ def _tier_digest_picks(
 
 def _mark_digest_delivered(
     brain_db,
+    slugs: list[str],
     picks_by_project: dict[str, list[tuple[RedditPost, bool]]],
     emerging_picks_by_project: dict[str, list[RedditPost]],
 ) -> None:
     """After a full delivery: never resurface these posts, and count their
-    subreddits' hits toward curation and auto-promotion."""
+    subreddits' hits toward curation and auto-promotion.
+
+    A post is marked seen for every project (`slugs`), as the pulse does:
+    marked for its owner alone, it comes back tomorrow under the next one.
+    """
     for slug, picks in picks_by_project.items():
         for post, _is_bonus in picks:
-            brain_db.mark_seen("reddit_post", post.id, slug)
+            for s in slugs:
+                brain_db.mark_seen("reddit_post", post.id, s)
             brain_db.record_subreddit_hit(post.subreddit, slug)
     for slug, emerging_posts in emerging_picks_by_project.items():
         for post in emerging_posts:
-            brain_db.mark_seen("reddit_post", post.id, slug)
+            for s in slugs:
+                brain_db.mark_seen("reddit_post", post.id, s)
             brain_db.record_subreddit_search(post.subreddit, slug, is_curated=False)
             brain_db.record_subreddit_hit(post.subreddit, slug)
 
@@ -818,14 +907,17 @@ async def _discover_emerging(
     project_sub_sets: dict[str, set[str]],
     cap_per_project: int = 2,
     health: reddit_search.SearchHealth | None = None,
+    taken: set[str] | None = None,
 ) -> dict[str, list[RedditPost]]:
     """Search /r/all for each project's first term; return posts in
     non-curated subreddits that pass the project's strict relevance
     filter, capped per project. Records nothing: the caller records the
     stat hits and marks the picks seen only after delivery, so a re-run
-    never re-counts a post toward auto-promotion.
+    never re-counts a post toward auto-promotion. Posts in `taken`, and ones
+    an earlier project here took, are left out: a post appears once a report.
     """
 
+    taken = set(taken or ())
     out: dict[str, list[RedditPost]] = {}
     for project in projects:
         slug = project["slug"]
@@ -856,47 +948,49 @@ async def _discover_emerging(
             rel = _score_relevance(post, topics, terms)
             if rel <= 0:
                 continue
-            # Skip posts already surfaced in earlier digests.
-            if brain_db.is_seen("reddit_post", post.id, slug):
+            # Skip posts already surfaced in this digest or an earlier one.
+            if post.id in taken or brain_db.is_seen("reddit_post", post.id, slug):
                 continue
             emerging.append((post, rel))
 
         if emerging:
             emerging.sort(key=_engagement_rank, reverse=True)
             out[slug] = [p for p, _ in emerging[:cap_per_project]]
+            taken.update(p.id for p in out[slug])
     return out
 
 
-def _promote_emerging_subreddits(
+def _find_promotions(
     brain_db,
     projects: list[dict],
     min_hits: int = 5,
     window_days: int = 14,
 ) -> list[tuple[str, str]]:
-    """Auto-promote non-curated subs that crossed the (≥min_hits in
-    window_days) threshold. Mutates project.subreddits via
-    add_project_subreddit and stamps the stats row promoted_at.
-    Returns list of (project_slug, subreddit) pairs newly promoted."""
-    promoted: list[tuple[str, str]] = []
+    """(project_slug, subreddit) pairs of non-curated subs that crossed the
+    (≥min_hits in window_days) threshold. Changes nothing."""
+    found: list[tuple[str, str]] = []
     for project in projects:
         slug = project["slug"]
-        candidates = brain_db.find_promotion_candidates(
-            slug, min_hits=min_hits, window_days=window_days
-        )
-        for c in candidates:
-            sub = c["subreddit"]
-            if brain_db.add_project_subreddit(slug, sub):
-                brain_db.mark_subreddit_promoted(sub, slug)
-                promoted.append((slug, sub))
-                logger.info(
-                    "morning_digest: auto-promoted r/%s to %s subreddits "
-                    "(%d hits since %s)",
-                    sub,
-                    slug,
-                    c["hits"],
-                    c.get("first_hit_at", "?"),
-                )
-    return promoted
+        listed = {s.lower() for s in project_list(project, "subreddits")}
+        found += [
+            (slug, c["subreddit"])
+            for c in brain_db.find_promotion_candidates(
+                slug, min_hits=min_hits, window_days=window_days
+            )
+            if c["subreddit"].lower() not in listed
+        ]
+    return found
+
+
+def _promote_subreddits(brain_db, promotions: list[tuple[str, str]]) -> None:
+    """Add each sub to its project's list and stamp the stats row
+    promoted_at, so the next run treats it as curated."""
+    for slug, sub in promotions:
+        if brain_db.add_project_subreddit(slug, sub):
+            brain_db.mark_subreddit_promoted(sub, slug)
+            logger.info(
+                "morning_digest: auto-promoted r/%s to %s subreddits", sub, slug
+            )
 
 
 def _render_subreddit_report(
@@ -1102,10 +1196,21 @@ async def hot_pulse_generator(
         return
     projects, scan_subreddits, project_sub_sets = plan
 
+    if not reddit_search.retired():
+        try:
+            reddit_search._parse_since_hours(window)
+        except ValueError as exc:
+            # Every search would fail on it, which reads as a quiet cycle.
+            _record_status(brain_db, schedule_id, f"error: window: {exc}")
+            logger.warning("hot_pulse: window: %s", exc)
+            return
+
     held = False
+    searched = True
     window_label = window
     if reddit_search.retired() and not reddit_web.configured():
         best_for_post, outage, source = {}, False, "reddit"
+        searched = False
         health_note = "reddit retired; web search not configured"
     elif reddit_search.retired():
         web = await _collect_web_pulse_candidates(
@@ -1131,6 +1236,8 @@ async def hot_pulse_generator(
         )
         outage, source = health.requests > 0 and health.ok == 0, "reddit"
         health_note = health.summary() if health.requests else "no reddit requests"
+    if searched and not held and not outage:
+        _record_impressions(brain_db, scan_subreddits, project_sub_sets)
     by_project, by_project_by_category = _cap_pulse_picks(
         best_for_post, max_per_project
     )
@@ -1452,19 +1559,30 @@ def _seed_schedules_from_profile(brain_db, profile) -> list[dict]:
     """Idempotently register the profile's baseline schedules.
 
     Only inserts when the schedule_id is missing so hand-edits to cron,
-    kwargs, or paused state via the /sched API survive reboots.
+    kwargs, or paused state via the /sched API survive reboots. A name the
+    operator already uses for another schedule skips only that one: this
+    runs in startup, where raising would keep the API that can undo it down.
     """
     out: list[dict] = []
     for spec in profile.schedules:
         existing = brain_db.get_schedule(spec["id"])
         if existing is None:
-            row = brain_db.upsert_schedule(
-                spec["id"],
-                spec["name"],
-                spec["kind"],
-                spec["cron"],
-                spec.get("kwargs"),
-            )
+            try:
+                row = brain_db.upsert_schedule(
+                    spec["id"],
+                    spec["name"],
+                    spec["kind"],
+                    spec["cron"],
+                    spec.get("kwargs"),
+                )
+            except sqlite3.IntegrityError as exc:
+                logger.warning(
+                    "seed_schedules: schedule %s not created, its name %r is taken: %s",
+                    spec["id"],
+                    spec["name"],
+                    exc,
+                )
+                continue
             out.append(row)
             logger.info("seed_schedules: created %s", spec["id"])
         else:
@@ -1478,21 +1596,33 @@ def seed_from_profile(brain_db, profile) -> list[dict]:
     Safe to call on every boot; upsert_project uses ON CONFLICT to preserve
     hand-edits to topics/subreddits/posture. Also registers the profile's
     baseline schedules so a fresh deploy gets its standing jobs without
-    manual /sched setup.
+    manual /sched setup. A repo already tracked under another slug skips
+    that project and seeds the rest.
     """
     out: list[dict] = []
     for spec in profile.projects:
         existing = brain_db.get_project(spec["slug"])
         if existing is None:
-            row = brain_db.upsert_project(
-                spec["slug"],
-                spec["owner"],
-                spec["repo"],
-                topics=spec.get("topics", []),
-                subreddits=spec.get("subreddits", []),
-                search_terms=spec.get("search_terms", []),
-                posture=spec.get("posture", ""),
-            )
+            try:
+                row = brain_db.upsert_project(
+                    spec["slug"],
+                    spec["owner"],
+                    spec["repo"],
+                    topics=spec.get("topics", []),
+                    subreddits=spec.get("subreddits", []),
+                    search_terms=spec.get("search_terms", []),
+                    posture=spec.get("posture", ""),
+                )
+            except sqlite3.IntegrityError as exc:
+                logger.warning(
+                    "seed_from_profile: project %s not created, %s/%s is "
+                    "already tracked: %s",
+                    spec["slug"],
+                    spec["owner"],
+                    spec["repo"],
+                    exc,
+                )
+                continue
             out.append(row)
             logger.info("seed_from_profile: created project %s", spec["slug"])
         else:
@@ -1588,7 +1718,7 @@ async def pipeline_generator(
     delivery = ""
     if counts["written"]:
         sent, total = await telegram.notify_long(
-            f"Lead sync ({connector}): {counts['written']} written "
+            f"Lead sync ({rundown._escape_md(connector)}): {counts['written']} written "
             f"({counts['fetched']} fetched, {counts['kept']} kept)."
         )
         if sent < total:
@@ -1631,23 +1761,32 @@ async def crm_digest_generator(
         return None
 
     templates = profile.query_templates()
+    # Escaped: names and lead data hold "_" and "*", and one unpaired mark
+    # makes Telegram refuse the whole message as Markdown.
     lines = ["*CRM digest*", ""]
+    failed = 0
     for qname in queries:
         template = find_template(templates, qname)
         if template is None:
-            lines.append(f"{qname}: (unknown template)")
+            failed += 1
+            lines.append(rundown._escape_md(f"{qname}: (unknown template)"))
             continue
         try:
             rows = run_query(adapter, template, {})
-            lines.append(_format_rows(template, rows))
+            lines.append(rundown._escape_md(_format_rows(template, rows)))
         except Exception as exc:
             logger.warning("crm_digest: query %s failed: %s", qname, exc)
-            lines.append(f"{qname}: error ({exc})")
+            failed += 1
+            lines.append(rundown._escape_md(f"{qname}: error ({exc})"))
 
     digest = "\n".join(lines).strip()
 
     sent, total = await telegram.notify_long(digest)
-    status = _delivery_status(sent, total, f"{len(queries)} queries")
+    counts = f"{len(queries)} queries" + (f", {failed} failed" if failed else "")
+    status = _delivery_status(sent, total, counts)
+    # A failed delivery keeps its own status: the boot catch-up retries it.
+    if failed and failed == len(queries) and sent == total:
+        status = f"error: no query worked; {status}"
     _record_status(brain_db, schedule_id, status, now)
     return digest
 

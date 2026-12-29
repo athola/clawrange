@@ -63,6 +63,23 @@ class TestGithubSearchAsync:
         assert await github_search.check_awesome_list("a", "b", ["x"]) is None
 
     @pytest.mark.asyncio
+    async def test_readme_over_1mb_is_unknown_not_unlisted(self, monkeypatch):
+        """GitHub answers 200 with no content for a big file: reading that
+        as an empty list would queue a "not listed" draft for every repo."""
+        readme = SimpleNamespace(content="", encoding="none", size=1_500_000)
+        client = SimpleNamespace(
+            rest=SimpleNamespace(
+                repos=SimpleNamespace(
+                    async_get_readme=AsyncMock(
+                        return_value=SimpleNamespace(parsed_data=readme)
+                    )
+                )
+            )
+        )
+        monkeypatch.setattr(github_search, "_get_client", lambda: client)
+        assert await github_search.check_awesome_list("a", "b", ["x"]) is None
+
+    @pytest.mark.asyncio
     async def test_readme_ok_uses_async_call(self, monkeypatch):
         import base64
 

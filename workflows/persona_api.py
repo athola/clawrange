@@ -100,7 +100,8 @@ def create_persona_router(brain_db, profile_provider, render_targets_fn) -> APIR
 
     @router.post("/persona/render")
     def render():
-        return {"targets": _render(_approved())}
+        with pl.RENDER_LOCK:
+            return {"targets": _render(_approved())}
 
     @router.get("/persona/identity")
     def identity():

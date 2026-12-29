@@ -30,8 +30,10 @@ IDS_PER_DAY = 1_470_000
 
 # The scan cache forgets seen posts after 14 days
 # (scheduler.SCAN_CACHE_MAX_AGE_DAYS). The window stays 4 days short of
-# that, so a rate error or index lag cannot bring a delivered thread back
-# once its seen row is pruned.
+# that to cover a rate error or index lag. It does not cover every case: an
+# id well above today's estimate (up to `ceiling`) takes that much longer to
+# leave the window, so a delivered thread can come back once its seen row is
+# pruned if no later search moved the mark.
 MAX_AGE_DAYS_CAP = 10
 
 # brain_db.source_marks names: the newest post id seen (`<id> <iso time>`)
