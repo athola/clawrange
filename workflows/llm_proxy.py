@@ -218,6 +218,139 @@ def _get_last_user_message(messages: list[dict]) -> str:
 Deferred = list[tuple[str, JSONResponse]]
 
 
+def _count_failure(tier_name: str, reasons: dict[str, str], reason: str) -> None:
+    """Count a failure and keep why, for the background path too."""
+    llm._record_failure(tier_name)
+    reasons[tier_name] = llm._tier_failure_reason[tier_name] = reason
+
+
+def _clean_choices(data: dict) -> None:
+    """Sanitize every choice's text and drop provider-only fields, in place."""
+    for choice in data.get("choices", []):
+        msg = choice.get("message", {})
+        if not msg.get("content") and msg.get("reasoning_content"):
+            msg["content"] = msg["reasoning_content"]
+        if "content" in msg and isinstance(msg["content"], str):
+            msg["content"] = reply_filters._sanitize_response(msg["content"])
+        msg.pop("reasoning", None)
+        msg.pop("reasoning_content", None)
+        msg.pop("reasoning_details", None)
+        msg.pop("refusal", None)
+        choice.pop("native_finish_reason", None)
+
+
+def _accept_reply(
+    tier_name: str,
+    resp: httpx.Response,
+    reasons: dict[str, str],
+    deferred: Deferred | None,
+) -> JSONResponse | None:
+    """The reply in a 200, or None when it is garbled, empty or a deferral."""
+    data = resp.json()
+    _clean_choices(data)
+    first_msg = data.get("choices", [{}])[0].get("message", {})
+    first_content = first_msg.get("content") or ""
+    has_tool_calls = bool(first_msg.get("tool_calls"))
+
+    # Tool-call responses have null content — pass them through
+    if has_tool_calls:
+        llm._record_success(tier_name)
+        data["_clawrange_tier"] = tier_name
+        tool_names = [
+            tc.get("function", {}).get("name", "?") for tc in first_msg["tool_calls"]
+        ]
+        print(
+            f"[PROXY] tool_call response via {tier_name} "
+            f"({len(first_msg['tool_calls'])} calls): {tool_names}",
+            flush=True,
+        )
+        return JSONResponse(content=data)
+
+    if reply_filters._is_garbled(first_content):
+        print(f"[PROXY] garbled response from {tier_name} — skipping", flush=True)
+        _count_failure(tier_name, reasons, "garbled reply")
+        return None
+
+    if not first_content.strip():
+        print(
+            f"[PROXY] empty response from {tier_name} after sanitization — skipping",
+            flush=True,
+        )
+        _count_failure(tier_name, reasons, "empty reply")
+        return None
+
+    if reply_filters._is_non_answer(first_content):
+        print(
+            f"[PROXY] non-answer from {tier_name}: {first_content[:80]!r} — skipping",
+            flush=True,
+        )
+        # Don't _record_failure — the provider worked fine, the content
+        # was just bad. Tripping the circuit breaker would lock out a
+        # working provider and force expensive paid-tier fallback.
+        reasons[tier_name] = "non-answer reply"
+        if deferred is not None:
+            data["_clawrange_tier"] = tier_name
+            deferred.append((tier_name, JSONResponse(content=data)))
+        return None
+
+    llm._record_success(tier_name)
+    data["_clawrange_tier"] = tier_name
+    print(
+        f"[PROXY] response via {tier_name} ({len(first_content)} chars)",
+        flush=True,
+    )
+    return JSONResponse(content=data)
+
+
+def _note_rate_limit(
+    tier_name: str, resp: httpx.Response, reasons: dict[str, str]
+) -> tuple[str, int | None]:
+    """Close the tier until its reset; returns (tier_name, reset_seconds)."""
+    reset_seconds = provider_errors._get_reset_seconds(resp)
+    llm._record_rate_limit(tier_name, reset_seconds)
+    llm._tier_failure_reason[tier_name] = "rate-limited"
+    try:
+        print(
+            f"[PROXY] 429 on {tier_name} — headers: {dict(resp.headers)} "
+            f"body: {resp.text[:500]}",
+            flush=True,
+        )
+    except Exception:
+        pass
+    reset = provider_errors._get_reset_info(resp)
+    detail = provider_errors._get_rate_limit_detail(resp)
+    reasons[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
+    llm._background_notify(
+        tier_name,
+        f"Rate limited on {tier_name}"
+        + (f"\nResets {reset}" if reset else "")
+        + (f"\n{detail}" if detail else ""),
+    )
+    return tier_name, reset_seconds
+
+
+def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -> None:
+    """Any other status: a one-off bridge skip, or a counted failure."""
+    if skip := provider_errors._bridge_skip(resp):
+        # The tier works; this one reply did not. No breaker hit.
+        print(f"[PROXY] {tier_name}: {skip}: {resp.text[:200]}", flush=True)
+        reasons[tier_name] = skip
+        return
+
+    _count_failure(
+        tier_name,
+        reasons,
+        provider_errors._BRIDGE_REASONS.get(
+            provider_errors._error_code(resp), f"HTTP {resp.status_code}"
+        ),
+    )
+    llm._tier_failure_reason[tier_name] = provider_errors._classify_failure(resp)
+    llm._background_notify(
+        tier_name,
+        f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
+    )
+
+
 async def _try_single_tier(
     tier: dict,
     body: dict,
@@ -248,11 +381,6 @@ async def _try_single_tier(
     api_key = os.getenv(provider_config["env_key"], "")
     reasons = failures if failures is not None else {}
 
-    def fail(reason: str) -> None:
-        """Count a failure and keep why, for the background path too."""
-        llm._record_failure(tier_name)
-        reasons[tier_name] = llm._tier_failure_reason[tier_name] = reason
-
     if not forced and llm._circuit_open(tier_name):
         reasons[tier_name] = llm._breaker_open_reason(tier_name)
         return None, None
@@ -277,125 +405,21 @@ async def _try_single_tier(
                 timeout=llm.PROVIDER_TIMEOUT,
             )
         except TimeoutError:
-            fail(f"no reply within {llm.PROVIDER_TIMEOUT}s")
+            _count_failure(
+                tier_name, reasons, f"no reply within {llm.PROVIDER_TIMEOUT}s"
+            )
             llm._background_notify(tier_name, f"Timeout on {tier_name}")
             return None, None
 
         if resp.status_code == 200:
-            data = resp.json()
-            for choice in data.get("choices", []):
-                msg = choice.get("message", {})
-                if not msg.get("content") and msg.get("reasoning_content"):
-                    msg["content"] = msg["reasoning_content"]
-                if "content" in msg and isinstance(msg["content"], str):
-                    msg["content"] = reply_filters._sanitize_response(msg["content"])
-                msg.pop("reasoning", None)
-                msg.pop("reasoning_content", None)
-                msg.pop("reasoning_details", None)
-                msg.pop("refusal", None)
-                choice.pop("native_finish_reason", None)
-
-            first_msg = data.get("choices", [{}])[0].get("message", {})
-            first_content = first_msg.get("content") or ""
-            has_tool_calls = bool(first_msg.get("tool_calls"))
-
-            # Tool-call responses have null content — pass them through
-            if has_tool_calls:
-                llm._record_success(tier_name)
-                data["_clawrange_tier"] = tier_name
-                tool_names = [
-                    tc.get("function", {}).get("name", "?")
-                    for tc in first_msg["tool_calls"]
-                ]
-                print(
-                    f"[PROXY] tool_call response via {tier_name} "
-                    f"({len(first_msg['tool_calls'])} calls): {tool_names}",
-                    flush=True,
-                )
-                return JSONResponse(content=data), None
-
-            if reply_filters._is_garbled(first_content):
-                print(
-                    f"[PROXY] garbled response from {tier_name} — skipping", flush=True
-                )
-                fail("garbled reply")
-                return None, None
-
-            if not first_content.strip():
-                print(
-                    f"[PROXY] empty response from {tier_name} after "
-                    f"sanitization — skipping",
-                    flush=True,
-                )
-                fail("empty reply")
-                return None, None
-
-            if reply_filters._is_non_answer(first_content):
-                print(
-                    f"[PROXY] non-answer from {tier_name}: {first_content[:80]!r} "
-                    f"— skipping",
-                    flush=True,
-                )
-                # Don't _record_failure — the provider worked fine, the content
-                # was just bad. Tripping the circuit breaker would lock out a
-                # working provider and force expensive paid-tier fallback.
-                reasons[tier_name] = "non-answer reply"
-                if deferred is not None:
-                    data["_clawrange_tier"] = tier_name
-                    deferred.append((tier_name, JSONResponse(content=data)))
-                return None, None
-
-            llm._record_success(tier_name)
-            data["_clawrange_tier"] = tier_name
-            print(
-                f"[PROXY] response via {tier_name} ({len(first_content)} chars)",
-                flush=True,
-            )
-            return JSONResponse(content=data), None
-
+            return _accept_reply(tier_name, resp, reasons, deferred), None
         if provider_errors._is_rate_limited(resp):
-            reset_seconds = provider_errors._get_reset_seconds(resp)
-            llm._record_rate_limit(tier_name, reset_seconds)
-            llm._tier_failure_reason[tier_name] = "rate-limited"
-            try:
-                print(
-                    f"[PROXY] 429 on {tier_name} — headers: {dict(resp.headers)} "
-                    f"body: {resp.text[:500]}",
-                    flush=True,
-                )
-            except Exception:
-                pass
-            reset = provider_errors._get_reset_info(resp)
-            detail = provider_errors._get_rate_limit_detail(resp)
-            reasons[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
-            llm._background_notify(
-                tier_name,
-                f"Rate limited on {tier_name}"
-                + (f"\nResets {reset}" if reset else "")
-                + (f"\n{detail}" if detail else ""),
-            )
-            return None, (tier_name, reset_seconds)
-
-        if skip := provider_errors._bridge_skip(resp):
-            # The tier works; this one reply did not. No breaker hit.
-            print(f"[PROXY] {tier_name}: {skip}: {resp.text[:200]}", flush=True)
-            reasons[tier_name] = skip
-            return None, None
-
-        fail(
-            provider_errors._BRIDGE_REASONS.get(
-                provider_errors._error_code(resp), f"HTTP {resp.status_code}"
-            )
-        )
-        llm._tier_failure_reason[tier_name] = provider_errors._classify_failure(resp)
-        llm._background_notify(
-            tier_name,
-            f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
-        )
+            return None, _note_rate_limit(tier_name, resp, reasons)
+        _note_error(tier_name, resp, reasons)
         return None, None
 
     except httpx.HTTPError as exc:
-        fail(f"network error ({type(exc).__name__})")
+        _count_failure(tier_name, reasons, f"network error ({type(exc).__name__})")
         llm._background_notify(
             tier_name, f"Network error on {tier_name}: {describe(exc)}"
         )
@@ -409,7 +433,7 @@ async def _try_single_tier(
             type(exc).__name__,
             exc,
         )
-        fail("malformed reply")
+        _count_failure(tier_name, reasons, "malformed reply")
         return None, None
     finally:
         # Ours to give back: a call ends (PROVIDER_TIMEOUT) well before a
