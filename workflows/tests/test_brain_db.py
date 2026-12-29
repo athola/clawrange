@@ -276,10 +276,11 @@ class TestChunkTextFunction:
         from brain_db import _chunk_text
 
         text = "First paragraph with some words.\n\nSecond paragraph here."
-        chunks = _chunk_text(text, max_words=10, overlap_words=3)
-        if len(chunks) > 1:
-            # Second chunk should contain some words from first
-            assert "words" in chunks[1] or "some" in chunks[1]
+        chunks = _chunk_text(text, max_words=5, overlap_words=3)
+        assert chunks == [
+            "First paragraph with some words.",
+            "with some words.\n\nSecond paragraph here.",
+        ]
 
 
 # ─── Embeddings & Vector Search ──────────────────────────────────
@@ -369,15 +370,12 @@ class TestHybridSearch:
         assert all(r["match_type"] == "hybrid" for r in results)
 
     def test_rrf_score_calculation(self, db):
-        """RRF scores should be non-zero floats (positive from rank fusion)."""
+        """With one ranking the score is 1/(k + rank)."""
         db.upsert_page("note/a", "Alpha", PageType.NOTE, "test content")
         db.upsert_page("note/b", "Beta", PageType.NOTE, "more test data")
         results = db.search_hybrid("test")
-        assert len(results) >= 1
-        # RRF formula: 1/(k+rank), so scores are always positive for keyword-only
-        # With keyword fallback, match_type is "keyword" not "hybrid"
-        for r in results:
-            assert "score" in r or "match_type" in r
+        assert [r["score"] for r in results] == [round(1 / 60, 6), round(1 / 61, 6)]
+        assert {r["match_type"] for r in results} == {"keyword"}
 
 
 # ─── Graph Traversal ─────────────────────────────────────────────
@@ -548,11 +546,11 @@ class TestLinks:
         db.upsert_page("note/a", "A", PageType.NOTE, "")
         db.upsert_page("note/b", "B", PageType.NOTE, "")
         link = db.add_link("note/a", "note/b")
-        assert db.delete_link(link["id"]) is True
+        assert db.delete_link("note/a", link["id"]) is True
         assert db.get_links("note/a") == []
 
     def test_delete_nonexistent_link(self, db):
-        assert db.delete_link(999) is False
+        assert db.delete_link("note/a", 999) is False
 
 
 # ─── Tags ─────────────────────────────────────────────────────────

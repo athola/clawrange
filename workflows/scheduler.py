@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.events import (
     EVENT_JOB_ERROR,
     EVENT_JOB_EXECUTED,
+    EVENT_JOB_MISSED,
     JobExecutionEvent,
 )
 from apscheduler.jobstores.base import JobLookupError
@@ -31,7 +32,7 @@ import digest
 import telegram
 import tenant_profile
 import watchdog
-from clock import utcnow
+from clock import local_label, utcnow
 from errors import describe
 from generators import GENERATORS, _record_status, _redact_urls
 from watchdog import register as register_watchdog
@@ -39,17 +40,18 @@ from watchdog import register as register_watchdog
 logger = logging.getLogger("clawrange.scheduler")
 
 StatusKind = Literal["ok", "delivery_failed", "error"]
-# "<source> outage, ..." at the start only: a queued title may say "outage".
-_ERROR_STATUS_RE = re.compile(r"error|[\w ]+ outage,", re.IGNORECASE)
+# At the start only: a queued title may say "outage" or "missed".
+_ERROR_STATUS_RE = re.compile(r"error|missed its |[\w ]+ outage,", re.IGNORECASE)
 
 
 def status_kind(text: str | None) -> StatusKind:
     """Classify a stored schedule last_status.
 
     One reader for the /sched dashboard and the catch-up check. Errors are
-    written as ``error: ...`` / ``error (...)`` and a source outage as
-    ``<source> outage, ...``; a Telegram delivery shortfall contains
-    ``FAILED`` (``FAILED telegram 1/3`` or ``ok (...; telegram FAILED ...)``).
+    written as ``error: ...`` / ``error (...)``, a source outage as
+    ``<source> outage, ...`` and a skipped fire as ``missed its ...``; a
+    Telegram delivery shortfall contains ``FAILED`` (``FAILED telegram 1/3``
+    or ``ok (...; telegram FAILED ...)``).
     """
     s = (text or "").strip()
     if _ERROR_STATUS_RE.match(s):
@@ -96,12 +98,14 @@ def _startup_error(what: str, exc: BaseException | str) -> None:
     logger.error("scheduler startup: %s", msg)
 
 
-# Daily reports that must arrive even when workflows was down at fire time.
-# The jobstore is in-memory, so without this a restart spanning 08:00
-# silently drops that day's rundown. Which schedules qualify is profile
-# config: a schedule opts in with `catch_up: true`.
+# Daily reports that must arrive even when workflows was down, or the machine
+# asleep, at fire time. The jobstore is in-memory and drops a fire more than
+# MISFIRE_GRACE_SECONDS late, so without this that day's rundown is lost.
+# Which schedules qualify is profile config: a schedule opts in with
+# `catch_up: true`.
 CATCH_UP_WINDOW = timedelta(hours=4)
 CATCH_UP_DELAY = timedelta(seconds=90)  # let Telegram/LLM deps settle
+MISFIRE_GRACE_SECONDS = 300
 
 
 def catch_up_ids() -> set[str]:
@@ -116,31 +120,44 @@ def catch_up_ids() -> set[str]:
 
 def _last_fire(cron: str, now: datetime, tz_name: str) -> datetime | None:
     """Most recent cron fire at or before `now`, looking back one day."""
-    trigger = CronTrigger(**_parse_cron(cron), timezone=tz_name)
+    trigger = _cron_trigger(cron, tz_name)
+    # Wall-clock times repeat when the clock goes back, so compare in UTC.
+    now = now.astimezone(UTC)
     prev = None
-    fire = trigger.get_next_fire_time(None, now - timedelta(days=1))
-    while fire is not None and fire <= now:
+    start = (now - timedelta(days=1)).astimezone(ZoneInfo(tz_name))
+    fire = trigger.get_next_fire_time(None, start)
+    while fire is not None and fire.astimezone(UTC) <= now:
         prev = fire
-        fire = trigger.get_next_fire_time(fire, fire + timedelta(seconds=1))
+        fire = trigger.get_next_fire_time(fire, now)
     return prev
 
 
-def _missed_fire(sched: dict, now: datetime, tz_name: str) -> datetime | None:
-    """Return the fire time a catch-up run should cover, or None.
+def _ran_since(sched: dict, fire: datetime) -> bool:
+    last_run = sched.get("last_run")
+    return last_run is not None and datetime.fromisoformat(last_run) >= fire
 
-    Due when the latest fire is within CATCH_UP_WINDOW and either nothing
-    ran since it, or the run that did recorded a failed Telegram delivery.
+
+def _due_for_catch_up(sched: dict, fire: datetime) -> bool:
+    """Whether nothing ran since ``fire``, or the run that did recorded a
+    failed Telegram delivery.
+
     Any other status after the fire counts as handled, so a --reload
     restart or a crashing generator never re-sends on every boot.
     """
+    return (
+        not _ran_since(sched, fire)
+        or status_kind(sched.get("last_status")) == "delivery_failed"
+    )
+
+
+def _missed_fire(sched: dict, now: datetime, tz_name: str) -> datetime | None:
+    """Return the fire time a catch-up run should cover, or None: the latest
+    fire, when it is within CATCH_UP_WINDOW and still due."""
+    now = now.astimezone(UTC)
     prev = _last_fire(sched["cron"], now, tz_name)
     if prev is None or now - prev > CATCH_UP_WINDOW:
         return None
-    last_run = sched.get("last_run")
-    if last_run and datetime.fromisoformat(last_run) >= prev:
-        if status_kind(sched.get("last_status")) != "delivery_failed":
-            return None
-    return prev
+    return prev if _due_for_catch_up(sched, prev) else None
 
 
 def _job_kwargs(sched: dict, brain_db) -> dict:
@@ -181,6 +198,10 @@ def _record_silent_success(kind: str, brain_db, before: dict) -> None:
         _record_status(brain_db, after["id"], "ok")
 
 
+# Ids of the schedules running now, one entry per run.
+_RUNNING: list[str] = []
+
+
 async def run_generator(kind: str, **kwargs: Any) -> Any:
     """Run one generator, naming its schedule as the sender of its alerts.
 
@@ -189,24 +210,65 @@ async def run_generator(kind: str, **kwargs: Any) -> Any:
     every successful run leaves a status.
     """
     brain_db = kwargs.get("brain_db")
+    running = kwargs.get("schedule_id") or kind
     before = _schedule_row(brain_db, kwargs.get("schedule_id"))
-    with telegram.alert_source(kwargs.get("schedule_id") or kind):
-        result = await GENERATORS[kind](**kwargs)
+    _RUNNING.append(running)
+    try:
+        with telegram.alert_source(running):
+            result = await GENERATORS[kind](**kwargs)
+    finally:
+        _RUNNING.remove(running)
     _record_silent_success(kind, brain_db, before)
     return result
 
 
-def _add_generator_job(scheduler: AsyncIOScheduler, kind: str, *a, **kw) -> None:
-    """add_job for a generator, through run_generator, keeping its name."""
+async def _run_catch_up(schedule_id: str, brain_db, fire: datetime) -> None:
+    """Make up for a missed ``fire``, unless a run since then already did.
+
+    A manual run or the next cron fire can start, or finish, in the
+    CATCH_UP_DELAY before this one.
+    """
+    sched = _own_row(brain_db, schedule_id)
+    if (
+        not sched
+        or sched.get("paused")
+        or schedule_id in _RUNNING
+        or not _due_for_catch_up(sched, fire)
+    ):
+        logger.info("catch-up: %s no longer needs one", schedule_id)
+        return
+    await run_generator(sched["kind"], **_job_kwargs(sched, brain_db))
+
+
+def _own_row(brain_db, schedule_id: str) -> dict:
+    """The row with exactly this id: get_schedule also matches names."""
+    row = brain_db.get_schedule(schedule_id)
+    return row if row and row["id"] == schedule_id else {}
+
+
+def _queue_catch_up(scheduler: AsyncIOScheduler, sched: dict, brain_db, fire) -> None:
+    """Queue the one catch-up run a schedule can have waiting."""
+    _job_kwargs(sched, brain_db)  # raises on a row that could not run
     scheduler.add_job(
-        run_generator, *a, args=[kind], name=GENERATORS[kind].__name__, **kw
+        _run_catch_up,
+        "date",
+        run_date=utcnow() + CATCH_UP_DELAY,
+        id=f"catchup_{sched['id']}",
+        name=GENERATORS[sched["kind"]].__name__,
+        kwargs={"schedule_id": sched["id"], "brain_db": brain_db, "fire": fire},
+        replace_existing=True,
+    )
+    logger.warning(
+        "catch-up: %s missed its %s fire; running it soon",
+        sched["id"],
+        fire.isoformat(),
     )
 
 
 def _queue_catch_ups(
     scheduler: AsyncIOScheduler, schedules: list, brain_db, tz_name: str
 ) -> None:
-    now = datetime.now(ZoneInfo(tz_name))
+    now = utcnow()
     opted_in = catch_up_ids()
     for sched in schedules:
         if sched.get("paused") or sched["id"] not in opted_in:
@@ -214,25 +276,10 @@ def _queue_catch_ups(
         # One bad row (unknown kind, bad cron or kwargs) skips only itself.
         try:
             missed = _missed_fire(sched, now, tz_name)
-            if missed is None:
-                continue
-            _add_generator_job(
-                scheduler,
-                sched["kind"],
-                "date",
-                run_date=now + CATCH_UP_DELAY,
-                id=f"catchup_{sched['id']}",
-                kwargs=_job_kwargs(sched, brain_db),
-                replace_existing=True,
-            )
+            if missed is not None:
+                _queue_catch_up(scheduler, sched, brain_db, missed)
         except Exception as exc:
             logger.warning("catch-up failed for %s: %r", sched["id"], exc)
-            continue
-        logger.warning(
-            "catch-up: %s missed its %s fire; running at boot",
-            sched["id"],
-            missed.isoformat(),
-        )
 
 
 SCAN_CACHE_MAX_AGE_DAYS = 14
@@ -363,6 +410,39 @@ def _job_error_listener(brain_db):
     return listener
 
 
+def _missed_job_listener(scheduler: AsyncIOScheduler, brain_db, tz_name: str):
+    """Handler for EVENT_JOB_MISSED: the process woke too late for a fire.
+
+    A schedule that opted in gets the catch-up run it would get at boot. Any
+    other, or one past CATCH_UP_WINDOW, records the miss as its status, so
+    /sched does not keep showing the run before it.
+    """
+
+    def listener(event: JobExecutionEvent) -> None:
+        prefix, _, schedule_id = (event.job_id or "").partition("_")
+        if prefix not in ("marketing", "catchup"):
+            return
+        sched = _own_row(brain_db, schedule_id)
+        if not sched or sched.get("paused"):
+            return
+        now = utcnow()
+        fire = event.scheduled_run_time
+        if prefix == "catchup":  # that time is the catch-up's own, not a fire
+            fire = _last_fire(sched["cron"], now, tz_name) or fire
+        if now - fire <= CATCH_UP_WINDOW and schedule_id in catch_up_ids():
+            if _due_for_catch_up(sched, fire):
+                _queue_catch_up(scheduler, sched, brain_db, fire)
+        elif not _ran_since(sched, fire):
+            # last_run stays: nothing ran.
+            brain_db.update_schedule_status(
+                schedule_id,
+                sched.get("last_run"),
+                f"missed its {local_label(fire, tz_name)} run (machine asleep or busy)",
+            )
+
+    return listener
+
+
 def init_scheduler(brain_db) -> AsyncIOScheduler | None:
     """Create, populate and start the scheduler.
 
@@ -392,10 +472,16 @@ def init_scheduler(brain_db) -> AsyncIOScheduler | None:
         scheduler = AsyncIOScheduler(
             jobstores={"default": MemoryJobStore()},
             timezone=tz_name,
-            job_defaults={"misfire_grace_time": 300, "coalesce": True},
+            job_defaults={
+                "misfire_grace_time": MISFIRE_GRACE_SECONDS,
+                "coalesce": True,
+            },
         )
         scheduler.add_listener(
             _job_error_listener(brain_db), EVENT_JOB_ERROR | EVENT_JOB_EXECUTED
+        )
+        scheduler.add_listener(
+            _missed_job_listener(scheduler, brain_db, tz_name), EVENT_JOB_MISSED
         )
     except Exception as exc:
         _startup_error("create", exc)
@@ -451,15 +537,17 @@ def _register_job(scheduler: AsyncIOScheduler, sched: dict, brain_db) -> bool:
 
     try:
         kwargs = _job_kwargs(sched, brain_db)
+        _cron_trigger(sched["cron"], "UTC")  # raises when it can never fire
         existing = scheduler.get_job(job_id)
         if existing:
             scheduler.remove_job(job_id)
 
-        _add_generator_job(
-            scheduler,
-            kind,
+        scheduler.add_job(
+            run_generator,
             "cron",
             **_parse_cron(sched["cron"]),
+            args=[kind],
+            name=GENERATORS[kind].__name__,
             id=job_id,
             kwargs=kwargs,
             replace_existing=True,
@@ -494,6 +582,27 @@ def _parse_cron(cron_str: str) -> dict:
         "month": fields[3],
         "day_of_week": _translate_dow(fields[4]),
     }
+
+
+# Long enough for any real date: 29 February on a given weekday can take 40
+# years to come round again.
+_CRON_HORIZON_YEARS = 40
+
+
+def _cron_trigger(cron: str, tz_name: str) -> CronTrigger:
+    """The trigger for a cron expression; ValueError when it is malformed or
+    never fires (30 February).
+
+    Asking the trigger itself would hold the event loop for a second or two
+    while it walks to the year 9999, so ask one bounded by year.
+    """
+    fields = _parse_cron(cron)
+    now = utcnow()
+    years = f"{now.year}-{now.year + _CRON_HORIZON_YEARS}"
+    bounded = CronTrigger(**fields, year=years, timezone="UTC")
+    if bounded.get_next_fire_time(None, now) is None:
+        raise ValueError("it never fires, no such date exists")
+    return CronTrigger(**fields, timezone=tz_name)
 
 
 _DOW_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
@@ -536,11 +645,11 @@ def validate_schedule(kind: str, cron: str, kwargs: dict | None) -> None:
     if kind not in GENERATORS:
         raise ValueError(f"unknown kind '{kind}' (known: {sorted(GENERATORS)})")
     try:
-        CronTrigger(**_parse_cron(cron), timezone="UTC")
+        _cron_trigger(cron, "UTC")
     except (ValueError, TypeError) as exc:
         raise ValueError(f"invalid cron '{cron}': {exc}") from exc
     if kwargs is None:
-        return
+        kwargs = {}
     if not isinstance(kwargs, dict):
         raise ValueError("kwargs must be an object")
     try:
@@ -554,6 +663,18 @@ def validate_schedule(kind: str, cron: str, kwargs: dict | None) -> None:
         unknown = sorted(set(kwargs) - set(params))
         if unknown:
             raise ValueError(f"kwargs not accepted by {kind}: {unknown}")
+    injected = {"brain_db", "schedule_id"}  # see _job_kwargs
+    named = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    missing = sorted(
+        name
+        for name, p in params.items()
+        if p.kind in named
+        and p.default is inspect.Parameter.empty
+        and name not in injected
+        and name not in kwargs
+    )
+    if missing:
+        raise ValueError(f"{kind} needs kwargs: {missing}")
 
 
 # A "*/N" cron step restarts at every hour, day or month boundary, so only
@@ -625,9 +746,11 @@ async def add_schedule(
     return sched
 
 
-def _remove_job(scheduler: AsyncIOScheduler, schedule_id: str) -> None:
+def _remove_job(
+    scheduler: AsyncIOScheduler, schedule_id: str, prefix: str = "marketing"
+) -> None:
     try:
-        scheduler.remove_job(f"marketing_{schedule_id}")
+        scheduler.remove_job(f"{prefix}_{schedule_id}")
     except JobLookupError:
         pass
 
@@ -638,14 +761,16 @@ async def remove_schedule(
     """Remove a schedule from DB and APScheduler."""
     if scheduler:
         _remove_job(scheduler, schedule_id)
+        _remove_job(scheduler, schedule_id, "catchup")
     return brain_db.delete_schedule(schedule_id)
 
 
 async def pause_schedule(
     scheduler: AsyncIOScheduler | None, brain_db, schedule_id: str
 ) -> dict | None:
-    """Pause a schedule."""
+    """Pause a schedule, and drop a catch-up run that is waiting."""
     if scheduler:
+        _remove_job(scheduler, schedule_id, "catchup")
         try:
             scheduler.pause_job(f"marketing_{schedule_id}")
         except JobLookupError:  # paused at boot, so never registered
