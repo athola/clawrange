@@ -378,3 +378,70 @@ def test_a_shortened_message_points_to_the_alert_log(brain_db, wire):
     add(brain_db, "tier", "long " * 100)
     run(brain_db)
     assert "Full text in the alert log" in wire.payloads[1]["text"]
+
+
+# ─── a report its schedule sent again ───────────────────────────────
+
+
+@pytest.fixture()
+def daily(brain_db, monkeypatch):
+    """A catch_up schedule firing daily, 2 hours ago; now is real time, as
+    the alert log reads its own clock."""
+    now = datetime.now(UTC)
+    fired = now - timedelta(hours=2)
+    monkeypatch.setattr("tenant_profile.operator_timezone", lambda *a, **k: "UTC")
+    monkeypatch.setattr("scheduler.catch_up_ids", lambda: {"daily"})
+    for name in ("daily", "other"):
+        brain_db.upsert_schedule(
+            name, name, "homelab_report", f"{fired.minute} {fired.hour} * * *", {}
+        )
+
+    def report(text, delivered, after, source="daily"):
+        row = brain_db.record_alert(source, text, delivered)
+        at = (fired + after).isoformat()
+        brain_db._conn.execute(
+            "UPDATE alerts SET created_at=?, updated_at=? WHERE id=?", (at, at, row)
+        )
+        brain_db._conn.commit()
+
+    report.catch_up = lambda: asyncio.run(alert_catchup.catch_up(brain_db, now=now))
+    return report
+
+
+def test_a_report_sent_again_in_full_is_not_announced(brain_db, wire, daily):
+    daily("report v1", False, timedelta(minutes=1))
+    daily("report v2", True, timedelta(minutes=40))
+    assert daily.catch_up() == 0
+    assert wire.payloads == [] and undelivered(brain_db) == []
+
+
+def test_the_next_edition_does_not_stand_for_a_lost_one(brain_db, wire, daily):
+    daily("yesterday", False, timedelta(minutes=1, days=-1))
+    daily("today", True, timedelta(minutes=1))
+    assert daily.catch_up() == 1
+    assert "yesterday" in wire.payloads[0]["text"]
+
+
+def test_only_schedules_that_run_again_settle_their_reports(brain_db, wire, daily):
+    daily("lost", False, timedelta(minutes=1), "other")
+    daily("later", True, timedelta(minutes=40), "other")
+    assert daily.catch_up() == 1
+    assert "lost" in wire.payloads[0]["text"]
+
+
+def test_the_missing_part_of_a_report_sent_again_is_announced(brain_db, wire, daily):
+    daily("report v1", False, timedelta(minutes=1))
+    daily("part one of v2", True, timedelta(minutes=40))
+    daily("(part 2 of 2) rest of v2", False, timedelta(minutes=41))
+    assert daily.catch_up() == 1
+    text = wire.payloads[0]["text"]
+    assert "rest of v2" in text and "v1" not in text
+
+
+def test_a_failed_rerun_check_still_announces(brain_db, wire, daily, monkeypatch):
+    def broken():
+        raise RuntimeError("profile")
+
+    monkeypatch.setattr("scheduler.catch_up_ids", broken)
+    daily("report v1", False, timedelta(minutes=1))
+    assert daily.catch_up() == 1
