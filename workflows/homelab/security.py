@@ -24,7 +24,7 @@ from typing import Any
 
 from .findings import SOURCE_LABELS, STALE_PARTS, is_ignored
 from .models import SOURCES, Census, Observation, WatchConfig, WatchState
-from .parse import aware, parse_time, plain_label, safe_label
+from .parse import aware, parse_time, plain_label
 
 DEVICE_CAP = 25
 KEV_CAP = 20
@@ -303,7 +303,7 @@ def plan_change(
         after = clean_settings(last.get("settings"))
         # Which change it undoes: two summaries can read the same once cut.
         plan["undoes"] = last.get("at")
-        plan["summary"] = f"Roll back: {safe_label(str(last.get('summary', '')), 160)}"
+        plan["summary"] = f"Roll back: {plain_label(str(last.get('summary', '')), 160)}"
         if "baseline_ports" in last:
             restored = last["baseline_ports"]
             plan["baseline_ports"] = {"before": state.baseline_ports, "after": restored}
@@ -510,11 +510,13 @@ def security_summary(
             )
         new = network["new_devices"]
         if new.get("in_window_universal"):
+            # The list is capped for display; the count is not.
+            fixed = len(new["in_window_universal"]) + new["more"]
             findings.append(
                 _finding(
                     "info",
                     "devices:new",
-                    f"{len(new['in_window_universal'])} new device(s) with a "
+                    f"{fixed} new device(s) with a "
                     f"fixed MAC in the last {new_days} days. Check you know them.",
                 )
             )
@@ -523,13 +525,18 @@ def security_summary(
         else:
             ports = sorted(set(cen.mgmt_ports))
             base = state.baseline_ports
+            opened = sorted(set(ports) - set(base)) if base is not None else []
+            closed = sorted(set(base) - set(ports)) if base is not None else []
+            if "census.ports" in obs.errors:
+                # Partly read: a port missing from it may still be open.
+                closed = []
             network["mgmt_ports"] = {
                 "open": ports,
                 "baseline": base,
-                "opened": sorted(set(ports) - set(base)) if base is not None else [],
-                "closed": sorted(set(base) - set(ports)) if base is not None else [],
+                "opened": opened,
+                "closed": closed,
             }
-            if base is not None and ports != base:
+            if opened or closed:
                 findings.append(
                     _finding(
                         "warn",
@@ -729,7 +736,8 @@ def hardening_plan(summary: dict[str, Any]) -> dict[str, Any]:
         )
     kev = network.get("kev") or {}
     if kev.get("to_check"):
-        n = len(kev["to_check"])
+        # to_check is capped for display; the count is not.
+        n = kev["entries"] - kev["reviewed"]
         version = network.get("router_version") or "(unknown)"
         steps.append(
             {
