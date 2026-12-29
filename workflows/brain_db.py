@@ -1482,7 +1482,7 @@ class BrainDB:
         return result
 
     def update_schedule_status(
-        self, schedule_id: str, last_run: str, last_status: str
+        self, schedule_id: str, last_run: str | None, last_status: str
     ) -> None:
         """Raises ValueError when no schedule has ``schedule_id``: a status
         written under the wrong id would otherwise vanish silently."""
