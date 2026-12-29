@@ -457,3 +457,189 @@ def test_deerflow_check_reads_only_the_answer(smoke, tmp_path, reply, ok):
 def test_the_full_suite_uses_the_same_deerflow_check():
     text = (ROOT / "scripts" / "tests" / "all.sh").read_text()
     assert "deerflow_api.sh" in text and "df_answer" in text
+
+
+# ─── Image builds, and the Claude connector across a restart ──────
+
+
+def _docker(**answers: str) -> str:
+    """A docker stub: ``connector`` is its State.Running, or empty when there
+    is no such container; ``build`` is the exit status of a compose build."""
+    connector, build = answers.get("connector", ""), answers.get("build", "0")
+    seen = f"echo {connector}" if connector else "exit 1"
+    return (
+        'case "$*" in\n'
+        f"inspect*msp-connector) {seen} ;;\n"
+        "inspect*msp-workflows) echo true ;;\n"
+        f"compose*build*) exit {build} ;;\n"
+        "esac\n"
+    )
+
+
+def test_start_builds_before_it_starts(start):
+    assert start.run("scripts/start.sh").returncode == 0
+    calls = start.calls.splitlines()
+    assert calls.index("docker compose build") < calls.index("docker compose up -d")
+
+
+def test_start_uses_the_old_image_when_the_build_fails(start):
+    """The build needs the network; the stack it would replace does not."""
+    start.stub("docker", _docker(build="1"))
+    proc = start.run("scripts/start.sh")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "docker compose up -d" in start.calls
+    assert "could not build" in proc.stderr and "last one built" in proc.stderr
+
+
+def test_stop_says_when_it_removed_the_connector(stop):
+    stop.stub("docker", _docker(connector="true"))
+    proc = stop.run("scripts/stop.sh")
+    assert "docker rm -f msp-connector" in stop.calls
+    assert "make connector-start" in proc.stdout
+
+
+def test_stop_does_not_mention_a_connector_that_was_not_there(stop):
+    stop.stub("docker", _docker())
+    assert "connector" not in stop.run("scripts/stop.sh").stdout.lower()
+
+
+@pytest.fixture
+def makefile(start):
+    """The real Makefile and lifecycle scripts, docker and curl stubbed."""
+    start.add("Makefile", "scripts/stop.sh")
+    for name in ("start.sh", "stop.sh"):
+        (start.root / "scripts" / name).chmod(0o755)
+    for tool in ("make", "id"):
+        found = shutil.which(tool)
+        assert found
+        (start.bin / tool).symlink_to(found)
+
+    def make(*args: str, **env: str):
+        return subprocess.run(
+            ["make", "-C", str(start.root), *args],
+            capture_output=True,
+            text=True,
+            env={"PATH": str(start.bin), "HOME": str(start.root), **env},
+            check=False,
+            timeout=60,
+        )
+
+    return start, make
+
+
+CONNECTOR_UP = "up -d --force-recreate --no-deps connector"
+
+
+@pytest.mark.parametrize(
+    ("connector", "back"), [("true", True), ("false", False), ("", False)]
+)
+def test_restart_brings_back_only_a_running_connector(makefile, connector, back):
+    host, make = makefile
+    host.stub("docker", _docker(connector=connector))
+    proc = make("restart")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = host.calls
+    assert (CONNECTOR_UP in calls) is back
+    assert calls.index("compose down") < calls.index("docker compose up -d")
+
+
+def test_restart_brings_the_connector_back_when_openclaw_is_slow(makefile):
+    host, make = makefile
+    host.stub("docker", _docker(connector="true"))
+    host.stub("curl", "exit 7\n")
+    proc = make("restart")
+    assert proc.returncode != 0
+    assert CONNECTOR_UP in host.calls
+
+
+def test_restart_reads_env_before_it_stops_anything(makefile):
+    host, make = makefile
+    (host.root / ".env").write_text(ENV + "OPERATOR_NAME=Jane Doe\n")
+    proc = make("restart")
+    assert proc.returncode != 0 and "OPERATOR_NAME" in proc.stderr
+    assert "compose down" not in host.calls
+
+
+def test_connector_starts_on_the_old_image_when_the_build_fails(makefile):
+    host, make = makefile
+    host.stub("docker", _docker(build="1"))
+    proc = make("connector-start")
+    assert proc.returncode == 0, proc.stderr
+    assert CONNECTOR_UP in host.calls and "could not build" in proc.stderr
+
+
+def _connector_user(host, make, listing: str = "") -> str:
+    """The user compose is given; ``listing`` replaces what ls prints."""
+    seen = host.root / "user"
+    if listing:
+        host.stub("ls", f"printf '{listing}'\n")
+    body = _docker() + f'echo "$CONNECTOR_USER" > "{seen}"\n'
+    host.stub("docker", body)
+    assert make("connector-start").returncode == 0
+    return seen.read_text().strip()
+
+
+def test_connector_runs_as_the_owner_of_its_folder(makefile):
+    host, make = makefile
+    assert _connector_user(host, make) == f"{os.getuid()}:{os.getgid()}"
+
+
+FOLDER = "drwxr-xr-x 2 {0} {0} 4096 Dec 28 10:00 data/connector\\n"
+SAVED = "-rw------- 1 {0} {0} 90 Dec 28 10:00 data/connector/oauth\\n"
+
+
+@pytest.mark.parametrize(
+    ("listing", "user"),
+    [
+        (FOLDER.format(1000), "1000:1000"),
+        (FOLDER.format(501), "501:501"),
+        # Opened to everyone as a workaround: the saved files are still 1000's.
+        (FOLDER.format(1001) + SAVED.format(1000), "1000:1000"),
+        (FOLDER.format(0), "1000:1000"),
+    ],
+)
+def test_connector_keeps_reading_the_sign_ins_it_saved(makefile, listing, user):
+    host, make = makefile
+    assert _connector_user(host, make, listing) == user
+
+
+def test_connector_compose_defaults_to_the_image_user():
+    text = (ROOT / "docker-compose.connector.yml").read_text()
+    assert 'user: "${CONNECTOR_USER:-1000:1000}"' in text
+
+
+def test_stop_prod_says_when_it_removed_the_connector(makefile):
+    host, make = makefile
+    host.stub("docker", _docker(connector="true"))
+    assert "make connector-start" in make("stop-prod").stdout
+    host.stub("docker", _docker())
+    assert "onnector" not in make("stop-prod").stdout
+
+
+def test_clean_volumes_fails_when_docker_does(makefile):
+    host, make = makefile
+    host.stub("docker", DOCKER_DOWN)
+    proc = make("clean-volumes")
+    assert proc.returncode != 0
+    assert "cannot reach daemon" in proc.stderr
+    assert "removed." not in proc.stdout
+
+
+def test_clean_volumes_says_it_stops_the_stack(makefile):
+    _, make = makefile
+    assert "stopped" in make("clean-volumes").stdout
+    line = next(x for x in make("help").stdout.splitlines() if "clean-volumes" in x)
+    assert "Stop" in line
+
+
+# ─── The gateway's changed-address warning ────────────────────────
+
+
+def test_gateway_warns_when_the_caddyfile_names_another_node(gateway):
+    host, caddyfile = gateway
+    caddyfile.write_text(CONFIGURED)
+    assert "does not mention" not in host.run("scripts/setup_gateway.sh").stdout
+    proc = host.run("scripts/setup_gateway.sh", NODE_TAILSCALE_IP="100.64.0.8")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "does not mention 100.64.0.8" in proc.stdout
+    assert caddyfile.read_text() == CONFIGURED

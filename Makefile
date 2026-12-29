@@ -2,7 +2,8 @@
 # Local validation environment: OpenClaw + Workflows + DeerFlow + Ollama
 #
 # Quick start:
-#   cp .env.example .env   # fill in OPENROUTER_API_KEY
+#   make setup              # .env with generated tokens, git hooks
+#   (edit .env: OPENROUTER_API_KEY; `make env-check` checks it)
 #   make start              # bring up OpenClaw + Workflows
 #   make test               # validate the stack
 
@@ -45,9 +46,20 @@ stop: ## Stop all services
 stop-clean: ## Stop all services and remove volumes
 	@./scripts/stop.sh --all
 
-restart: ## Restart core stack
-	@$(MAKE) stop
-	@$(MAKE) start
+# Stopping removes the Claude connector, so bring it back if it was running.
+# It needs only workflows, so a start that gave up waiting for OpenClaw does
+# not leave Claude without its endpoint. .env is checked before the stop: a
+# value `start` refuses must not leave the stack down.
+restart: ## Restart the dev stack, and the Claude connector if it was running
+	@$(CHECK_ENV)
+	@connector=$$(docker inspect -f '{{.State.Running}}' msp-connector 2>/dev/null); \
+	$(MAKE) stop || exit 1; \
+	rc=0; $(MAKE) start || rc=1; \
+	if [ "$$connector" = true ]; then \
+		echo "Starting the Claude connector again (it was running)..."; \
+		$(MAKE) connector-start || rc=1; \
+	fi; \
+	exit $$rc
 
 # ─── Production (Tailscale-secured) ──────────────────────────────
 
@@ -68,10 +80,15 @@ start-prod-full: ## Start full stack (prod mode) including DeerFlow
 	@docker compose $(PROD_COMPOSE) up -d --build
 	@./scripts/start.sh --with-deerflow --skip-core
 
+# The connector runs from its own overlay file, so `down` alone would leave it
+# running on the network it removes (scripts/stop.sh does the same).
+REMOVE_CONNECTOR = if docker inspect msp-connector >/dev/null 2>&1 \
+		&& docker rm -f msp-connector >/dev/null 2>&1; then \
+		echo "Removed the Claude connector too: run 'make connector-start' after the next start."; \
+	fi
+
 stop-prod: ## Stop production stack, the Claude connector included
-	@# The connector runs from its own overlay file, so `down` alone would
-	@# leave it running on the network it removes (scripts/stop.sh does the same).
-	@docker rm -f msp-connector >/dev/null 2>&1 || true
+	@$(REMOVE_CONNECTOR)
 	@docker compose $(PROD_COMPOSE) down
 
 reset: ## Stop, drop containers and the DeerFlow clone; keeps data/ (asks first)
@@ -333,45 +350,50 @@ hooks: ## Install git hooks (pre-commit + pre-push) via pre-commit
 	@uv run pre-commit install -t pre-commit -t pre-push
 	@echo "Git hooks installed: pre-commit (ruff/mypy/format) + pre-push (pytest)."
 
-setup: .env hooks ## One-time setup: .env + gateway token + git hooks
-	@echo "Setup complete. Fill in OPENROUTER_API_KEY in .env, then run: make start"
+setup: .env hooks ## One-time setup: .env + generated tokens + git hooks
+	@echo "Setup complete. Fill in OPENROUTER_API_KEY in .env, check it with"
+	@echo "'make env-check', then run: make start"
 
 # Single recipe line on purpose: an existing .env (even one older than
 # .env.example) is never overwritten, and setup continues on to `hooks`.
-# umask 077: the file holds every key, so only its owner may read it.
+# umask 077: the file holds every key, so only its owner may read it. Tokens
+# go to sed on stdin, never on a command line, and only into an empty line.
 .env: .env.example
 	@if [ -f .env ]; then \
 		echo "NOTE: .env already exists (older than .env.example?) — leaving it untouched."; \
 		echo "      Diff it against .env.example for new keys; remove it to regenerate."; \
 	else \
-		umask 077 && cp .env.example .env && \
-		TOKEN=$$(openssl rand -base64 32 | tr -d '/+=' | head -c 40) && \
-		sed "s/^OPENCLAW_GATEWAY_TOKEN=.*/OPENCLAW_GATEWAY_TOKEN=$${TOKEN}/" .env > .env.tmp && \
+		umask 077 && \
+		GATEWAY=$$(openssl rand -hex 32) && PROXY=$$(openssl rand -hex 32) && \
+		printf 's/^%s=$$/&%s/\n' OPENCLAW_GATEWAY_TOKEN "$$GATEWAY" PROXY_AUTH_TOKEN "$$PROXY" \
+			| sed -f /dev/stdin .env.example > .env.tmp && \
 		mv .env.tmp .env && \
-		echo "Created .env with generated OPENCLAW_GATEWAY_TOKEN." && \
+		echo "Created .env with a generated OPENCLAW_GATEWAY_TOKEN and PROXY_AUTH_TOKEN." && \
 		echo "Edit .env and add your OPENROUTER_API_KEY."; \
 	fi
 
+# Reads .env the way start.sh does, so an OK here is one `make start` accepts.
 env-check: ## Validate .env has required values
 	@if [ ! -f .env ]; then echo "FAIL: .env not found. Run: make setup"; exit 1; fi
-	@if grep -q '^OPENROUTER_API_KEY=$$' .env || grep -q 'your-key-here' .env; then \
-		echo "WARN: OPENROUTER_API_KEY is empty or still has placeholder value"; \
-	else \
-		echo "OK: OPENROUTER_API_KEY is set"; \
-	fi
-	@if ! grep -q '^OPENCLAW_GATEWAY_TOKEN=.' .env || grep -q 'testbed-token-change-me' .env; then \
-		echo "WARN: OPENCLAW_GATEWAY_TOKEN is empty or still has the default value: set one (openssl rand -hex 32)"; \
-	else \
-		echo "OK: OPENCLAW_GATEWAY_TOKEN is set"; \
-	fi
+	@$(LOAD_ENV); \
+	report() { \
+		case "$$2" in \
+			''|*your-key*|testbed-token-change-me|generate-a-token-here) echo "WARN: $$1 is empty or still has the example value: $$3" ;; \
+			*) echo "OK: $$1 is set" ;; \
+		esac; \
+	}; \
+	report OPENROUTER_API_KEY "$${OPENROUTER_API_KEY:-}" "get a key at https://openrouter.ai/settings/keys"; \
+	report OPENCLAW_GATEWAY_TOKEN "$${OPENCLAW_GATEWAY_TOKEN:-}" "set one (openssl rand -hex 32)"; \
+	report PROXY_AUTH_TOKEN "$${PROXY_AUTH_TOKEN:-}" "set one (openssl rand -hex 32)"
 
 # ─── Cleanup ──────────────────────────────────────────────────────
 
 .PHONY: clean-volumes
 
-clean-volumes: ## Remove Docker volumes
-	@docker compose down -v 2>/dev/null || true
-	@echo "Volumes removed."
+clean-volumes: ## Stop the core stack and remove its Docker volumes (data/ stays)
+	@$(REMOVE_CONNECTOR)
+	@docker compose down -v
+	@echo "Core stack stopped, volumes removed."
 
 # ─── Help ─────────────────────────────────────────────────────────
 
@@ -395,14 +417,27 @@ help: ## Show this help
 
 CONNECTOR_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.connector.yml
 
-connector-start: ## Start the Claude connector (remote MCP server); run `make start` first
+# The connector has no capabilities, so it can write only what its own user
+# owns: run it as the owner of the saved sign-ins, or of the folder while that
+# is empty (the last line ls prints). Never as root. ls because stat's options
+# differ on macOS.
+CONNECTOR_USER = CONNECTOR_USER=$$(ls -lnd data/connector data/connector/* 2>/dev/null \
+		| awk 'END { print $$3 ":" $$4 }'); \
+	case "$$CONNECTOR_USER" in 0:*) CONNECTOR_USER=1000:1000; \
+		echo "WARNING: root owns data/connector, so the connector cannot save sign-ins. Run: sudo chown -R 1000:1000 data/connector" >&2 ;; \
+	esac; \
+	export CONNECTOR_USER
+
+connector-start: ## Start the Claude connector (remote MCP server); start the stack first
 	@docker inspect -f '{{.State.Running}}' msp-workflows 2>/dev/null | grep -qx true \
-		|| { echo "workflows is not running: start the stack first (make start)"; exit 1; }
+		|| { echo "workflows is not running: start the stack first (make start, or make start-prod in production)"; exit 1; }
 	@mkdir -p data/connector
+	@$(CONNECTOR_COMPOSE) build connector \
+		|| echo "WARNING: could not build the connector image (see above); starting the last one built." >&2
 	@# --no-deps: never recreate workflows from this file's view of its config.
 	@# --force-recreate: the tool list is probed at start, so a profile change
 	@# needs a real restart; `up -d` alone leaves an unchanged container running.
-	@$(CONNECTOR_COMPOSE) up -d --build --force-recreate --no-deps connector
+	@$(CONNECTOR_USER); $(CONNECTOR_COMPOSE) up -d --force-recreate --no-deps connector
 
 connector-stop: ## Stop the Claude connector only
 	@$(CONNECTOR_COMPOSE) stop connector

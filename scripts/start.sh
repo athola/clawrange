@@ -145,6 +145,16 @@ if [ "$SKIP_CORE" = true ]; then
 else
   ensure_soul
   ensure_grant_mounts
+  # The dev stack mounts the source over the image, so an image built before a
+  # dependency change would run new code on old packages. A failed build
+  # (usually no network) must not keep the stack down: start on the image that
+  # is there. With none, `up` tries the build again and fails.
+  echo "Building the workflows image (quick when nothing changed)..."
+  if ! docker compose build; then
+    echo "WARNING: could not build the workflows image (see above); starting with the" >&2
+    echo "  last one built. If workflows/requirements.txt changed since, run this" >&2
+    echo "  again once the build can reach the network." >&2
+  fi
   echo "Starting core stack (OpenClaw + workflows)..."
   docker compose up -d
 fi

@@ -142,9 +142,28 @@ def test_setup_creates_a_private_env_file(make):
         os.umask(old)
     assert proc.returncode == 0, proc.stderr
     assert (work / ".env").stat().st_mode & 0o777 == 0o600
-    assert re.search(
-        r"^OPENCLAW_GATEWAY_TOKEN=\w{30,}$", (work / ".env").read_text(), re.M
-    )
+    text = (work / ".env").read_text()
+    names = ("OPENCLAW_GATEWAY_TOKEN", "PROXY_AUTH_TOKEN")
+    tokens = [re.search(rf"^{n}=(\w{{30,}})$", text, re.M) for n in names]
+    assert all(tokens) and len({t[1] for t in tokens if t}) == 2
+    # Nothing but the two tokens differs from the template.
+    for token in tokens:
+        assert token
+        text = text.replace(token[1], "")
+    assert text == (ROOT / ".env.example").read_text()
+
+
+def test_setup_never_touches_a_token_that_is_set(make):
+    run, work = make
+    (work / ".env.example").write_text("PROXY_AUTH_TOKEN=\n")
+    (work / ".env").write_text("PROXY_AUTH_TOKEN=mine\n")
+    os.utime(work / ".env", (1, 1))  # older than the template
+    assert run(".env")[0].returncode == 0
+    assert (work / ".env").read_text() == "PROXY_AUTH_TOKEN=mine\n"
+    (work / ".env").rename(work / "old.env")
+    (work / ".env.example").write_text("PROXY_AUTH_TOKEN=theirs\n")
+    assert run(".env")[0].returncode == 0
+    assert (work / ".env").read_text() == "PROXY_AUTH_TOKEN=theirs\n"
 
 
 @pytest.mark.parametrize(
@@ -158,6 +177,24 @@ def test_env_check_reports_a_missing_gateway_token(make, value, word):
     )
     proc, _ = run("env-check")
     assert f"{word}: OPENCLAW_GATEWAY_TOKEN" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("line", "word"),
+    [
+        ("", "WARN"),
+        ("PROXY_AUTH_TOKEN=\n", "WARN"),
+        ('PROXY_AUTH_TOKEN=""\n', "WARN"),
+        ("PROXY_AUTH_TOKEN=generate-a-token-here\n", "WARN"),
+        ("PROXY_AUTH_TOKEN='a-real-one'\n", "OK"),
+    ],
+)
+def test_env_check_reports_the_token_make_start_requires(make, line, word):
+    run, work = make
+    (work / ".env").write_text(f"OPENROUTER_API_KEY=x\n{line}")
+    proc, _ = run("env-check")
+    assert f"{word}: PROXY_AUTH_TOKEN" in proc.stdout
+    assert "a-real-one" not in proc.stdout + proc.stderr
 
 
 # ─── Pre-commit hooks ─────────────────────────────────────────────
