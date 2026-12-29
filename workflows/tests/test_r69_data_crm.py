@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from connectors import run_connector
+from connectors.base import NothingKept
 from connectors.sources import http_csv
 from connectors.transforms import leads_clean
 from crm import query
@@ -100,6 +101,52 @@ def test_upsert_itself_ignores_blank_values(crm):
     assert (lead["phone"], lead["status"]) == ("555", "new")
 
 
+def test_repeated_row_with_a_blank_cell_keeps_the_earlier_value(crm):
+    _sync(crm, "Email,Name,Phone\na@x.test,Ann,555\nA@x.test,Ann B,\n")
+    (lead,) = crm.list("leads")
+    assert (lead["name"], lead["phone"]) == ("Ann B", "555")
+
+
+def test_repeated_row_without_a_date_keeps_the_real_one(crm):
+    _sync(crm, "Email,Created\na@x.test,2026-01-02\na@x.test,\n")
+    (lead,) = crm.list("leads")
+    assert lead["created_at"] == "2026-01-02T00:00:00+00:00"
+
+
+# ─── a sync that stores nothing ─────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        {"kind": "leads_clean", "mapping": {"Email": "e_mail", "Name": "name"}},
+        {"kind": "passthrough"},
+    ],
+)
+def test_sync_whose_rows_all_lack_the_upsert_key_is_an_error(crm, transform):
+    client = _csv_client("Email,Name\na@x.test,A\nb@x.test,B\n")
+    with pytest.raises(NothingKept, match="2 rows.*'email'") as err:
+        run_connector({**SPEC, "transform": transform}, crm, http_client=client)
+    assert "a@x.test" not in str(err.value)
+    assert crm.list("leads") == []
+
+
+def test_sync_that_only_meets_known_leads_is_not_an_error():
+    """A CRM with no update endpoint rightly writes nothing then."""
+
+    class AllKnown:
+        def upsert(self, *args):
+            return 0
+
+    client = _csv_client("Email,Name\na@x.test,A\n,B\n")
+    spec = {**SPEC, "transform": {"kind": "leads_clean", "mapping": MAPPING}}
+    assert run_connector(spec, AllKnown(), http_client=client) == {
+        "fetched": 2,
+        "kept": 2,
+        "written": 0,
+    }
+
+
 # ─── created_at ─────────────────────────────────────────────────────
 
 
@@ -124,10 +171,12 @@ def test_unreadable_created_at_rejects_the_row_and_is_logged(caplog):
     rows = [
         {"email": "a@x.test", "created_at": "25/12/2026"},
         {"email": "b@x.test", "created_at": "soon"},
+        {"email": "d@x.test", "created_at": "9999-12-31T23:59:59-05:00"},
+        {"email": "e@x.test", "created_at": "0001-01-01T00:00:00+01:00"},
         {"email": "c@x.test", "created_at": "05/02/2026"},
     ]
     assert [r["email"] for r in leads_clean(rows, {})] == ["c@x.test"]
-    assert "2 rows" in caplog.text and "a@x.test" not in caplog.text
+    assert "4 rows" in caplog.text and "a@x.test" not in caplog.text
 
 
 def test_us_dates_show_up_in_date_range_reports(crm):

@@ -10,14 +10,13 @@ and connector-sync paths are testable offline.
 from __future__ import annotations
 
 import logging
-import threading
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from connectors import run_connector
-from connectors.base import ConnectorNotConfigured, NothingKept
+from connectors.base import ConnectorBusy, ConnectorNotConfigured, NothingKept
 from crm.query import answer, find_template, run_query
 from errors import UpstreamError, describe
 
@@ -33,16 +32,6 @@ class QueryPrompt(BaseModel):
 class TemplateRun(BaseModel):
     template: str
     params: dict = {}
-
-
-_sync_locks: dict[str, threading.Lock] = {}
-_sync_locks_guard = threading.Lock()
-
-
-def _connector_lock(connector_id: str) -> threading.Lock:
-    """One lock per connector so concurrent syncs can't double-run it."""
-    with _sync_locks_guard:
-        return _sync_locks.setdefault(connector_id, threading.Lock())
 
 
 def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
@@ -102,11 +91,10 @@ def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
         spec = profile.connector(connector_id)
         if spec is None:
             raise HTTPException(404, f"unknown connector '{connector_id}'")
-        lock = _connector_lock(connector_id)
-        if not lock.acquire(blocking=False):
-            raise HTTPException(409, f"connector '{connector_id}' is already syncing")
         try:
-            counts = run_connector(spec, crm, http_client=http_client)
+            return run_connector(spec, crm, http_client=http_client)
+        except ConnectorBusy as exc:
+            raise HTTPException(409, str(exc))
         except ConnectorNotConfigured as exc:
             # The message names the missing setting, never its value.
             raise HTTPException(
@@ -121,9 +109,6 @@ def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
             raise HTTPException(
                 502, f"connector '{connector_id}' sync failed; see server logs"
             )
-        finally:
-            lock.release()
-        return counts
 
     @router.get("/healthz/crm")
     def healthz_crm():

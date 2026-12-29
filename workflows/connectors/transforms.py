@@ -3,11 +3,12 @@
 ``leads_clean`` renames source columns to CRM fields via ``mapping``, trims
 whitespace, leaves out blank values (a blank cell must not erase what the
 CRM already holds), drops rows missing any ``required`` field, turns
-``created_at`` into ISO 8601 UTC (now when there is none), then dedupes on
-``dedup_key`` (last-wins, case-insensitive; rows without the key are kept
-as-is). ``status`` is left unset unless the source supplies it: the CRM
-schema defaults new leads to ``new``, and setting it here would reset worked
-leads on every sync.
+``created_at`` into ISO 8601 UTC, then merges rows with the same
+``dedup_key`` (the last value of each field wins, case-insensitive; rows
+without the key are kept as-is). A record left without a ``created_at`` gets
+now. ``status`` is left unset unless the source supplies it: the CRM schema
+defaults new leads to ``new``, and setting it here would reset worked leads
+on every sync.
 
 A row whose ``created_at`` is neither ISO nor ``MM/DD/YYYY`` (with an
 optional time) is dropped and counted in the log: stored as it came, it
@@ -63,7 +64,10 @@ def _iso_utc(value: object) -> str | None:
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
-    return when.astimezone(UTC).isoformat()
+    try:
+        return when.astimezone(UTC).isoformat()
+    except OverflowError:  # a placeholder such as 9999-12-31 with an offset
+        return None
 
 
 def leads_clean(rows: list[Record], spec: dict) -> list[Record]:
@@ -86,11 +90,12 @@ def leads_clean(rows: list[Record], spec: dict) -> list[Record]:
         if any(not rec.get(field) for field in required):
             continue
 
-        created = _iso_utc(rec["created_at"]) if "created_at" in rec else utcnow_iso()
-        if created is None:
-            undated += 1
-            continue
-        rec["created_at"] = created
+        if "created_at" in rec:
+            created = _iso_utc(rec["created_at"])
+            if created is None:
+                undated += 1
+                continue
+            rec["created_at"] = created
         cleaned.append(rec)
     if undated:
         logger.warning(
@@ -106,7 +111,11 @@ def leads_clean(rows: list[Record], spec: dict) -> list[Record]:
                 # Rows lacking the key are distinct, not one row under None.
                 unkeyed.append(rec)
                 continue
-            deduped[str(key).casefold()] = rec  # last row wins
+            fold = str(key).casefold()
+            # Merged: a later row's blank cell must not drop an earlier value.
+            deduped[fold] = {**deduped.get(fold, {}), **rec}
         cleaned = list(deduped.values()) + unkeyed
 
-    return cleaned
+    # After the merge, so "now" never replaces a repeated row's real date.
+    now = utcnow_iso()
+    return [{"created_at": now, **rec} for rec in cleaned]

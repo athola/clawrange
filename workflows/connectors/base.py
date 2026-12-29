@@ -22,11 +22,17 @@ class ConnectorNotConfigured(ValueError):
 
 
 class NothingKept(ValueError):
-    """Rows were fetched but the transform kept none of them.
+    """Rows were fetched but none of them could be stored: the transform kept
+    none, or none has the sink's upsert key.
 
-    Usually a renamed column or an unreadable date format, so it is an error
-    rather than "ok (0 written)". The message holds counts only, no row data.
+    Usually a renamed column, a misspelled mapping or an unreadable date
+    format, so it is an error rather than "ok (0 written)". The message holds
+    counts and field names only, no row data.
     """
+
+
+class ConnectorBusy(RuntimeError):
+    """This connector is already syncing."""
 
 
 # A row at any stage of the pipeline. Sources emit raw rows (source-column
