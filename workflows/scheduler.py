@@ -7,6 +7,7 @@ would try to persist `brain_db` itself (which holds a live sqlite
 connection) and fail at startup.
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -200,6 +201,7 @@ def _record_silent_success(kind: str, brain_db, before: dict) -> None:
 
 # Ids of the schedules running now, one entry per run.
 _RUNNING: list[str] = []
+_RUNNING_POLL_SECONDS = 1.0
 
 
 async def run_generator(kind: str, **kwargs: Any) -> Any:
@@ -226,15 +228,13 @@ async def _run_catch_up(schedule_id: str, brain_db, fire: datetime) -> None:
     """Make up for a missed ``fire``, unless a run since then already did.
 
     A manual run or the next cron fire can start, or finish, in the
-    CATCH_UP_DELAY before this one.
+    CATCH_UP_DELAY before this one. One still going is waited for: its
+    delivery may fail.
     """
+    while schedule_id in _RUNNING:
+        await asyncio.sleep(_RUNNING_POLL_SECONDS)
     sched = _own_row(brain_db, schedule_id)
-    if (
-        not sched
-        or sched.get("paused")
-        or schedule_id in _RUNNING
-        or not _due_for_catch_up(sched, fire)
-    ):
+    if not sched or sched.get("paused") or not _due_for_catch_up(sched, fire):
         logger.info("catch-up: %s no longer needs one", schedule_id)
         return
     await run_generator(sched["kind"], **_job_kwargs(sched, brain_db))

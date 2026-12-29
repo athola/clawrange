@@ -338,18 +338,22 @@ def _validate_crm_schedule(profile: Profile, s: dict) -> None:
         )
     if s.get("kind") != "crm_digest":
         return
-    for name in (s.get("kwargs") or {}).get("queries") or []:
+    queries = (s.get("kwargs") or {}).get("queries") or []
+    problems = []
+    for name in queries:
         template = find_template(profile.query_templates(), name)
         if template is None:
-            raise ProfileError(
-                f"schedule '{s.get('id')}' names unknown crm template '{name}'"
-            )
+            problems.append(f"names unknown crm template '{name}'")
+            continue
         try:
             coerce_params(template, {})  # the digest gives no parameters
         except ValueError as exc:
-            raise ProfileError(
-                f"schedule '{s.get('id')}' cannot run crm template '{name}': {exc}"
-            ) from exc
+            problems.append(f"cannot run crm template '{name}': {exc}")
+    # The digest still sends the queries that work, and names the others.
+    if problems and len(problems) == len(queries):
+        raise ProfileError(f"schedule '{s.get('id')}' {'; '.join(problems)}")
+    for problem in problems:
+        logger.warning("profile: schedule '%s' %s", s.get("id"), problem)
 
 
 def _validate_source_auth(cid: Any, src: dict, auth: str) -> None:
@@ -498,10 +502,12 @@ def _validate_template_runs(t: dict, *, sql: bool) -> None:
     """Fill the template's parameters as a query would, then compile its SQL
     (the REST adapter runs none)."""
     samples = {
-        # A parameter without a default is fine: the caller must name it.
+        # A parameter without a default is fine: the caller must name it. A
+        # blank text default says the same.
         name: {"duration": "1d", "string": "x"}.get(spec["type"]) or spec["values"][0]
         for name, spec in (t.get("params") or {}).items()
         if spec.get("default") is None
+        or (spec["type"] == "string" and spec["default"] == "")
     }
     try:
         binds = coerce_params(t, samples)

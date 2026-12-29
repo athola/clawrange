@@ -86,14 +86,16 @@ class Rig:
         self.db = db
         self.ran: list[str] = []
         self.gate: asyncio.Event | None = None
+        self.result = "delivered 1/1 msgs"
 
         async def report(brain_db, schedule_id=None, **kwargs):
             self.ran.append(schedule_id)
             if self.gate is not None:
                 await self.gate.wait()
-            sch._record_status(brain_db, schedule_id, "delivered 1/1 msgs")
+            sch._record_status(brain_db, schedule_id, self.result)
 
         monkeypatch.setitem(sch.GENERATORS, "report", report)
+        monkeypatch.setattr(sch, "_RUNNING_POLL_SECONDS", 0.02)
 
     def add(self, schedule_id):
         # A fire half a day away, so nothing runs unless a test makes it.
@@ -216,8 +218,35 @@ async def test_a_manual_run_while_the_catch_up_waits_covers_it(
         await rig.catch_up_now()
         rig.gate.set()
         await manual
+        await rig.settle()
         assert rig.ran == ["rep"]
         assert sch._RUNNING == []
+    finally:
+        rig.scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_a_manual_run_that_cannot_deliver_leaves_the_catch_up_due(
+    rig, monkeypatch
+):
+    monkeypatch.setattr(sch, "CATCH_UP_DELAY", timedelta(hours=1))
+    rig.add("rep")
+    rig.start()
+    try:
+        await rig.catch_up_waits()
+        rig.gate = asyncio.Event()
+        manual = asyncio.create_task(sch.run_schedule_now(rig.db, "rep"))
+        await rig.until(lambda: rig.ran)
+        await rig.catch_up_now()
+        assert rig.ran == ["rep"]  # it waits for the manual run
+        rig.result = "FAILED telegram 0/1 msgs"
+        rig.gate.set()
+        await manual
+        rig.result = "ok"
+        await rig.until(lambda: len(rig.ran) == 2)
+        assert rig.ran == ["rep", "rep"]
+        await rig.until(lambda: rig.status("rep") == "ok")
+        assert rig.status("rep") == "ok"
     finally:
         rig.scheduler.shutdown(wait=False)
 

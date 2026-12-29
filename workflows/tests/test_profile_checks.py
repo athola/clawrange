@@ -39,6 +39,7 @@ def _digest(raw: dict, *queries: str) -> None:
     [
         (lambda r: _digest(r, "new_lead_count"), "new_lead_count"),
         (lambda r: _digest(r, "lead_lookup"), "'q' is required"),
+        (lambda r: _digest(r, "gone", "lead_lookup"), "gone.*'q' is required"),
         (lambda r: r.pop("crm"), "needs a crm block"),
     ],
 )
@@ -129,6 +130,19 @@ def test_ignored_or_unprovable_settings_only_warn(raw, change, word, caplog):
     change(raw)
     _validate(raw)
     assert word in caplog.text
+
+
+@pytest.mark.parametrize("dead", ["gone", "lead_lookup"])
+def test_a_digest_with_one_dead_query_still_loads(raw, dead, caplog):
+    """The digest sends the rest and names that one, so it does work."""
+    _digest(raw, "new_leads_count", dead)
+    _validate(raw)
+    assert dead in caplog.text
+
+
+def test_a_blank_text_default_means_the_caller_must_give_it(raw):
+    _template(raw, "lead_lookup")["params"]["q"]["default"] = ""
+    _validate(raw)
 
 
 def test_shipped_profile_has_no_warnings(raw, caplog):
