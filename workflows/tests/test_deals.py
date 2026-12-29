@@ -322,7 +322,7 @@ class TestHomelabDealsGenerator:
 
     @pytest.mark.asyncio
     async def test_quiet_day_still_delivers(self, db, monkeypatch):
-        from generators import homelab_deals_generator
+        from generators.homelab_jobs import homelab_deals_generator
 
         self._gather(monkeypatch, [])
         await homelab_deals_generator(db)
@@ -331,7 +331,7 @@ class TestHomelabDealsGenerator:
 
     @pytest.mark.asyncio
     async def test_deal_reported_once_and_history_recorded(self, db, monkeypatch):
-        from generators import homelab_deals_generator
+        from generators.homelab_jobs import homelab_deals_generator
 
         deal = _listing(
             "RTX 3090 24GB", price=600.0, url="https://s.test/d", listing_id="d1"
@@ -358,7 +358,7 @@ class TestHomelabDealsGenerator:
     ):
         from unittest.mock import AsyncMock
 
-        from generators import homelab_deals_generator
+        from generators.homelab_jobs import homelab_deals_generator
 
         self._gather(monkeypatch, [_listing("RTX 3090", price=600.0, listing_id="f1")])
         monkeypatch.setattr("telegram.notify", AsyncMock(return_value=False))

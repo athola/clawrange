@@ -321,7 +321,7 @@ def test_readme_lists_every_make_target_and_counts_the_generators():
     makefile = (ROOT / "Makefile").read_text()
     targets = set(re.findall(r"^([a-z0-9-]+):.*##", makefile, re.M)) - {"help"}
     assert listed == targets
-    source = (ROOT / "workflows" / "generators.py").read_text()
+    source = (ROOT / "workflows" / "generators" / "__init__.py").read_text()
     registry = source.split("\nGENERATORS")[1].split("\n}")[0]
     count = len(re.findall(r'^    "', registry, re.M))
     assert f"{count} kinds of job" in readme

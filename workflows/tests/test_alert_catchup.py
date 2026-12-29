@@ -317,8 +317,8 @@ def test_the_homelab_watch_signs_its_alerts_whatever_its_schedule_is_called(
     brain_db, wire, monkeypatch
 ):
     """The catch-up knows it by name as a sender that retries by itself."""
-    import generators
     import scheduler
+    from generators import homelab_jobs
     from homelab import service
     from homelab.config import HomelabConfig
 
@@ -330,7 +330,7 @@ def test_the_homelab_watch_signs_its_alerts_whatever_its_schedule_is_called(
         return {"delivered": await notify("NAS is DOWN")}
 
     monkeypatch.setattr(telegram, "_alert_sink", brain_db.record_alert)
-    monkeypatch.setattr(generators, "_homelab_config", lambda p: cfg)
+    monkeypatch.setattr(homelab_jobs, "_homelab_config", lambda p: cfg)
     monkeypatch.setattr(service, "run_watch", alert)
     brain_db.upsert_schedule("3f2a9c1b", "lab", "homelab_watch", "*/5 * * * *")
     asyncio.run(

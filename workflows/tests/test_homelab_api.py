@@ -7,11 +7,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import auth
-import generators
 import llm_proxy
 import telegram
 import tenant_profile
 from app import create_app, init_profile
+from generators import GENERATORS, common, homelab_jobs
 from homelab import sources
 from homelab.models import (
     Census,
@@ -270,10 +270,8 @@ def test_healthz_disabled_when_env_unset(brain_db, tmp_path):
 
 
 def test_generators_registered():
-    assert generators.GENERATORS["homelab_watch"] is generators.homelab_watch_generator
-    assert (
-        generators.GENERATORS["homelab_report"] is generators.homelab_report_generator
-    )
+    assert GENERATORS["homelab_watch"] is homelab_jobs.homelab_watch_generator
+    assert GENERATORS["homelab_report"] is homelab_jobs.homelab_report_generator
 
 
 @pytest.fixture()
@@ -318,7 +316,7 @@ def gen_rig(brain_db, monkeypatch):
 async def test_generators_are_silent_noops_unconfigured(brain_db, gen_rig, kind, block):
     use, sent, observed = gen_rig
     use(block)
-    await generators.GENERATORS[kind](brain_db)
+    await GENERATORS[kind](brain_db)
     assert sent == [] and observed == []
 
 
@@ -326,7 +324,7 @@ async def test_generators_are_silent_noops_unconfigured(brain_db, gen_rig, kind,
 async def test_watch_generator_runs_and_stays_quiet_on_baseline(brain_db, gen_rig):
     use, sent, observed = gen_rig
     use({"census": {"url": "http://192.0.2.7"}})
-    await generators.homelab_watch_generator(brain_db)
+    await homelab_jobs.homelab_watch_generator(brain_db)
     assert len(observed) == 1 and sent == []
     assert brain_db.homelab_get("watch") is not None
 
@@ -335,7 +333,7 @@ async def test_watch_generator_runs_and_stays_quiet_on_baseline(brain_db, gen_ri
 async def test_report_generator_sends_a_digest(brain_db, gen_rig):
     use, sent, observed = gen_rig
     use({"census": {"url": "http://192.0.2.7"}})
-    await generators.homelab_report_generator(brain_db)
+    await homelab_jobs.homelab_report_generator(brain_db)
     assert len(sent) == 1 and sent[0].startswith("Homelab daily report")
 
 
@@ -343,7 +341,7 @@ async def test_report_generator_sends_a_digest(brain_db, gen_rig):
 def recorded(monkeypatch):
     seen = {}
     monkeypatch.setattr(
-        generators,
+        common,
         "_record_status",
         lambda db, sid, status, when=None: seen.update({sid: status}),
     )
@@ -378,7 +376,7 @@ async def test_schedule_status_is_error_when_every_source_failed(
     use, _sent, _obs = gen_rig
     use(TWO)
     _failing(monkeypatch, {"ha", "census"})
-    await generators.GENERATORS[kind](brain_db, schedule_id=kind)
+    await GENERATORS[kind](brain_db, schedule_id=kind)
     text = recorded[kind]
     assert status_kind(text) == "error"
     assert "census" in text and "ha" in text
@@ -394,7 +392,7 @@ async def test_schedule_status_names_a_partial_outage(
     use, _sent, _obs = gen_rig
     use(TWO)
     _failing(monkeypatch, {"ha"})
-    await generators.GENERATORS[kind](brain_db, schedule_id=kind)
+    await GENERATORS[kind](brain_db, schedule_id=kind)
     text = recorded[kind]
     assert status_kind(text) == "ok" and "sources failed: ha" in text
 

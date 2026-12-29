@@ -270,7 +270,7 @@ class TestGenerators:
             subreddits=["test"],
             search_terms=["test"],
         )
-        from generators import morning_scan_generator
+        from generators.scans import morning_scan_generator
 
         await morning_scan_generator(brain_db)
 
@@ -284,7 +284,7 @@ class TestGenerators:
     async def test_morning_scan_filtered(self, brain_db):
         brain_db.upsert_project("proj-1", "athola", "proj-1")
         brain_db.upsert_project("proj-2", "athola", "proj-2")
-        from generators import morning_scan_generator
+        from generators.scans import morning_scan_generator
 
         await morning_scan_generator(brain_db, project_slugs=["proj-1"])
 
@@ -295,7 +295,7 @@ class TestGenerators:
     @pytest.mark.asyncio
     async def test_weekly_traffic_generator(self, brain_db):
         brain_db.upsert_project("traffic-proj", "athola", "traffic-proj")
-        from generators import weekly_traffic_generator
+        from generators.scans import weekly_traffic_generator
 
         await weekly_traffic_generator(brain_db)
 
@@ -305,7 +305,7 @@ class TestGenerators:
 
     @pytest.mark.asyncio
     async def test_custom_scan_generator(self, brain_db):
-        from generators import custom_scan_generator
+        from generators.scans import custom_scan_generator
 
         await custom_scan_generator(brain_db, topic="test search query")
 
@@ -330,7 +330,7 @@ class TestGenerators:
         THEN it enqueues at least one task per project that
              references the session topic and at least one finding URL.
         """
-        from generators import content_idea_generator
+        from generators.ideas import content_idea_generator
 
         brain_db.upsert_project(
             "skrills",
@@ -371,7 +371,7 @@ class TestGenerators:
         THEN the enqueued task description cites the finding without
              rendering a dangling empty '()' citation.
         """
-        from generators import content_idea_generator
+        from generators.ideas import content_idea_generator
 
         brain_db.upsert_project(
             "skrills",
@@ -406,7 +406,7 @@ class TestGenerators:
     @pytest.mark.asyncio
     async def test_content_idea_generator_skips_when_no_research(self, brain_db):
         """No recent sessions -> no tasks emitted."""
-        from generators import content_idea_generator
+        from generators.ideas import content_idea_generator
 
         brain_db.upsert_project("empty-proj", "athola", "empty-proj")
         await content_idea_generator(brain_db, project_slugs=["empty-proj"])
@@ -423,7 +423,7 @@ class TestGenerators:
         THEN it enqueues a single comment-draft task tagged for
              human review and never enqueues a 'post' task.
         """
-        from generators import comment_draft_generator
+        from generators.ideas import comment_draft_generator
 
         brain_db.upsert_project(
             "claude-night-market",
@@ -456,7 +456,7 @@ class TestGenerators:
 
     @pytest.mark.asyncio
     async def test_comment_draft_generator_requires_url(self, brain_db):
-        from generators import comment_draft_generator
+        from generators.ideas import comment_draft_generator
 
         # Missing url -> no task created, no exception
         brain_db.upsert_project("p", "athola", "p")
@@ -466,7 +466,7 @@ class TestGenerators:
     @pytest.mark.asyncio
     async def test_comment_draft_generator_handles_unknown_project(self, brain_db):
         """Unknown project slug -> still emit a task; posture defaults."""
-        from generators import comment_draft_generator
+        from generators.ideas import comment_draft_generator
 
         await comment_draft_generator(
             brain_db,
@@ -489,7 +489,7 @@ class TestGenerators:
         THEN at minimum the daily-content-idea schedule exists with a
              cron string that fires at a morning hour.
         """
-        from generators import _seed_schedules_from_profile
+        from generators.seeding import _seed_schedules_from_profile
         from tenant_profile import load_profile
 
         _seed_schedules_from_profile(brain_db, load_profile())
@@ -501,7 +501,7 @@ class TestGenerators:
 
     def test_schedule_seed_idempotent(self, brain_db):
         """Calling twice does not duplicate, and preserves user edits."""
-        from generators import _seed_schedules_from_profile
+        from generators.seeding import _seed_schedules_from_profile
         from tenant_profile import load_profile
 
         _seed_schedules_from_profile(brain_db, load_profile())
@@ -525,7 +525,7 @@ class TestGenerators:
         WHEN we look up 'personal-brand'
         THEN it exists with athola owner and AI-systems posture.
         """
-        from generators import seed_from_profile
+        from generators.seeding import seed_from_profile
         from tenant_profile import load_profile
 
         seed_from_profile(brain_db, load_profile())
@@ -544,7 +544,7 @@ class TestGenerators:
         THEN athola/clawrange exists with subreddits covering the
              AI-coding communities (vibecoding/claudecode/codex).
         """
-        from generators import seed_from_profile
+        from generators.seeding import seed_from_profile
         from tenant_profile import load_profile
 
         seed_from_profile(brain_db, load_profile())
@@ -601,7 +601,7 @@ class TestMorningDigestGenerator:
         """An empty morning still produces a report that says why."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         self._seed_one_project(brain_db=brain_db)
         monkeypatch.setattr(
@@ -625,7 +625,7 @@ class TestMorningDigestGenerator:
     async def test_morning_digest_records_failed_delivery(self, monkeypatch, brain_db):
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         self._seed_one_project(brain_db=brain_db)
         brain_db.upsert_schedule(
@@ -649,7 +649,7 @@ class TestMorningDigestGenerator:
     ):
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from rundown import Evidence, SourceStatus
 
         self._seed_one_project(brain_db=brain_db)
@@ -693,7 +693,7 @@ class TestMorningDigestGenerator:
     async def test_morning_digest_skips_when_no_projects(self, monkeypatch, brain_db):
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         notify_mock = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify_mock)
@@ -708,7 +708,7 @@ class TestMorningDigestGenerator:
     ):
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         brain_db.upsert_project(
             "claude-night-market",
@@ -735,7 +735,7 @@ class TestMorningDigestGenerator:
     async def test_morning_digest_groups_posts_by_project(self, monkeypatch, brain_db):
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -799,7 +799,7 @@ class TestMorningDigestGenerator:
     async def test_morning_digest_dedupes_seen_posts(self, monkeypatch, brain_db):
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -847,7 +847,7 @@ class TestMorningDigestGenerator:
         replies."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -896,7 +896,7 @@ class TestMorningDigestGenerator:
         click through and comment."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -943,7 +943,7 @@ class TestMorningDigestGenerator:
         even when no project subscribes to them directly."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         brain_db.upsert_project(
             "clawrange",
@@ -986,7 +986,7 @@ class TestMorningDigestGenerator:
         verbatim in those subs."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1050,7 +1050,7 @@ class TestMorningDigestGenerator:
         recorded per cycle, so the stats table has a denominator."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         brain_db.upsert_project(
             "claude-night-market",
@@ -1081,7 +1081,7 @@ class TestMorningDigestGenerator:
     ):
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1123,7 +1123,7 @@ class TestMorningDigestGenerator:
         eventually fire."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1174,7 +1174,7 @@ class TestMorningDigestGenerator:
         it as newly promoted."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         brain_db.upsert_project(
             "clawrange",
@@ -1217,7 +1217,7 @@ class TestMorningDigestGenerator:
         scan footprint."""
         from unittest.mock import AsyncMock
 
-        from generators import morning_digest_generator
+        from generators.morning import morning_digest_generator
 
         brain_db.upsert_project(
             "clawrange",
@@ -1248,7 +1248,7 @@ class TestMorningDigestGenerator:
     def test_morning_digest_schedule_registered_after_seed(self, brain_db):
         """seed_from_profile must register a 0 8 * * * schedule
         for the morning_digest generator (idempotently)."""
-        from generators import seed_from_profile
+        from generators.seeding import seed_from_profile
         from tenant_profile import load_profile
 
         seed_from_profile(brain_db, load_profile())
@@ -1279,14 +1279,14 @@ class TestHotPulseGenerator:
         tz, UTC when unset), so the gate is pinned open; the quiet-hours
         tests pin it themselves, and the pure-helper tests call
         tenant_profile.hour_in_window, which this patch does not touch."""
-        import generators
+        from generators import pulse
 
-        generators._LAST_HOT_PULSE_DELIVERY_AT = None
-        generators._HOT_PULSE_IN_QUIET_HOURS = False
-        monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a, **kw: False)
+        pulse._LAST_HOT_PULSE_DELIVERY_AT = None
+        pulse._HOT_PULSE_IN_QUIET_HOURS = False
+        monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a, **kw: False)
         yield
-        generators._LAST_HOT_PULSE_DELIVERY_AT = None
-        generators._HOT_PULSE_IN_QUIET_HOURS = False
+        pulse._LAST_HOT_PULSE_DELIVERY_AT = None
+        pulse._HOT_PULSE_IN_QUIET_HOURS = False
 
     @pytest.mark.asyncio
     async def test_hot_pulse_in_registry(self):
@@ -1303,7 +1303,7 @@ class TestHotPulseGenerator:
         Reddit activity without missing anything between fires."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
 
         brain_db.upsert_project(
             "claude-night-market",
@@ -1329,7 +1329,7 @@ class TestHotPulseGenerator:
         """An explicit `window` kwarg overrides the default."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
 
         brain_db.upsert_project(
             "claude-night-market",
@@ -1355,7 +1355,7 @@ class TestHotPulseGenerator:
         short 'why relevant' snippet — no example comment text."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1400,7 +1400,7 @@ class TestHotPulseGenerator:
         it — dedup is via scan_cache kind='reddit_pulse'."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1447,7 +1447,7 @@ class TestHotPulseGenerator:
         in case he missed them."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1493,7 +1493,7 @@ class TestHotPulseGenerator:
         every one should land in the message."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1536,7 +1536,7 @@ class TestHotPulseGenerator:
     async def test_hot_pulse_does_not_queue_draft_tasks(self, monkeypatch, brain_db):
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1578,7 +1578,7 @@ class TestHotPulseGenerator:
         unless rel >= min_relevance (default 1.0)."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1623,7 +1623,7 @@ class TestHotPulseGenerator:
         and single-word topic matches are dropped."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1678,7 +1678,7 @@ class TestHotPulseGenerator:
         project. Category line appears above the picks for that bucket."""
         from unittest.mock import AsyncMock
 
-        from generators import hot_pulse_generator
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1736,7 +1736,7 @@ class TestHotPulseGenerator:
         """seed_from_profile must register a 2-hourly schedule for the
         hot_pulse generator (idempotently): each run is paid web search
         while Reddit is retired."""
-        from generators import seed_from_profile
+        from generators.seeding import seed_from_profile
         from tenant_profile import load_profile
 
         seed_from_profile(brain_db, load_profile())
@@ -1759,8 +1759,8 @@ class TestHotPulseGenerator:
         from datetime import datetime, timedelta
         from unittest.mock import AsyncMock
 
-        import generators
-        from generators import hot_pulse_generator
+        from generators import pulse
+        from generators.pulse import hot_pulse_generator
 
         brain_db.upsert_project(
             "clawrange",
@@ -1782,7 +1782,7 @@ class TestHotPulseGenerator:
 
         # Pretend we delivered 5 minutes ago — within the 15min throttle.
         recent = datetime.now(UTC) - timedelta(minutes=5)
-        monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", recent)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", recent)
 
         search_mock = AsyncMock(return_value=[])
         monkeypatch.setattr("reddit_search.search_subreddits", search_mock)
@@ -1810,8 +1810,8 @@ class TestHotPulseGenerator:
         from datetime import datetime, timedelta
         from unittest.mock import AsyncMock
 
-        import generators
-        from generators import hot_pulse_generator
+        from generators import pulse
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1825,7 +1825,7 @@ class TestHotPulseGenerator:
 
         # Last delivery 16 minutes ago — past the 15min throttle.
         stale = datetime.now(UTC) - timedelta(minutes=16)
-        monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", stale)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", stale)
 
         post = RedditPost(
             id="ao_fresh",
@@ -1858,8 +1858,8 @@ class TestHotPulseGenerator:
         from datetime import datetime, timedelta
         from unittest.mock import AsyncMock
 
-        import generators
-        from generators import hot_pulse_generator
+        from generators import pulse
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -1873,7 +1873,7 @@ class TestHotPulseGenerator:
 
         # 6 minutes ago — past a 5min override but within the 15min default.
         recent = datetime.now(UTC) - timedelta(minutes=6)
-        monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", recent)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", recent)
 
         post = RedditPost(
             id="ao_o",
@@ -1909,8 +1909,8 @@ class TestHotPulseGenerator:
         from datetime import datetime
         from unittest.mock import AsyncMock
 
-        import generators
-        from generators import hot_pulse_generator
+        from generators import pulse
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         # Both projects literally match the post — relevance tie.
@@ -1932,7 +1932,7 @@ class TestHotPulseGenerator:
         )
 
         # Force fresh delivery (no throttle interference).
-        monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
 
         shared_post = RedditPost(
             id="shared1",
@@ -2005,8 +2005,8 @@ class TestHotPulseGenerator:
         night."""
         from unittest.mock import AsyncMock
 
-        import generators
-        from generators import hot_pulse_generator
+        from generators import pulse
+        from generators.pulse import hot_pulse_generator
 
         brain_db.upsert_project(
             "clawrange",
@@ -2028,10 +2028,8 @@ class TestHotPulseGenerator:
         )
 
         # Force the gate to report we're in quiet hours.
-        monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a, **kw: True)
-        monkeypatch.setattr(
-            generators, "_HOT_PULSE_IN_QUIET_HOURS", False, raising=False
-        )
+        monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a, **kw: True)
+        monkeypatch.setattr(pulse, "_HOT_PULSE_IN_QUIET_HOURS", False)
 
         search_mock = AsyncMock(return_value=[])
         monkeypatch.setattr("reddit_search.search_subreddits", search_mock)
@@ -2046,7 +2044,7 @@ class TestHotPulseGenerator:
         sched = brain_db.get_schedule("hot_pulse")
         assert sched is not None
         assert "quiet hours" in (sched.get("last_status") or "").lower()
-        assert generators._HOT_PULSE_IN_QUIET_HOURS is True
+        assert pulse._HOT_PULSE_IN_QUIET_HOURS is True
 
         # Second fire still inside quiet hours — must NOT touch the
         # schedule row again. Track the prior status to detect writes.
@@ -2070,8 +2068,8 @@ class TestHotPulseGenerator:
         from datetime import datetime
         from unittest.mock import AsyncMock
 
-        import generators
-        from generators import hot_pulse_generator
+        from generators import pulse
+        from generators.pulse import hot_pulse_generator
         from reddit_search import RedditPost
 
         brain_db.upsert_project(
@@ -2084,12 +2082,10 @@ class TestHotPulseGenerator:
         )
 
         # Simulate: we were in quiet hours, now we're out.
-        monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a, **kw: False)
-        monkeypatch.setattr(
-            generators, "_HOT_PULSE_IN_QUIET_HOURS", True, raising=False
-        )
+        monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a, **kw: False)
+        monkeypatch.setattr(pulse, "_HOT_PULSE_IN_QUIET_HOURS", True)
         # Bypass delivery throttle so the normal flow runs.
-        monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
 
         post = RedditPost(
             id="post_after_sleep",
@@ -2111,7 +2107,7 @@ class TestHotPulseGenerator:
         await hot_pulse_generator(brain_db)
 
         # Flag cleared on transition out.
-        assert generators._HOT_PULSE_IN_QUIET_HOURS is False
+        assert pulse._HOT_PULSE_IN_QUIET_HOURS is False
         # Normal flow ran.
         notify_mock.assert_awaited_once()
 

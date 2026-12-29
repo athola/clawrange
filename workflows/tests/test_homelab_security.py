@@ -1066,12 +1066,12 @@ async def test_home_reply_leaves_out_an_override_ignored_entity(brain_db, monkey
 
 @pytest.mark.asyncio
 async def test_report_uses_the_override(brain_db, monkeypatch):
-    import generators
     import telegram
+    from generators import common, homelab_jobs
     from homelab import report
 
     monkeypatch.setattr(
-        generators, "_homelab_config", lambda name: HomelabConfig.from_block(BLOCK)
+        homelab_jobs, "_homelab_config", lambda name: HomelabConfig.from_block(BLOCK)
     )
 
     async def observe(c, now, **kw):
@@ -1087,9 +1087,9 @@ async def test_report_uses_the_override(brain_db, monkeypatch):
         return 1, 1
 
     monkeypatch.setattr(telegram, "notify_long", notify_long)
-    monkeypatch.setattr(generators, "_record_status", lambda *a, **k: None)
+    monkeypatch.setattr(common, "_record_status", lambda *a, **k: None)
     brain_db.homelab_put("settings", {"ignore_entities": ["sensor.dead"]})
-    await generators.homelab_report_generator(brain_db)
+    await homelab_jobs.homelab_report_generator(brain_db)
     assert "sensor.dead" in seen[0].ignore_entities
 
 

@@ -5,8 +5,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import generators
 import github_search
+from generators import ideas, scans
 
 
 @pytest.fixture()
@@ -24,7 +24,7 @@ class TestAwesomeListWatch:
         monkeypatch.setattr(
             github_search, "check_awesome_list", AsyncMock(return_value=None)
         )
-        await generators.awesome_lists_watch_generator(brain_db, lists=["a/list"])
+        await scans.awesome_lists_watch_generator(brain_db, lists=["a/list"])
         assert _pending(brain_db=brain_db) == []
 
     @pytest.mark.asyncio
@@ -35,7 +35,7 @@ class TestAwesomeListWatch:
             AsyncMock(return_value={"github.com/o/r": False}),
         )
         for _ in range(3):
-            await generators.awesome_lists_watch_generator(brain_db, lists=["a/list"])
+            await scans.awesome_lists_watch_generator(brain_db, lists=["a/list"])
         assert len(_pending(brain_db=brain_db)) == 1
 
     @pytest.mark.asyncio
@@ -45,7 +45,7 @@ class TestAwesomeListWatch:
             "check_awesome_list",
             AsyncMock(return_value={"github.com/o/r": True}),
         )
-        await generators.awesome_lists_watch_generator(brain_db, lists=["a/list"])
+        await scans.awesome_lists_watch_generator(brain_db, lists=["a/list"])
         assert _pending(brain_db=brain_db) == []
 
 
@@ -157,8 +157,8 @@ class TestContentIdea:
             lambda limit=5: [{"id": "s1", "topic": "t\nopic"}],
         )
         monkeypatch.setattr(brain_db, "get_research_session", lambda sid: loaded)
-        await generators.content_idea_generator(brain_db)
-        await generators.content_idea_generator(brain_db)
+        await ideas.content_idea_generator(brain_db)
+        await ideas.content_idea_generator(brain_db)
         descs = _pending(brain_db=brain_db)
         assert len(descs) == 1
         assert "\n" not in descs[0] and "\x07" not in descs[0]

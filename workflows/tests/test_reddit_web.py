@@ -6,11 +6,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-import generators
 import llm_proxy
 import reddit_web
 import rundown
 from errors import UpstreamError
+from generators import pulse
 from scheduler import SCAN_CACHE_MAX_AGE_DAYS
 
 FAKE_KEY = {"OPENROUTER_API_KEY": "test-key"}
@@ -494,9 +494,9 @@ def web_pulse(monkeypatch, brain_db, clock):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr(llm_proxy, "search_allowed", AsyncMock(return_value=True))
-    monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a, **kw: False)
-    monkeypatch.setattr(generators, "_HOT_PULSE_IN_QUIET_HOURS", False)
-    monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+    monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a, **kw: False)
+    monkeypatch.setattr(pulse, "_HOT_PULSE_IN_QUIET_HOURS", False)
+    monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
     brain_db.upsert_project(
         "skrills",
         "athola",
@@ -531,8 +531,8 @@ def _search_returns(monkeypatch, citations):
 
 
 async def _pulse(brain_db, monkeypatch, **kw):
-    monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
-    await generators.hot_pulse_generator(brain_db, **kw)
+    monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+    await pulse.hot_pulse_generator(brain_db, **kw)
 
 
 class TestWebPulse:
@@ -764,7 +764,7 @@ class TestWebPulse:
         with patch.object(
             llm_proxy, "search_citations", AsyncMock(return_value=[thread])
         ):
-            web = await generators._collect_web_pulse_candidates(
+            web = await pulse._collect_web_pulse_candidates(
                 brain_db, [alpha, skrills], ["ClaudeAI"], 1.0, 10, 10
             )
         assert web.candidates[NEW_ID][0]["slug"] == "skrills"

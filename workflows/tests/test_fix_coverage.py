@@ -18,7 +18,6 @@ from apscheduler.triggers.cron import CronTrigger
 from fastapi.testclient import TestClient
 
 import digest
-import generators
 import github_search
 import heartbeat
 import llm_proxy
@@ -27,6 +26,7 @@ import research_router
 import scheduler as sch
 import tenant_profile
 from errors import UpstreamError
+from generators import pulse
 from tests.helpers import beat, ok_reply, patch_balance
 
 TOKEN = "k43-test-token"
@@ -442,7 +442,7 @@ class TestHourInWindow:
             assert not tenant_profile.hour_in_window(now, 3, 3, "UTC")
 
     def test_generators_quiet_hours_is_this_helper(self):
-        assert generators._is_quiet_hours is tenant_profile.hour_in_window
+        assert pulse._is_quiet_hours is tenant_profile.hour_in_window
 
 
 # ─── chat_commands: /sched, /scan, /projects, !task, !tier ───────────

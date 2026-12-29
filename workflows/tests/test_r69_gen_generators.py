@@ -4,11 +4,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import generators
 import github_search
 import persona_api
 import tenant_profile
 from errors import UpstreamError
+from generators import GENERATORS, homelab_jobs, money, reflection, scans
 from homelab.config import HomelabConfig
 from scheduler import status_kind
 from tests.helpers import pending_descs
@@ -44,7 +44,7 @@ class TestPersonaReflect:
     async def test_status(self, monkeypatch, brain_db, reply, status, kind):
         self._llm(monkeypatch, reply)
         sid = _row(brain_db, "persona_reflect")
-        await generators.persona_reflect_generator(
+        await reflection.persona_reflect_generator(
             brain_db, profile_name="cos", schedule_id=sid
         )
         assert _status(brain_db) == status
@@ -54,7 +54,7 @@ class TestPersonaReflect:
     async def test_prompt_claims_no_conversations(self, monkeypatch, brain_db):
         """Nothing about the operator is attached, so the prompt says so."""
         call = self._llm(monkeypatch, "none")
-        await generators.persona_reflect_generator(brain_db, profile_name="cos")
+        await reflection.persona_reflect_generator(brain_db, profile_name="cos")
         prompt = call.await_args.args[0]
         assert "recent operator interactions" not in prompt
         assert "have not been given any conversation" in prompt
@@ -83,7 +83,7 @@ class TestIncomeReview:
         monkeypatch.setattr("telegram.notify", notify)
         monkeypatch.setattr("tenant_profile.load_profile", broken)
         sid = _row(brain_db, "income_review")
-        await generators.income_review_generator(brain_db, schedule_id=sid)
+        await money.income_review_generator(brain_db, schedule_id=sid)
         assert pending_descs(brain_db=brain_db) == []
         assert _status(brain_db).startswith("error: profile unavailable")
         notify.assert_not_awaited()
@@ -94,9 +94,9 @@ class TestIncomeReview:
 async def test_unconfigured_homelab_replaces_the_old_status(
     monkeypatch, brain_db, kind
 ):
-    monkeypatch.setattr(generators, "_homelab_config", lambda name: HomelabConfig())
+    monkeypatch.setattr(homelab_jobs, "_homelab_config", lambda name: HomelabConfig())
     sid = _row(brain_db, kind)
-    await generators.GENERATORS[kind](brain_db, schedule_id=sid)
+    await GENERATORS[kind](brain_db, schedule_id=sid)
     assert _status(brain_db) == "skipped: no source configured"
 
 
@@ -122,7 +122,7 @@ class TestAwesomeListsStatus:
         monkeypatch.setattr("tenant_profile.active_profile", lambda: None)
         brain_db.upsert_project("p", "o", "r")
         sid = _row(brain_db, "awesome_lists_watch")
-        await generators.awesome_lists_watch_generator(
+        await scans.awesome_lists_watch_generator(
             brain_db, lists=lists, schedule_id=sid
         )
         assert _status(brain_db) == status

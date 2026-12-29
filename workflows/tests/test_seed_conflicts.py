@@ -4,8 +4,8 @@ import logging
 
 from fastapi.testclient import TestClient
 
-import generators
 from app import create_app
+from generators import seeding
 from tenant_profile import Profile
 
 
@@ -37,7 +37,7 @@ def _profile() -> Profile:
 def test_a_reused_schedule_name_skips_only_that_schedule(brain_db, caplog):
     brain_db.upsert_schedule("mine", "The b", "custom_scan", "0 9 * * *", {})
     with caplog.at_level(logging.WARNING, logger="clawrange.generators"):
-        generators.seed_from_profile(brain_db, _profile())
+        seeding.seed_from_profile(brain_db, _profile())
     assert {s["id"] for s in brain_db.list_schedules()} == {"mine", "a", "c"}
     assert brain_db.get_schedule("mine")["cron"] == "0 9 * * *"
     assert "schedule b " in caplog.text
@@ -46,7 +46,7 @@ def test_a_reused_schedule_name_skips_only_that_schedule(brain_db, caplog):
 def test_a_tracked_repo_under_another_slug_skips_only_that_project(brain_db, caplog):
     brain_db.upsert_project("mine", "acme", "two")
     with caplog.at_level(logging.WARNING, logger="clawrange.generators"):
-        rows = generators.seed_from_profile(brain_db, _profile())
+        rows = seeding.seed_from_profile(brain_db, _profile())
     assert {p["slug"] for p in brain_db.list_projects()} == {"mine", "one", "three"}
     assert [r["slug"] for r in rows] == ["one", "three"]
     assert len(brain_db.list_schedules()) == 3

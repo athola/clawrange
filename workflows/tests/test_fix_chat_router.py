@@ -13,7 +13,6 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi.responses import JSONResponse
 
 import chat_commands
-import generators
 import github_search
 import heartbeat
 import llm_proxy
@@ -22,6 +21,7 @@ import research
 import research_router
 import tenant_profile
 from errors import UpstreamError
+from generators import scans
 
 
 def _post(i: int) -> reddit_search.RedditPost:
@@ -88,7 +88,7 @@ class TestGeneratorRouterContract:
         monkeypatch.setattr(github_search, "search_repos", repos)
         monkeypatch.setattr(github_search, "search_issues", issues)
 
-        await generators.morning_scan_generator(brain_db)
+        await scans.morning_scan_generator(brain_db)
         tasks = brain_db.list_tasks(status="pending")
         assert len(tasks) == 2
         for t in tasks:
@@ -110,7 +110,7 @@ class TestGeneratorRouterContract:
         traffic = AsyncMock(return_value=_traffic())
         monkeypatch.setattr(github_search, "get_self_traffic", traffic)
 
-        await generators.weekly_traffic_generator(brain_db)
+        await scans.weekly_traffic_generator(brain_db)
         (task,) = brain_db.list_tasks(status="pending")
         result = await research_router._try_marketing_scan(
             task["description"], brain_db

@@ -29,10 +29,10 @@ from fastapi.testclient import TestClient
 import app as app_module
 import auth
 import digest
-import generators
 import llm_proxy
 import scheduler as sch
 from errors import UpstreamError
+from generators import GENERATORS, common, pulse
 from tenant_profile import load_profile
 
 APP_SRC = Path(app_module.__file__).read_text()
@@ -393,9 +393,7 @@ class TestRunScheduleNow:
 
     async def test_keeps_recorded_delivery_failure(self, db, monkeypatch, brain_db):
         async def gen(brain_db, schedule_id=None, **kw):
-            generators._record_status(
-                brain_db, schedule_id, "FAILED telegram 0/1 msgs (x)"
-            )
+            common._record_status(brain_db, schedule_id, "FAILED telegram 0/1 msgs (x)")
 
         out = await self._run(db, monkeypatch, gen)
         assert db.get_schedule("k4-run")["last_status"].startswith("FAILED")
@@ -422,7 +420,7 @@ class TestRunScheduleNow:
 
 @pytest.mark.parametrize("name", ["morning_digest", "hot_pulse", "homelab_deals"])
 def test_generators_take_schedule_id(name):
-    gen = generators.GENERATORS[name]
+    gen = GENERATORS[name]
     assert "schedule_id" in inspect.signature(gen).parameters
     src = inspect.getsource(gen)
     assert not re.search(r"_record_status\(\s*brain_db,\s*\"", src), (
@@ -433,11 +431,9 @@ def test_generators_take_schedule_id(name):
 @pytest.mark.asyncio
 async def test_hot_pulse_records_under_given_id(db, monkeypatch):
     db.upsert_schedule("pulse-b", "P", "hot_pulse", "every 15m")
-    monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: True)
-    monkeypatch.setattr(generators, "_HOT_PULSE_IN_QUIET_HOURS", False)
-    await generators.hot_pulse_generator(
-        db, schedule_id="pulse-b", quiet_hours_tz="UTC"
-    )
+    monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: True)
+    monkeypatch.setattr(pulse, "_HOT_PULSE_IN_QUIET_HOURS", False)
+    await pulse.hot_pulse_generator(db, schedule_id="pulse-b", quiet_hours_tz="UTC")
     assert db.get_schedule("pulse-b")["last_status"].startswith("quiet hours")
 
 

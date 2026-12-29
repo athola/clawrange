@@ -844,7 +844,7 @@ async def _handle_persona_command(
 ) -> JSONResponse:
     """``profile_provider`` is the one the /persona routes use: it returns
     the active profile or raises HTTPException when none is loadable."""
-    # Function-local: persona_api does `from generators import ...`, and
+    # Function-local: persona_api imports generators.reflection, and
     # generators imports llm_proxy, which imports this module, so a
     # module-level import fails when generators is imported first.
     import persona_api

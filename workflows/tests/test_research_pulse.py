@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-import generators
+from generators import GENERATORS, research_jobs
 from tests.helpers import pending_descs
 
 TOME_PREFIX = "research:tome:"
@@ -29,12 +29,12 @@ def _backdate_latest_session(hours: int, *, brain_db) -> None:
 
 
 def test_registered_in_generators():
-    assert "research_pulse" in generators.GENERATORS
+    assert "research_pulse" in GENERATORS
 
 
 @pytest.mark.asyncio
 async def test_enqueues_tome_task_when_no_research(brain_db):
-    await generators.research_pulse_generator(
+    await research_jobs.research_pulse_generator(
         brain_db, topics=["trade-skill knowledge capture tooling 2025"]
     )
     pending = pending_descs(brain_db=brain_db)
@@ -45,7 +45,7 @@ async def test_enqueues_tome_task_when_no_research(brain_db):
 async def test_skips_when_research_is_fresh(brain_db):
     # A session created just now is well inside the 24h window.
     brain_db.create_research_session("anything recent", ["discourse"])
-    await generators.research_pulse_generator(brain_db, topics=["skrills gaps"])
+    await research_jobs.research_pulse_generator(brain_db, topics=["skrills gaps"])
     assert pending_descs(brain_db=brain_db) == []
 
 
@@ -53,14 +53,14 @@ async def test_skips_when_research_is_fresh(brain_db):
 async def test_enqueues_when_research_is_stale(brain_db):
     brain_db.create_research_session("old topic", ["discourse"])
     _backdate_latest_session(hours=48, brain_db=brain_db)
-    await generators.research_pulse_generator(brain_db, topics=["skrills gaps"])
+    await research_jobs.research_pulse_generator(brain_db, topics=["skrills gaps"])
     assert pending_descs(brain_db=brain_db) == ["research:tome: skrills gaps"]
 
 
 @pytest.mark.asyncio
 async def test_dedups_already_pending_tome_task(brain_db):
     brain_db.create_task("research:tome: skrills gaps", source="schedule")
-    await generators.research_pulse_generator(brain_db, topics=["skrills gaps"])
+    await research_jobs.research_pulse_generator(brain_db, topics=["skrills gaps"])
     # Still exactly one — no duplicate enqueued.
     assert pending_descs(brain_db=brain_db) == ["research:tome: skrills gaps"]
 
@@ -68,7 +68,9 @@ async def test_dedups_already_pending_tome_task(brain_db):
 @pytest.mark.asyncio
 async def test_rotates_to_next_unqueued_topic(brain_db):
     brain_db.create_task("research:tome: topic A", source="schedule")
-    await generators.research_pulse_generator(brain_db, topics=["topic A", "topic B"])
+    await research_jobs.research_pulse_generator(
+        brain_db, topics=["topic A", "topic B"]
+    )
     assert "research:tome: topic B" in pending_descs(brain_db=brain_db)
 
 
@@ -77,7 +79,7 @@ async def test_falls_back_to_tracked_project_topics(brain_db):
     brain_db.upsert_project(
         "skrills", "athola", "skrills", topics=["chrome extension knowledge capture"]
     )
-    await generators.research_pulse_generator(brain_db)
+    await research_jobs.research_pulse_generator(brain_db)
     assert pending_descs(brain_db=brain_db) == [
         "research:tome: chrome extension knowledge capture"
     ]
@@ -86,7 +88,7 @@ async def test_falls_back_to_tracked_project_topics(brain_db):
 @pytest.mark.asyncio
 async def test_skips_when_no_topic_available(brain_db):
     # No explicit topics and no tracked projects -> nothing to research.
-    await generators.research_pulse_generator(brain_db)
+    await research_jobs.research_pulse_generator(brain_db)
     assert pending_descs(brain_db=brain_db) == []
 
 
@@ -100,7 +102,7 @@ def _status(brain_db, sid="pulse"):
 @pytest.mark.asyncio
 async def test_records_queued_status(brain_db):
     brain_db.upsert_schedule("pulse", "P", "research_pulse", "0 6 * * *")
-    await generators.research_pulse_generator(
+    await research_jobs.research_pulse_generator(
         brain_db, topics=["skrills gaps"], schedule_id="pulse"
     )
     assert _status(brain_db) == "queued 'research:tome: skrills gaps'"
@@ -110,7 +112,7 @@ async def test_records_queued_status(brain_db):
 async def test_records_skip_when_fresh(brain_db):
     brain_db.upsert_schedule("pulse", "P", "research_pulse", "0 6 * * *")
     brain_db.create_research_session("anything recent", ["discourse"])
-    await generators.research_pulse_generator(
+    await research_jobs.research_pulse_generator(
         brain_db, topics=["skrills gaps"], schedule_id="pulse"
     )
     assert _status(brain_db) == "skipped: research is fresh"
@@ -123,7 +125,7 @@ async def test_previous_failed_task_reads_as_error(brain_db):
     tid = t["id"] if isinstance(t, dict) else t
     brain_db._conn.execute("UPDATE tasks SET status='failed' WHERE id=?", (tid,))
     brain_db._conn.commit()
-    await generators.research_pulse_generator(
+    await research_jobs.research_pulse_generator(
         brain_db, topics=["skrills gaps"], schedule_id="pulse"
     )
     status = _status(brain_db)
@@ -134,5 +136,5 @@ async def test_previous_failed_task_reads_as_error(brain_db):
 @pytest.mark.asyncio
 async def test_no_schedule_id_records_nothing(brain_db):
     brain_db.upsert_schedule("pulse", "P", "research_pulse", "0 6 * * *")
-    await generators.research_pulse_generator(brain_db, topics=["skrills gaps"])
+    await research_jobs.research_pulse_generator(brain_db, topics=["skrills gaps"])
     assert _status(brain_db) is None

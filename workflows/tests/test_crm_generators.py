@@ -11,10 +11,10 @@ from __future__ import annotations
 import httpx
 import pytest
 
-import generators
 import telegram
 from connectors.base import ConnectorBusy
 from crm.sqlite_adapter import SQLiteCRM
+from generators import GENERATORS, crm_jobs
 from scheduler import status_kind
 from tests.helpers import LEADS_CSV, crm_profile
 
@@ -37,8 +37,8 @@ def crm(tmp_path):
 
 
 def test_crm_generators_registered():
-    assert "pipeline" in generators.GENERATORS
-    assert "crm_digest" in generators.GENERATORS
+    assert "pipeline" in GENERATORS
+    assert "crm_digest" in GENERATORS
 
 
 @pytest.mark.asyncio
@@ -55,7 +55,7 @@ async def test_pipeline_generator_writes_and_reports(crm, monkeypatch):
     )
     fb = FakeBrain()
 
-    counts = await generators.pipeline_generator(
+    counts = await crm_jobs.pipeline_generator(
         fb,
         connector="portal-leads",
         profile=crm_profile(),
@@ -78,7 +78,7 @@ async def test_pipeline_generator_unknown_connector(crm, monkeypatch):
 
     monkeypatch.setattr(telegram, "notify", fake_notify)
     fb = FakeBrain()
-    counts = await generators.pipeline_generator(
+    counts = await crm_jobs.pipeline_generator(
         fb,
         connector="does-not-exist",
         profile=crm_profile(),
@@ -107,7 +107,7 @@ async def test_crm_digest_generator_formats_and_delivers(crm, monkeypatch):
     monkeypatch.setattr(telegram, "notify", fake_notify)
     fb = FakeBrain()
 
-    digest = await generators.crm_digest_generator(
+    digest = await crm_jobs.crm_digest_generator(
         fb,
         queries=["new_leads_count", "leads_by_status"],
         profile=crm_profile(),
@@ -125,13 +125,13 @@ async def test_pipeline_runs_connector_off_the_event_loop(crm, monkeypatch):
     import threading
 
     seen = {}
-    real = generators.run_connector
+    real = crm_jobs.run_connector
 
     def spy(spec, adapter, http_client=None):
         seen["thread"] = threading.current_thread()
         return real(spec, adapter, http_client=http_client)
 
-    monkeypatch.setattr(generators, "run_connector", spy)
+    monkeypatch.setattr(crm_jobs, "run_connector", spy)
 
     async def ok(msg):
         return True
@@ -140,7 +140,7 @@ async def test_pipeline_runs_connector_off_the_event_loop(crm, monkeypatch):
     client = httpx.Client(
         transport=httpx.MockTransport(lambda req: httpx.Response(200, text=LEADS_CSV))
     )
-    await generators.pipeline_generator(
+    await crm_jobs.pipeline_generator(
         FakeBrain(),
         connector="portal-leads",
         profile=crm_profile(),
@@ -164,7 +164,7 @@ async def test_pipeline_status_records_failed_delivery(crm, monkeypatch):
         transport=httpx.MockTransport(lambda req: httpx.Response(200, text=LEADS_CSV))
     )
     fb = FakeBrain()
-    await generators.pipeline_generator(
+    await crm_jobs.pipeline_generator(
         fb,
         connector="portal-leads",
         profile=crm_profile(),
@@ -192,7 +192,7 @@ async def test_crm_digest_splits_and_records_delivery(crm, monkeypatch):
         "crm.query._format_rows", lambda t, r: "row " * 1500, raising=True
     )
     fb = FakeBrain()
-    await generators.crm_digest_generator(
+    await crm_jobs.crm_digest_generator(
         fb,
         queries=["new_leads_count"],
         profile=crm_profile(),
@@ -210,10 +210,10 @@ async def test_pipeline_met_by_a_running_sync_is_skipped_not_failed(crm, monkeyp
     def busy(*args, **kwargs):
         raise ConnectorBusy("connector 'leads' is already syncing")
 
-    monkeypatch.setattr(generators, "run_connector", busy)
+    monkeypatch.setattr(crm_jobs, "run_connector", busy)
     fb = FakeBrain()
     profile = crm_profile()
-    await generators.pipeline_generator(
+    await crm_jobs.pipeline_generator(
         fb,
         connector=profile.connectors[0]["id"],
         profile=profile,

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 import persona_learning as pl
 from errors import UpstreamError
-from generators import persona_reflect_generator
+from generators.reflection import persona_reflect_generator
 from persona import (
     compose_identity,
     compose_persona,
