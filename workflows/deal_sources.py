@@ -25,7 +25,7 @@ from urllib.parse import quote_plus
 import httpx
 
 import reddit_search
-from deals import Listing, WatchTarget, parse_price
+from deals import AMOUNT, Listing, WatchTarget, parse_price
 from errors import describe
 from reddit_search import SearchHealth
 from rundown import SourceStatus, reddit_status
@@ -54,7 +54,7 @@ _NS = {
     "content": "http://purl.org/rss/1.0/modules/content/",
 }
 _TAG_RE = re.compile(r"<[^>]+>")
-_ALL_PRICES_RE = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?")
+_ALL_PRICES_RE = re.compile(rf"\$\s?{AMOUNT}")
 
 Sleep = Callable[[float], Awaitable[None]]
 

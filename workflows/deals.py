@@ -62,7 +62,9 @@ _FOR_RE = re.compile(r"\bfor\b", re.IGNORECASE)
 # GPU memory sizes a title states ("6GB", "24 GB"); RAM lots run larger.
 _GB_RE = re.compile(r"\b(\d{1,3})\s?gb\b", re.IGNORECASE)
 
-_PRICE_RE = re.compile(r"(?:\$|\bUSD\s?)\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2}))?")
+# "$1,049.99", "USD 499", "$1.2k". The k must end the word: "$500 K80", "$20kit".
+AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+(?=[kK]\b)|\.\d{2})?(?:[kK]\b)?"
+_PRICE_RE = re.compile(rf"(?:\$|\bUSD\s?)\s?(?P<amount>{AMOUNT})")
 
 
 # How much the stack wants a target, apart from price. Orders deals inside
@@ -194,8 +196,10 @@ def parse_price(text: str) -> float | None:
     m = _PRICE_RE.search(text)
     if not m:
         return None
-    whole = float(m.group(1).replace(",", ""))
-    return whole + (float(m.group(2)) / 100 if m.group(2) else 0.0)
+    amount = m.group("amount").replace(",", "").lower()
+    if amount.endswith("k"):
+        return round(float(amount[:-1]) * 1000, 2)
+    return float(amount)
 
 
 def _squash(text: str) -> str:
