@@ -2863,9 +2863,7 @@ class TestHeartbeatInterceptor:
         # An hour later the digest delivers the buffered completion: the
         # item goes straight to Telegram and the relayed response is the
         # closing summary.
-        digest._digest_state["last_flush"] = (
-            _time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         r = client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -2914,9 +2912,7 @@ class TestHeartbeatInterceptor:
             )
             assert r.status_code == 200
 
-        digest._digest_state["last_flush"] = (
-            _time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -3082,9 +3078,7 @@ class TestHeartbeatInterceptor:
         assert statuses[old_task["id"]] == "completed"
 
         # ...and the completion surfaces in the next hourly digest
-        digest._digest_state["last_flush"] = (
-            time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         r = client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -3135,9 +3129,7 @@ class TestHeartbeatInterceptor:
             assert content == "NO_REPLY"  # created tasks buffer into the digest
 
             # Once the digest hour elapses the suggestion is delivered
-            digest._digest_state["last_flush"] = (
-                time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-            )
+            digest._digest_state["last_flush"] = 0.0
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -5250,9 +5242,7 @@ class TestDigestNotLostOnFailure:
         _reset_state()
         for key in ("stale_tasks", "llm_thinking"):
             heartbeat._proactive_state[key] = time.monotonic()
-        digest._digest_state["last_flush"] = (
-            time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
 
     def _beat(self, *, client):
         return client.post(

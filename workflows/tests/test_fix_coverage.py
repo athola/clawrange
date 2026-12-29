@@ -722,7 +722,7 @@ class TestTaskCommand:
     def test_cancel_and_priority(self, chat, brain_db):
         t = brain_db.create_task("tidy the queue")
         assert chat(f"!task priority {t['id']} 9") == (
-            f"Usage: !task priority {t['id']} <1-5>"
+            f"Usage: /task priority {t['id']} <1-5>"
         )
         assert chat(f"!task priority {t['id']} 1") == (
             f"Task #{t['id']} priority set to 1."
