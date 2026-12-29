@@ -34,6 +34,7 @@ from commands import REGISTRY
 from commands.registry import Ctx
 from errors import describe
 from homelab import HOMELAB_REPLY_MARKER
+from http_body import json_object
 from ledger import LEDGER_REPLY_MARKER
 
 logger = logging.getLogger("clawrange.llm_proxy")
@@ -1726,17 +1727,6 @@ async def _try_single_tier(
 # ─── Proxy Endpoint ───────────────────────────────────────────────
 
 
-async def _json_object(request: Request) -> dict:
-    """Parse the request body as a JSON object or raise 400."""
-    try:
-        raw = await request.json()
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
-    if not isinstance(raw, dict):
-        raise HTTPException(status_code=400, detail="Body must be a JSON object")
-    return raw
-
-
 @router.post("/v1/embeddings")
 async def create_embeddings(
     request: Request,
@@ -1753,7 +1743,7 @@ async def create_embeddings(
     if not auth.bearer_ok(authorization, PROXY_AUTH_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    raw_body = await _json_object(request)
+    raw_body = await json_object(request)
     inputs = raw_body.get("input")
     if not inputs:
         raise HTTPException(status_code=400, detail="input is required")
@@ -2036,7 +2026,7 @@ async def run_command(
     """
     if not auth.bearer_ok(authorization, PROXY_AUTH_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    raw = await _json_object(request)
+    raw = await json_object(request)
     text = raw.get("text")
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(status_code=400, detail="text must be a non-empty string")
@@ -2148,7 +2138,7 @@ async def chat_completions(
     if not auth.bearer_ok(authorization, PROXY_AUTH_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    raw_body = await _json_object(request)
+    raw_body = await json_object(request)
     messages = raw_body.get("messages", [])
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         raise HTTPException(
