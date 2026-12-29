@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -11,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 import heartbeat
 import llm_proxy
-from tests.helpers import ok_reply, patch_balance
+from tests.helpers import ok_reply
 
 FREE, SUB = "openrouter-free", "claude-sub"
 BODY = {"messages": [{"role": "user", "content": "hi"}]}
@@ -24,8 +25,11 @@ def _keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     monkeypatch.setenv("CLAUDE_BRIDGE_TOKEN", "k")
     monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", "t")
-    with patch_balance(50.0):
-        yield
+    # monkeypatch, not patch_balance: a test puts REAL_CHECK back with it, and
+    # undoing two kinds of patch in the wrong order left the fake in place.
+    monkeypatch.setattr(
+        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
+    )
 
 
 def _user(text: str) -> list[dict]:
