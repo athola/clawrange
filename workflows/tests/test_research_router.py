@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import digest
 import github_search
 import reddit_search
 import research
@@ -141,3 +142,29 @@ async def test_a_scan_looks_past_the_ten_most_starred(brain_db, project, monkeyp
 )
 def test_links_that_touch_other_markup_stay_whole(text, links):
     assert research_router.links_in(text) == links
+
+
+@pytest.mark.asyncio
+async def test_a_long_result_keeps_its_web_sources_in_the_digest(monkeypatch):
+    """The digest cuts a result at its end, where the sources are."""
+    sources = [f"https://source.example/{i}/{'p' * 150}" for i in range(4)]
+    found = [
+        {
+            "channel": "code",
+            "title": "t" * 90,
+            "url": f"https://a.example/{i}/{'u' * 200}",
+            "summary": "",
+        }
+        for i in range(12)
+    ]
+    text = "w" * 1500 + "\nSources:\n" + "\n".join(sources)
+    web = {"channel": "discourse_web", "title": "Web", "url": "", "summary": text}
+
+    async def orchestrate(*a, **k):
+        return {"findings": [*found, web], "errors": {}}
+
+    monkeypatch.setattr(research, "orchestrate_research", orchestrate)
+    out = await research_router._try_research_task("research reddit threads on x")
+    assert out is not None
+    assert all(url in out[: digest.DIGEST_RESULT_LIMIT] for url in sources)
+    assert out.count("https://a.example/") >= 3

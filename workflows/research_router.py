@@ -101,6 +101,9 @@ def links_in(text: str) -> list[str]:
 # it. content_idea reads finished tasks back with these.
 RESEARCH_RESULT_PREFIX = "Research findings ("
 _FINDINGS_SHOWN = 8
+# Beside a web summary, which ends in its sources: with more, the digest's cut
+# (DIGEST_RESULT_LIMIT) removes them.
+_FINDINGS_WITH_SUMMARY = 3
 _FINDING_LINE = re.compile(r"^\d+\. \[[\w-]+\] (.+)\n {3}(https?://\S+)$", re.MULTILINE)
 
 
@@ -158,10 +161,11 @@ async def _try_research_task(description: str) -> str | None:
     # No description echo: the digest line already prints it above the
     # result, and re-embedding it here crowds _needs_input's head window.
     lines = [f"{RESEARCH_RESULT_PREFIX}{len(findings)}):"]
-    linked = [f for f in findings if f["url"]][:_FINDINGS_SHOWN]
     # A web summary has no URL of its own and ranks last: what it found is
     # its text, so that is shown, whatever its rank.
     summaries = [f for f in findings if not f["url"]]
+    shown = _FINDINGS_WITH_SUMMARY if summaries else _FINDINGS_SHOWN
+    linked = [f for f in findings if f["url"]][:shown]
     for i, f in enumerate(linked + summaries, 1):
         body = f["url"] or f["summary"]
         lines.append(f"{i}. [{f['channel']}] {f['title'][:90]}\n   {body}")
