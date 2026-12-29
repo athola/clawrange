@@ -2655,6 +2655,8 @@ class TestGitHubIssueSearch:
         issues = await github_search.search_issues("plugin", limit=5)
 
         assert [i.url for i in issues] == ["https://github.com/o/r/issues/7"]
+        # "r#7" alone names an issue in any fork or namesake.
+        assert issues[0].repository == "o/r"
 
 
 class TestRunNowKeepsGeneratorStatus:
