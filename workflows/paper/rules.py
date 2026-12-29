@@ -104,11 +104,15 @@ def _sma_trend(sleeve: SleeveSpec, frame: Frame, i: int) -> tuple[Target, dict] 
     return sleeve.weights(key), inputs
 
 
+def _first_of_month(frame: Frame, i: int) -> bool:
+    return i > 0 and frame.dates[i][:7] != frame.dates[i - 1][:7]
+
+
 def _dual_momentum(
     sleeve: SleeveSpec, frame: Frame, i: int
 ) -> tuple[Target, dict] | None:
-    if i == 0 or frame.dates[i][:7] == frame.dates[i - 1][:7]:
-        return None  # not the first weekly bar of a month
+    if not _first_of_month(frame, i):
+        return None
     today = date.fromisoformat(frame.dates[i])
     target_day = months_back(today, sleeve.spec["lookback_months"])
     j = next(
@@ -155,3 +159,13 @@ def signal_for(sleeve: SleeveSpec, frame: Frame, i: int) -> tuple[Target, dict] 
     """The rule's target on bar ``i``'s close, from bars ``0..i`` only."""
     view = Frame(frame.dates[: i + 1], {a: bs[: i + 1] for a, bs in frame.bars.items()})
     return _RULES[sleeve.rule](sleeve, view, i)
+
+
+def needs_older_bars(sleeve: SleeveSpec, frame: Frame, i: int) -> bool:
+    """Whether bar ``i`` calls for a decision that ``frame`` starts too late
+    for: warm-up, or a source that cut its history short."""
+    if sleeve.rule == "sma_trend":
+        return i + 1 < sleeve.spec["sma_bars"]
+    day = date.fromisoformat(frame.dates[i])
+    reach = months_back(day, sleeve.spec["lookback_months"])
+    return _first_of_month(frame, i) and date.fromisoformat(frame.dates[0]) > reach

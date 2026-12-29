@@ -158,6 +158,87 @@ async def test_track_stuck_on_a_thursday_week_continues_from_it(brain_db):
     assert store.verify_chain(brain_db)["ok"]
 
 
+# ─── history cut short ──────────────────────────────────────────────
+
+
+def _since(first: date, published: date):
+    """Prices that begin at ``first``, whatever start was asked for."""
+
+    async def fetch(tickers, *, key, start, today):
+        rows = _days(max(start, first), published)
+        return {t: weekly_from_daily(rows, today=today) for t in tickers}
+
+    return fetch
+
+
+def _signals(db) -> list[str]:
+    track = _cfg().sleeves[0].track
+    return [e["bar_date"] for e in store.events(db, track) if e["event"] == "signal"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "registered",
+    [date(2026, 11, 7), date(2026, 11, 21)],  # with and without a stored signal
+)
+async def test_short_history_fails_the_run_instead_of_losing_the_month(
+    brain_db, registered
+):
+    """GIVEN a running track and a reply cut to six months of prices
+    WHEN December's first weekly bar needs its twelve month lookback
+    THEN nothing is stored, and the next full reply makes the decision."""
+    await _run(brain_db, registered, _fetch(registered - timedelta(days=1)))
+    today, published = date(2026, 12, 12), date(2026, 12, 11)
+    stored = _marks(brain_db)
+    result = await _run(brain_db, today, _since(date(2026, 6, 1), published))
+    assert result["status"] == "failed" and "history" in result["reason"]
+    assert _marks(brain_db) == stored
+    assert (await _run(brain_db, today, _fetch(published)))["status"] == "ok"
+    assert _signals(brain_db)[-1] == "2026-12-04"
+
+
+@pytest.mark.asyncio
+async def test_track_registered_before_history_was_recorded_is_checked_too(brain_db):
+    """Its register event has no history_from; its signals prove the depth."""
+    sleeve = _cfg().sleeves[0]
+    events = [
+        {"event": "register", "payload": {"start_cash_cents": 5000}},
+        {"event": "signal", "payload": {"target": {"SPY": "1"}, "changes": False}},
+        {
+            "event": "mark",
+            "payload": {
+                "cash_cents": 5000,
+                "holdings": {},
+                "peak_cents": 5000,
+                "value_cents": 5000,
+                "filled": {"SPY": "1"},
+            },
+        },
+    ]
+    base = {"rule_hash": sleeve.rule_hash, "bar_date": "2026-11-06"}
+    for track in (sleeve.track, sleeve.benchmark_track):
+        store.insert_events(brain_db, [{**base, "track": track, **e} for e in events])
+    cut = _since(date(2026, 6, 1), date(2026, 12, 11))
+    result = await _run(brain_db, date(2026, 12, 12), cut)
+    assert result["status"] == "failed" and "history" in result["reason"]
+
+
+@pytest.mark.asyncio
+async def test_new_asset_warms_up_until_it_has_its_lookback(brain_db):
+    """GIVEN an asset listed ten months before the sleeve starts
+    WHEN the sleeve runs every week
+    THEN every run succeeds and the first decision comes with the lookback."""
+    listed = date(2026, 1, 12)
+    friday = date(2026, 11, 13)
+    while friday < date(2027, 3, 12):
+        fetch = _since(listed, friday)
+        result = await _run(brain_db, friday + timedelta(days=1), fetch)
+        assert result["status"] == "ok", (friday, result)
+        friday += timedelta(weeks=1)
+    assert _signals(brain_db) == ["2027-02-05", "2027-03-05"]
+    assert len(_marks(brain_db)) == 17
+
+
 # ─── impossible prices ──────────────────────────────────────────────
 
 BAD = ["0", "-5", "Infinity", "NaN", "sNaN"]
