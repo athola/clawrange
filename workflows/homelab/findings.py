@@ -22,6 +22,7 @@ from .models import (
     Census,
     Device,
     EntityState,
+    Monitor,
     Observation,
     WatchConfig,
     WatchState,
@@ -68,6 +69,13 @@ def split_watched(
         [e for e in watched if e.state in ALERT_STATES],
         [e for e in watched if e.state in UNAVAILABLE_STATES - ALERT_STATES],
     )
+
+
+def _flood_names(names: list[str]) -> str:
+    """The first few names of a flood, and how many are left out."""
+    more = len(names) - FLOOD_NAMES
+    tail = f" and {more} more" if more > 0 else ""
+    return ", ".join(names[:FLOOD_NAMES]) + tail
 
 
 def _ports_text(ports: list[int] | tuple[int, ...] | set[int]) -> str:
@@ -176,7 +184,7 @@ def evaluate(
         if source == "ha":
             _ha(new, obs, cfg, alerts, muted)
         elif source == "kuma":
-            _kuma(new, obs, alerts, muted)
+            _kuma(new, obs, cfg, alerts, muted)
         elif not quiet:
             _census(new, obs, cfg, alerts)
     return new, alerts
@@ -200,7 +208,7 @@ def _down_text(source: str, count: int, reason: str) -> str:
     if reason.startswith("TLS verification failed"):
         return (
             f"{label} TLS verification failed; {streak}. "
-            "Check the certificate or ca_cert."
+            "Check the certificate or the CA certificate setting."
         )
     return f"{label} is unreachable ({streak}). Check the workflows logs."
 
@@ -300,11 +308,17 @@ def _ha(
         k: v for k, v in st.ha_unavailable_since.items() if k in bad
     }
     st.ha_alerted = [k for k in st.ha_alerted if k in bad]
-    now_iso = obs.now.isoformat()
+    changed = {e.entity_id: e.last_changed for e in obs.ha}
     for entity_id in bad:
-        # A stored time that does not parse starts over, or it never alerts.
-        if parse_time(st.ha_unavailable_since.get(entity_id)) is None:
-            st.ha_unavailable_since[entity_id] = now_iso
+        since = parse_time(st.ha_unavailable_since.get(entity_id))
+        moved = changed[entity_id]
+        if since is None:
+            # Also for a stored time that does not parse, or it never alerts.
+            since = obs.now
+        elif moved is not None and since < moved <= obs.now:
+            # It came back and failed again while nothing was checked.
+            since = moved
+        st.ha_unavailable_since[entity_id] = since.isoformat()
     if first:
         # Already down when the baseline was learned: known-down. It alerts
         # only after it recovers and fails again (recovery clears the mark).
@@ -323,15 +337,13 @@ def _ha(
     st.ha_alerted.extend(crossed)
     minutes = cfg.unavailable_after_minutes
     if len(crossed) > cfg.flood_threshold:
-        shown = ", ".join(safe_label(names[e]) for e in crossed[:FLOOD_NAMES])
-        more = len(crossed) - FLOOD_NAMES
-        tail = f" and {more} more" if more > 0 else ""
+        shown = _flood_names([safe_label(names[e]) for e in crossed])
         alerts.append(
             Alert(
                 "ha",
                 "ha:unavailable:flood",
                 f"{len(crossed)} Home Assistant entities unavailable for "
-                f"{minutes}+ min: {shown}{tail}",
+                f"{minutes}+ min: {shown}",
             )
         )
         return
@@ -352,12 +364,15 @@ def _ha(
 def _kuma(
     st: WatchState,
     obs: Observation,
+    cfg: WatchConfig,
     alerts: list[Alert],
     muted: frozenset[str] = frozenset(),
 ):
     assert obs.kuma is not None
     first = not st.learned.get("kuma")
     st.learned["kuma"] = True
+    down: list[Monitor] = []
+    up: list[Monitor] = []
     for mon in obs.kuma:
         if mon.status not in (0, 1):  # pending, maintenance, unknown: ignore
             continue
@@ -372,11 +387,26 @@ def _kuma(
         st.kuma_status[mon.id] = mon.status
         if first or prev == mon.status:
             continue
-        label = safe_label(mon.name)
-        if mon.status == 0:
-            alerts.append(Alert("kuma", f"kuma:down:{mon.id}", f"{label} is DOWN"))
-        else:
-            alerts.append(Alert("kuma", f"kuma:up:{mon.id}", f"{label} is back up"))
+        (down if mon.status == 0 else up).append(mon)
+    for key, text, changed in (("down", "DOWN", down), ("up", "back up", up)):
+        if len(changed) > cfg.flood_threshold:
+            shown = _flood_names([safe_label(m.name) for m in changed])
+            alerts.append(
+                Alert(
+                    "kuma",
+                    f"kuma:{key}:flood",
+                    f"{len(changed)} Uptime Kuma monitors are {text}: {shown}",
+                )
+            )
+            continue
+        for mon in changed:
+            alerts.append(
+                Alert(
+                    "kuma",
+                    f"kuma:{key}:{mon.id}",
+                    f"{safe_label(mon.name)} is {text}",
+                )
+            )
 
 
 # ─── census: devices, ports, router, KEV, freshness ─────────────────
@@ -406,7 +436,7 @@ def _census(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Ale
 
     # Some entries unreadable: good enough to compare, never to learn from.
     if st.baseline_ports is not None or "ports" not in cen.part_errors:
-        _ports(st, cen.mgmt_ports, alerts)
+        _ports(st, cen.mgmt_ports, alerts, partial="ports" in cen.part_errors)
 
     if cen.router_version is not None:
         if st.router_version is not None and st.router_version != cen.router_version:
@@ -489,14 +519,12 @@ def _stale_parts(
 
 def _new_devices(fresh: list[Device], cfg: WatchConfig, alerts: list[Alert]) -> None:
     if len(fresh) > cfg.flood_threshold:
-        shown = ", ".join(safe_label(d.hostname) or d.mac for d in fresh[:FLOOD_NAMES])
-        more = len(fresh) - FLOOD_NAMES
-        tail = f" and {more} more" if more > 0 else ""
+        shown = _flood_names([safe_label(d.hostname) or d.mac for d in fresh])
         alerts.append(
             Alert(
                 "census",
                 "census:new:flood",
-                f"{len(fresh)} new devices on the network: {shown}{tail}",
+                f"{len(fresh)} new devices on the network: {shown}",
             )
         )
         return
@@ -513,11 +541,22 @@ def _new_devices(fresh: list[Device], cfg: WatchConfig, alerts: list[Alert]) -> 
 
 
 def _ports(
-    st: WatchState, current: tuple[int, ...] | None, alerts: list[Alert]
+    st: WatchState,
+    current: tuple[int, ...] | None,
+    alerts: list[Alert],
+    *,
+    partial: bool = False,
 ) -> None:
     if current is None:
         return
     now_ports = sorted(set(current))
+    if partial and st.baseline_ports is not None:
+        # A scan with unreadable entries can show that a port opened, never
+        # that one closed: what it leaves out stays as last known.
+        known = st.baseline_ports if st.alerted_ports is None else st.alerted_ports
+        now_ports = sorted({*now_ports, *known})
+        if now_ports == st.baseline_ports:
+            return
     if st.baseline_ports is None:
         st.baseline_ports = now_ports
         st.alerted_ports = None
