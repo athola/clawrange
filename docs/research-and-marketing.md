@@ -303,9 +303,9 @@ schedule row records the outcome: `delivered N/N msgs (...)` or
 `FAILED telegram n/N msgs (...)`. Only after full delivery are posts
 marked seen (for every project) and emerging subreddits promoted.
 
-If workflows is down at 08:00, the scheduler runs the missed digest at
-boot, as long as the fire was under 4h ago and no later run recorded a
-delivery. A schedule opts in with `catch_up: true` in the profile
+If workflows is down at 08:00, or the machine is asleep, the scheduler
+runs the missed digest at boot or on waking, as long as the fire was under
+4h ago and no later run covered it. A schedule opts in with `catch_up: true` in the profile
 (`CATCH_UP_WINDOW` and `catch_up_ids` in `workflows/scheduler.py`).
 
 Override at runtime with `kwargs` on the schedule:

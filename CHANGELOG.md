@@ -83,6 +83,38 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   `make persona PROFILE=marketing` to re-render `soul.md`, and
   `POST /persona/render` to update the running assistant.
 
+- **Restart the host Claude bridge** (`make claude-bridge`, or its systemd
+  unit) to get the transcript fix.
+- **Some `.env` lines are refused.** A line the shell would run or cut
+  short stops `make start` and every target that reads `.env`, with its
+  line number and name. Put double quotes around values with spaces or
+  shell characters.
+- **Hand-added OpenClaw agents and providers are removed** from the live
+  `openclaw.json` at the next start. Put them in the template first.
+- **Production restarts** use `make stop-prod`, `make start-prod`, then
+  `make connector-start`. `make restart` is for the dev stack.
+- **Schedules, slugs and limits are checked.** `POST /sched`, `/sched add`
+  and profiles refuse a schedule that lacks a required kwarg (`pipeline`
+  needs `connector`) or names a date that never comes. A page slug may not
+  be blank or end in a sub-resource name (`/links`, `/tags`, `/timeline`,
+  `/versions`, `/chunks`, `/graph`). List limits above 1000 and text with
+  half an emoji are 422.
+- **Time windows are `15m`, `24h` or `7d`.** `since` on `/scan/reddit` and
+  `/research`, and the pulse `window`, take any number of `m`, `h` or `d`.
+  Other values used to mean a week and are now refused, so check any stored
+  `hot_pulse` `window`.
+- **More profile checks at load.** After updating, look for a `profile`
+  problem in `/healthz` and for `profile:` lines in the log. Section 5 of
+  `docs/multi-tenant-guide.md` lists the errors.
+- **`/scan/github` answers differently.** `self_traffic` is 502 with the
+  reason instead of `traffic: null`, and an issue's `repository` is
+  `owner/repo`.
+- **Old persona draft tasks stay pending** if their proposal was decided
+  before this version. Repeat the same approve or reject, or send
+  `DELETE /task/{id}`.
+- **No action needed:** the database gains columns on first start, and
+  recent research may give a few extra content ideas in the first days.
+
 ### Added
 
 - **Missed messages are caught up (TR-033).** A message Telegram never
@@ -207,6 +239,58 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- **Second review of #69: 104 findings.** The ones you might notice:
+  - Chat: a short answer such as "First restart the router, then wait" is
+    no longer thrown away as a non-answer. `/task` or `/persona` text that
+    ends in a "status" or "help" line is saved whole. `!paid-invoices` and
+    `!sub-task` no longer pick a tier.
+  - Tiers: a rate-limited tier is left alone until its reset, an hour at
+    most (10 minutes for the subscription when no reset is named). `!sub`
+    and `!paid` still try at once. A long limit shows as TRIPPED in
+    `/tier`. If OpenRouter's balance cannot be read for an hour, paid chat
+    and paid web search stop until it can.
+  - Schedules: a daily report with `catch_up: true` is also made up for
+    when the machine wakes late (up to 4 hours). Other schedules say
+    `missed its ... run` in `/sched`. Start-up no longer hangs after the
+    autumn clock change. Pausing or deleting a schedule cancels its waiting
+    catch-up run.
+  - Search: vector and hybrid search no longer return only one long page.
+  - Research: `relevance` is the score findings are ranked by,
+    `metadata.also_in` names other channels that returned the page, and a
+    finding without a URL is always `low`. arXiv is asked for its best
+    matches, not its newest. A README over 1 MB counts as unreadable, not
+    as "not listed".
+  - Reports: the morning digest lists a post once. Repeated heartbeat scans
+    show only new results. `content_idea` also uses tome and heartbeat
+    research, one idea per piece. The CRM digest counts failed queries and
+    escapes names for Telegram. A report sent again in full is no longer
+    also listed as missed. Reports with many emoji are no longer refused.
+  - Homelab: many monitors changing at once arrive as one line. A to-do
+    item or home action with no answer is reported as unsure, not failed.
+    A snooze can be ended while its source is down. No false "unavailable",
+    "no heartbeat" or "ports closed" alert after the machine slept or a
+    scan was partly unreadable. The security summary gives full counts. A
+    clock that steps back no longer blocks confirmation codes.
+  - Ledger: `/ledger` refuses an option it cannot read (`--date=...`,
+    `--category`) instead of saving it as a note under today's date.
+  - CRM: a sync that could store no row is an error, repeated rows are
+    merged, and one connector syncs once at a time (409 for a second one).
+    On the REST adapter paged lookups no longer create duplicate leads,
+    `created_at` survives an update, and `GET /crm/leads` is 502 when the
+    CRM is down.
+  - Paper sleeves: a run fails, instead of losing the month's decision,
+    when the price history is cut short. Deals read `$1.2k` as 1200.
+  - Persona: deciding a proposal closes its draft task. An overlapping
+    approve and reject can no longer leave a rejected line in `soul.md`.
+  - Seeding: a name or repo already taken skips that row instead of
+    stopping the boot.
+  - Tome bridge: without `claude` installed, tasks stay pending and the
+    bridge exits 2. Bad bytes in its output no longer lose a result.
+  - Lifecycle: `make start` rebuilds the workflows image, and starts the
+    existing one with a warning if the build fails. `make restart` brings
+    back a connector that was running. `make setup` generates
+    `PROXY_AUTH_TOKEN`. `make clean-volumes` fails when Docker fails. The
+    connector can save sign-ins when the host user is not uid 1000.
 - **Review of the whole codebase (#69).** The ones you might notice:
   - Homelab: a private file that is not UTF-8 no longer stops the service
     from starting. The security summary says `attention` when router data
@@ -298,6 +382,16 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Security
 
+- A `@` in a research topic is sent to the tome bridge's Claude session as
+  `(at)`. Before, a topic could name a local file and have it read into the
+  prompt.
+- Quoting a ledger, homelab or to-do reply in Telegram no longer forwards
+  its text to a model when OpenClaw puts the quote in a metadata block.
+- Monitoring-change approvals on Telegram show entity ids exactly,
+  underscores included.
+- An agent or provider removed from the OpenClaw template is removed from
+  the live config. `make grant` refuses more secret files, and paths with
+  control characters.
 - `make` targets no longer let the shell run text from `P`, `NAME`,
   `TOPIC` or `PROFILE`; `make setup` creates `.env` readable by you only;
   `make grant` refuses more kinds of secret file; CI jobs only read the

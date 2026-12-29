@@ -84,6 +84,8 @@ is not built.
     are settled the same way or collapse to the newest, and are left alone
     while it is still retrying. Digest rows are not
     settled this way: a digest is several messages and one can fail alone.
+  - A failed report is settled once its `catch_up` schedule delivers a new
+    one before its next regular fire.
   - Two messages are not repeated by a later one, so they have sources of
     their own and are summed up: alerts that fell out of the full homelab
     outbox (`homelab_overflow`) and the watchdog's one-time report that its
@@ -269,7 +271,8 @@ is not built.
     when it ends alerts then.
   - Limits: a snooze lasts at most 7 days and at most 20 are active;
     quiet mode lasts at most 4 hours from when it started, however
-    often it is extended. A snooze target must exist: an HA entity Home
+    often it is extended. Ending a snooze needs no live source: stored
+    snoozes are matched first. A snooze target must exist: an HA entity Home
     Assistant lists (or, while HA is unreachable, one the watch holds as
     unavailable), or a Kuma monitor by name or id (Kuma names first, a
     monitor may be named `nas.local`; `ha:` and `kuma:` prefixes pick).
@@ -742,6 +745,9 @@ is not built.
   Signals use Tiingo's adjusted close, and the `-bh` suffix is reserved for
   benchmark tracks. A bad config, stale prices or a chain that no longer
   verifies stops the run and alerts once a day instead of writing.
+  New tracks store `history_from`, the first bar the source offered at
+  registration. It tells a source that cut its history from an asset still
+  in warm-up.
 - **Late and missing data**: a week whose Friday price is missing for every
   ticker waits until a later bar shows that the week is over, so a holiday
   week is recorded after the next Monday's prices. A hash chain alone cannot
@@ -785,6 +791,8 @@ is not built.
   across months. The store lives on the brain connection (`BrainDB.conn`),
   not in a separate file. A `/ledger` line anywhere in a message is handled
   or refused in code: it never reaches the LLM, its history or the logs.
+  A leading metadata block that quotes a marked reply (a Telegram quote)
+  is dropped from user turns too.
 - **Deferred**: paper-trading books (superseded: paper results got their
   own store, TR-023), bank adapters (bank CSV export, Plaid, SimpleFIN or
   Actual), monthly reconciliation, and accounting exports.
@@ -877,7 +885,9 @@ is not built.
   if it fails, and background calls try it first. It used to join every
   chat race, which spent a subscription turn on most races the free tier
   won. A usage-limit 429 opens its breaker at once, so while the limit
-  lasts requests skip it with no wasted attempt.
+  lasts requests skip it with no wasted attempt. The tier stays closed
+  until its reset, at most an hour, or ten minutes when none is named (the
+  bridge names none). `!sub` always tries it.
 
 ## TR-020: Homelab watch is pull-only and reads the scanner's census
 
@@ -942,6 +952,8 @@ is not built.
   Claude reads. The same limits hold.
 - **Negative consequences**: the marker filter only covers string content;
   if OpenClaw ever reformats stored assistant turns, the strip misses them.
+  A quoted reply is dropped from a user turn only when OpenClaw puts it in
+  a leading metadata block.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,
   the `homelab-census` network in `docker-compose.yml`,
   `HOMELAB_REPLY_MARKER` and its proxy test.
@@ -1342,7 +1354,9 @@ is not built.
   fallback (`apscheduler<4`). A serialising jobstore would try to persist
   the `brain_db` handle and its live sqlite connection, so the `schedules`
   table is the source of truth instead (`workflows/scheduler.py`
-  docstring). Jobs run with `coalesce` and a 300 s misfire grace.
+  docstring). Jobs run with `coalesce` and a 300 s misfire grace. A fire
+  later than that runs once as a catch-up when the schedule has
+  `catch_up: true`, and is recorded as missed otherwise.
 - **Negative consequences**: two uvicorn workers would fire every job
   twice. Scaling out means moving the scheduler to its own process first.
 
