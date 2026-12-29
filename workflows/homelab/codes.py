@@ -87,7 +87,11 @@ class ConfirmationCodes:
 
     def check_rate(self, now: datetime) -> None:
         """Raise Throttled when another code may not be sent yet."""
-        self._issued_at = [t for t in self._issued_at if now - t < timedelta(hours=1)]
+        # min(): after the clock steps back, a code from "later" counts as sent
+        # now, or the wait would last as long as the step.
+        self._issued_at = [
+            min(t, now) for t in self._issued_at if now - t < timedelta(hours=1)
+        ]
         if self._issued_at and now - self._issued_at[-1] < self.min_interval:
             wait = self.min_interval - (now - self._issued_at[-1])
             raise Throttled(

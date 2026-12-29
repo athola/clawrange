@@ -497,6 +497,16 @@ def _store(**kw):
     return codes_mod.ConfirmationCodes(**base)
 
 
+def test_a_clock_that_steps_back_does_not_block_new_codes():
+    """WSL can set the clock back; the wait must not grow by as much."""
+    store = _store(min_interval=timedelta(seconds=30))
+    store.issue("first", NOW)
+    back = NOW - timedelta(hours=2)
+    with pytest.raises(codes_mod.Throttled):
+        store.issue("too soon", back)
+    store.issue("second", back + timedelta(seconds=30))
+
+
 def test_expired_code_is_refused():
     store = _store()
     code = store.issue("p", NOW)
