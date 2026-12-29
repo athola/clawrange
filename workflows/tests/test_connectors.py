@@ -15,6 +15,7 @@ from connectors.base import ConnectorNotConfigured
 from connectors.sources import http_csv, login_scrape
 from connectors.transforms import leads_clean
 from crm.sqlite_adapter import SQLiteCRM
+from tests.helpers import lead_spec
 
 CSV = (
     "Full Name,Email Address,Lead Source,Created\n"
@@ -183,18 +184,7 @@ def test_leads_clean_renames_drops_and_dedupes():
             "Created": "2026-01-09",
         },
     ]
-    spec = {
-        "kind": "leads_clean",
-        "mapping": {
-            "Full Name": "name",
-            "Email Address": "email",
-            "Lead Source": "source",
-            "Created": "created_at",
-        },
-        "required": ["email"],
-        "dedup_key": "email",
-    }
-    out = leads_clean(rows, spec)
+    out = leads_clean(rows, lead_spec()["transform"])
     assert len(out) == 1  # empty-email dropped; dupe collapsed
     assert out[0]["name"] == "Ada Again"  # last wins
     assert out[0]["source"] == "referral"
@@ -211,18 +201,7 @@ def test_leads_clean_trims_and_defaults_created_at():
             "Created": "",
         }
     ]
-    spec = {
-        "kind": "leads_clean",
-        "mapping": {
-            "Full Name": "name",
-            "Email Address": "email",
-            "Lead Source": "source",
-            "Created": "created_at",
-        },
-        "required": ["email"],
-        "dedup_key": "email",
-    }
-    out = leads_clean(rows, spec)
+    out = leads_clean(rows, lead_spec()["transform"])
     assert out[0]["name"] == "Spaced"
     assert out[0]["email"] == "s@x.com"
     assert out[0]["created_at"]  # defaulted to now, non-empty
@@ -235,23 +214,7 @@ def test_run_connector_end_to_end(tmp_path):
     client = _mock_client(lambda r: httpx.Response(200, text=CSV))
     crm = SQLiteCRM(str(tmp_path / "crm.db"))
     crm.init()
-    spec = {
-        "id": "portal-leads",
-        "source": {"kind": "http_csv", "url": "https://p/e", "auth": {"kind": "none"}},
-        "transform": {
-            "kind": "leads_clean",
-            "mapping": {
-                "Full Name": "name",
-                "Email Address": "email",
-                "Lead Source": "source",
-                "Created": "created_at",
-            },
-            "required": ["email"],
-            "dedup_key": "email",
-        },
-        "sink": {"kind": "crm", "object": "leads", "upsert_key": "email"},
-    }
-    counts = run_connector(spec, crm, http_client=client)
+    counts = run_connector(lead_spec(), crm, http_client=client)
     assert counts == {"fetched": 3, "kept": 3, "written": 3}
     assert len(crm.list("leads")) == 3
 

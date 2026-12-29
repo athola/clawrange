@@ -140,8 +140,8 @@ auth:
 ### Transforms (`transform.kind`)
 
 `leads_clean` renames source columns to CRM fields, trims whitespace, drops
-rows missing any `required` field, and dedupes on `dedup_key` (last row
-wins):
+rows missing any `required` field, and merges rows with the same
+`dedup_key` (the last value of each field wins):
 
 ```yaml
 transform:
@@ -153,8 +153,8 @@ transform:
   dedup_key: email
 ```
 
-- A blank cell is left out of the record, so a sync never overwrites a
-  stored value with nothing.
+- A blank cell is left out of the record, so neither a sync nor a repeated
+  row replaces a value with nothing.
 - `created_at` is stored as ISO UTC and defaults to the time of the sync.
   It accepts ISO or `MM/DD/YYYY` (month first), with an optional time. A
   row with any other date is dropped, and the log says how many were.
@@ -174,6 +174,11 @@ sink:
   object: leads
   upsert_key: email        # insert new / update existing on this key
 ```
+
+A sync that fetched rows but could store none of them (no row survived the
+transform, or none has the `upsert_key`) is an error, not "0 written". One
+connector runs once at a time: a second start while it runs is refused
+(409 from the API, an error status on the schedule).
 
 ## 4. CRM: storing and querying
 
@@ -204,9 +209,12 @@ so switching backends is a one-line profile change:
   with `?<upsert_key>=<value>` (matched again client-side, case-insensitive)
   and creates only the new ones. Add an `update` endpoint such as
   `"PATCH /leads/{id}"` to update existing records; without it they are
-  skipped, so a re-sync never duplicates remote leads. A list response
-  must be a list of records or `{"results": [...]}`; anything else is an
-  error.
+  skipped, so a re-sync never duplicates remote leads. An update leaves
+  out `created_at`. A list response must be a list of records or
+  `{"results": [...]}`; anything else is an error. So is a lookup that finds
+  no match in a reply that says it has more pages (a `next` link, `has_more`,
+  or a `total`/`count` above the records sent): the CRM must honour the
+  filter or return every record.
 
 To plug in a brand-new CRM, implement `CRMAdapter` in
 `workflows/crm/<your>_adapter.py` and register it in `crm/adapter.py`'s
@@ -268,9 +276,23 @@ work; units may be spelled out (minutes, hours, days), and `every 24h` is
 the same as `every 1d`. This applies to `seeds.schedules` and to
 `POST /sched` alike.
 
-Profiles are validated at load time: an unknown source/sink/adapter kind, a
-schedule whose `kind` is not a registered generator, or a schedule
-referencing an undefined connector all raise a `ProfileError` immediately.
+Profiles are validated at load time. A setting that could never work is a
+`ProfileError`, and the service then runs with no profile until it is fixed
+(`/healthz` reports `profile`):
+
+- an unknown source, sink or adapter kind, or an unknown key in `ledger`;
+- a schedule whose `kind` is not a registered generator, that names an
+  undefined connector or query template, or that needs a `crm` block the
+  profile lacks; a digest template must have a default for every parameter;
+- a query template whose SQL is empty, not read-only, malformed or uses a
+  parameter it does not declare, or whose parameter default is invalid;
+- with `adapter: rest`, an endpoint that is not `METHOD /path`, or a
+  connector's object without `create` and `list`.
+
+A setting that is only ignored is logged as a warning: a repeated connector,
+schedule or template name (the first is used), a mapping to a field the
+SQLite CRM does not store, and SQL that names a table or column the bundled
+schema lacks (your database may have it).
 
 ## 6. HTTP API (mounted only when the profile defines `crm`)
 
@@ -279,7 +301,7 @@ referencing an undefined connector all raise a `ProfileError` immediately.
 | `POST /crm/query` `{prompt}` | NL question → `{answer, template, params, rows}` |
 | `POST /crm/query/run` `{template, params}` | run a template directly |
 | `GET  /crm/templates` | list available templates |
-| `GET  /crm/leads?status=&limit=` | list leads |
+| `GET  /crm/leads?status=&limit=` | list leads (502 when a REST CRM fails) |
 | `POST /crm/sync/{connector_id}` | run a connector now |
 | `GET  /healthz/crm` | adapter health and configured connectors |
 

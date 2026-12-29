@@ -128,10 +128,13 @@ def test_readonly_connection_blocks_writes_without_text_guard(crm, monkeypatch, 
 # ─── activities (time-series substrate) ───────────────────────────
 
 
-def test_record_activity(crm):
+def test_list_filters_activities(crm):
     crm.upsert("leads", [_lead("a@x.com")], "email")
     lead_id = crm.list("leads")[0]["id"]
-    crm.add_activity(lead_id, "call", "left voicemail", ts="2026-06-01T10:00:00+00:00")
+    crm._rw().execute(
+        "INSERT INTO activities (lead_id, kind, detail, ts) VALUES (?, 'call', '', ?)",
+        (lead_id, "2026-06-01T10:00:00+00:00"),
+    )
     acts = crm.list("activities", filters={"lead_id": lead_id})
     assert acts[0]["kind"] == "call"
 

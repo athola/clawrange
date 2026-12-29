@@ -54,6 +54,12 @@ class TestParsePrice:
             ("Minisforum MS-01 i9 for $1,049.99 at Amazon", 1049.99),
             ("RTX 3090 24GB (no price)", None),
             ("USD 499 Mac mini M4 Pro", 499.0),
+            ("RTX 3090 24GB $1.2k shipped", 1200.0),
+            ("RTX A6000 $1.5K", 1500.0),
+            ("Mac Studio $2k/obo", 2000.0),
+            ("Mac Studio USD 2.499k", 2499.0),
+            ("Tesla $500 K80 24GB", 500.0),
+            ("Rail $20kit", 20.0),
         ],
     )
     def test_first_dollar_amount(self, text, expected):

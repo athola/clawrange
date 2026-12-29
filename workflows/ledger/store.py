@@ -227,10 +227,11 @@ def _import_row(
         amount_minor = models.parse_amount(
             str(raw.get("amount", "")), max_amount=max_amount
         )
+    when = raw.get("effective_date")
+    if when is None:  # parse_effective_date would say today
+        raise LedgerError("imported rows need an effective_date")
     return _new_row(
-        effective_date=models.parse_effective_date(
-            raw.get("effective_date"), today=date.today()
-        ),
+        effective_date=models.parse_effective_date(when, today=date.today()),
         book=book,
         kind=kind,
         amount_minor=amount_minor,
