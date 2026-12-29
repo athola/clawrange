@@ -99,3 +99,38 @@ def test_the_paid_balance_floor_reaches_workflows_and_is_never_empty():
     env = _compose_env()
     assert env["OPENROUTER_BALANCE_FLOOR"] == "${OPENROUTER_BALANCE_FLOOR:-10.0}"
     assert "OPENROUTER_BALANCE_FLOOR=" in (ROOT / ".env.example").read_text()
+
+
+CONNECTOR = ROOT / "docker-compose.connector.yml"
+# Set inside the container or for local development, never by the owner.
+CONNECTOR_INTERNAL = {"CONNECTOR_HOST", "CONNECTOR_PORT", "CONNECTOR_DEV_NO_AUTH"}
+
+
+def _env_reads(text: str) -> set[str]:
+    return set(re.findall(r"""environ(?:\.get\(|\[)\s*["']([A-Z_]+)["']""", text))
+
+
+def test_every_setting_the_connector_reads_reaches_it():
+    """Unset, CONNECTOR_ALLOWED_GITHUB_IDS means "logins alone decide", so a
+    dropped line would switch the account-id check off without a word."""
+    reads: set[str] = set()
+    for path in (ROOT / "connector").glob("*.py"):
+        reads |= _env_reads(path.read_text())
+    assert "CONNECTOR_ALLOWED_GITHUB_IDS" in reads
+    service = yaml.safe_load(CONNECTOR.read_text())["services"]["connector"]
+    passed = dict(e.split("=", 1) for e in service["environment"])
+    assert not reads - CONNECTOR_INTERNAL - set(passed)
+    for name, value in passed.items():
+        if name != "WORKFLOWS_URL":
+            assert value.startswith(f"${{{name}:"), name
+
+
+def test_env_example_names_every_setting_the_owner_can_change():
+    template = (ROOT / ".env.example").read_text()
+    used = _env_reads((ROOT / "scripts" / "claude_bridge.py").read_text())
+    for path in ROOT.glob("docker-compose*.yml"):
+        used |= set(re.findall(r"\$\{([A-Z_]+)", path.read_text()))
+    # Worked out by make connector-start, and a word in a comment.
+    used -= {"CONNECTOR_USER", "VAR"}
+    named = set(re.findall(r"^#? *([A-Z_]+)=", template, re.M))
+    assert not used - named
