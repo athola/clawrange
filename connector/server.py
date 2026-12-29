@@ -655,7 +655,9 @@ def create_server(
             Field(description="Default: discourse, code, discourse_web"),
         ] = None,
         limit: Annotated[int, Field(ge=1, le=50)] = 10,
-        since: Annotated[str, Field(description="e.g. 30d, 6m")] = "30d",
+        since: Annotated[
+            str, Field(description="A number and m (minutes), h or d: 24h, 180d")
+        ] = "30d",
     ) -> Any:
         """Run a multi-source research fan-out and save it as a session."""
         return await _call(

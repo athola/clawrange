@@ -154,6 +154,7 @@ def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> lis
 MAX_SEARCH_LIMIT = 100
 MAX_GRAPH_NODES = 500  # pages one graph search returns
 MAX_KNN = 4096  # the most neighbours sqlite-vec returns for one query
+PULSE_SEEN_DAYS = 30  # how long a delivered pulse thread is remembered
 PROMOTION_WINDOW_DAYS = 14  # how long subreddit hits count towards promotion
 
 # Chunks the embedding provider refused (per model table), so the backfill
@@ -1672,9 +1673,17 @@ class BrainDB:
         self._conn.commit()
 
     def prune_scan_cache(self, max_age_days: int = 14) -> int:
-        cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
+        now = datetime.now(UTC)
+        # A pulse thread can look fresh for longer (TR-029), and one that was
+        # forgotten by then would be delivered again.
+        pulse_days = max(max_age_days, PULSE_SEEN_DAYS)
         cursor = self._conn.execute(
-            "DELETE FROM scan_cache WHERE seen_at < ?", (cutoff.isoformat(),)
+            "DELETE FROM scan_cache WHERE seen_at < ?"
+            " AND (kind != 'reddit_pulse' OR seen_at < ?)",
+            (
+                (now - timedelta(days=max_age_days)).isoformat(),
+                (now - timedelta(days=pulse_days)).isoformat(),
+            ),
         )
         self._conn.commit()
         return cursor.rowcount

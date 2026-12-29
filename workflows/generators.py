@@ -35,6 +35,7 @@ import telegram
 import tenant_profile
 from brain_db import project_list
 from connectors import run_connector
+from connectors.base import ConnectorBusy
 from crm import get_adapter
 from errors import UpstreamError, describe
 from homelab import report as homelab_report
@@ -1710,6 +1711,9 @@ async def pipeline_generator(
         counts = await asyncio.to_thread(
             run_connector, spec, adapter, http_client=http_client
         )
+    except ConnectorBusy as exc:
+        _record_status(brain_db, schedule_id, f"skipped ({exc})", now)
+        return None
     except Exception as exc:
         logger.warning("pipeline: connector %s failed: %s", connector, describe(exc))
         _record_status(brain_db, schedule_id, f"error ({_redact_urls(str(exc))})", now)

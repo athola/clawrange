@@ -657,7 +657,7 @@ class RedditScan(BaseModel):
     topic: str = ""
     subreddits: list[str] | None = None
     project_slug: str | None = None
-    since: str = "7d"
+    since: str = Field(default="7d", pattern=reddit_search.SINCE_PATTERN)
     limit: int = Field(default=25, ge=1)
     deliver_to_telegram: bool = True
 
@@ -789,7 +789,7 @@ class ResearchRequest(BaseModel):
     channels: list[research.ResearchChannel] | None = None
     subreddits: list[SubredditName] | None = None
     limit: int = Field(default=10, ge=1)
-    since: str = "30d"
+    since: str = Field(default="30d", pattern=reddit_search.SINCE_PATTERN)
     min_stars: int = 50
 
 

@@ -171,3 +171,13 @@ def test_the_paid_hint_works_in_telegram(client, monkeypatch):
     text = client.post("/tier/notify").json()["message"]
     assert "add !paid at the end of a message" in text
     assert "send !" not in text
+
+
+# ─── Time windows ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("since", ["1w", "unknown", "", "0d", "7d; drop", "7d\n"])
+@pytest.mark.parametrize("path", ["/scan/reddit", "/research"])
+def test_a_time_window_nobody_can_read_is_a_422(client, path, since):
+    body = {"topic": "agents", "since": since}
+    assert client.post(path, json=body).status_code == 422

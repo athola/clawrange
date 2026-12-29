@@ -309,7 +309,8 @@ async def _feed_search(
 # window is applied client-side, so the search asks for the smallest bucket
 # that holds it.
 _BUCKETS = ((1, "hour"), (24, "day"), (168, "week"), (720, "month"), (8760, "year"))
-_SINCE = re.compile(r"([1-9]\d{0,3})([mhd])")
+SINCE_PATTERN = r"^([1-9][0-9]{0,3})([mhd])$"
+_SINCE = re.compile(SINCE_PATTERN)
 _UNIT_HOURS = {"m": 1 / 60, "h": 1.0, "d": 24.0}
 
 

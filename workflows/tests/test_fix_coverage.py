@@ -583,6 +583,11 @@ class TestScanCommand:
             == "Reddit search unavailable: 429 from reddit"
         )
 
+    def test_reddit_says_which_window_it_cannot_read(self, chat, monkeypatch):
+        monkeypatch.setattr(reddit_search, "retired", lambda: False)
+        text = chat("/scan reddit agents --subs a --since 1w")
+        assert text.startswith("Reddit scan not run: since must look like")
+
     def test_github_repos_with_star_filter(self, chat, monkeypatch):
         search = AsyncMock(return_value=[_repo(1, "a tool"), _repo(2)])
         monkeypatch.setattr(github_search, "search_repos", search)

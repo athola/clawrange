@@ -13,7 +13,9 @@ import pytest
 
 import generators
 import telegram
+from connectors.base import ConnectorBusy
 from crm.sqlite_adapter import SQLiteCRM
+from scheduler import status_kind
 from tests.helpers import LEADS_CSV, crm_profile
 
 
@@ -199,3 +201,25 @@ async def test_crm_digest_splits_and_records_delivery(crm, monkeypatch):
     )
     assert all(len(m) <= 4096 for m in sent)
     assert fb.status[-1][1].startswith("FAILED telegram 1/")
+
+
+@pytest.mark.asyncio
+async def test_pipeline_met_by_a_running_sync_is_skipped_not_failed(crm, monkeypatch):
+    """The other run does the work, so the dashboard must not show an error."""
+
+    def busy(*args, **kwargs):
+        raise ConnectorBusy("connector 'leads' is already syncing")
+
+    monkeypatch.setattr(generators, "run_connector", busy)
+    fb = FakeBrain()
+    profile = crm_profile()
+    await generators.pipeline_generator(
+        fb,
+        connector=profile.connectors[0]["id"],
+        profile=profile,
+        crm=crm,
+        schedule_id="lead-sync",
+    )
+    status = fb.status[-1][1]
+    assert status == "skipped (connector 'leads' is already syncing)"
+    assert status_kind(status) == "ok"

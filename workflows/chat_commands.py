@@ -432,6 +432,8 @@ async def _scan_reddit(args: str, *, brain_db) -> str:
         )
     except UpstreamError as exc:
         return f"Reddit search unavailable: {exc}"
+    except ValueError as exc:
+        return f"Reddit scan not run: {exc}"
 
     if not results:
         return f"No Reddit results for '{topic}' in {subreddits}"

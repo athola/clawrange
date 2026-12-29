@@ -28,12 +28,10 @@ from reddit_search import RedditPost
 # (2025-2026). Only the window width depends on it.
 IDS_PER_DAY = 1_470_000
 
-# The scan cache forgets seen posts after 14 days
-# (scheduler.SCAN_CACHE_MAX_AGE_DAYS). The window stays 4 days short of
-# that to cover a rate error or index lag. It does not cover every case: an
-# id well above today's estimate (up to `ceiling`) takes that much longer to
-# leave the window, so a delivered thread can come back once its seen row is
-# pruned if no later search moved the mark.
+# The scan cache remembers delivered pulse threads for 30 days
+# (brain_db.PULSE_SEEN_DAYS). That covers a rate error, index lag, and an id
+# well above today's estimate (up to `ceiling`), which takes longer than this
+# cap to leave the window.
 MAX_AGE_DAYS_CAP = 10
 
 # brain_db.source_marks names: the newest post id seen (`<id> <iso time>`)

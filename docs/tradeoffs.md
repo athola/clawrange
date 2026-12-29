@@ -456,9 +456,9 @@ is not built.
     the newest seen (`source_marks.reddit_web_newest_id`, seeded with a
     known 2026-12-13 id), plus the days since times that rate, estimates
     today's newest id. A thread is kept when its id is within
-    `web_max_age_days` (default 10) below that estimate. The cap of 10
-    stays 4 days short of the 14-day seen-cache prune, so a rate error
-    cannot deliver a thread twice.
+    `web_max_age_days` (default 10) below that estimate. Seen
+    pulse rows are kept for 30 days, because an id above the estimate stays
+    in the window longer than the 10-day cap.
   - **Cadence:** every 2 hours. Quiet hours skip three runs, so 9 runs ×
     5 projects is about 45 searches, roughly $0.27 a day. The paid
     searches run at most once per `web_min_interval_minutes` (60) however
