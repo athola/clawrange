@@ -23,7 +23,13 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from crm.sqlite_adapter import OBJECTS, UNIQUE_LEAD_KEYS
+from crm.query import coerce_params, find_template
+from crm.sqlite_adapter import (
+    LEAD_COLUMNS,
+    OBJECTS,
+    UNIQUE_LEAD_KEYS,
+    check_template_sql,
+)
 from deals import load_targets
 
 logger = logging.getLogger("clawrange.profile")
@@ -151,6 +157,9 @@ def validate(
 ) -> None:
     """Validate structural invariants. Raises ``ProfileError`` on any breach.
 
+    An error means the service runs with no profile at all, so it is only for
+    a setting that could never work. One that is merely ignored is logged.
+
     ``known_generator_kinds`` defaults to the live ``GENERATORS`` registry
     (lazy-imported to avoid an import cycle); tests pass an explicit set.
     """
@@ -171,7 +180,7 @@ def validate(
     _validate_identity(assistant.get("identity"))
     _validate_assistant_text(assistant)
     _validate_ops(assistant.get("ops"))
-    _validate_crm(profile.crm)
+    _validate_crm(profile)
     _validate_timezone(assistant.get("timezone"))
     _validate_search_hygiene(assistant.get("search_hygiene"))
     _validate_scan_sources(raw)
@@ -195,7 +204,13 @@ def _validate_name(profile: Profile) -> None:
         )
 
 
+def _warn_repeated(what: str, names: list) -> None:
+    for name in sorted({str(n) for n in names if names.count(n) > 1}):
+        logger.warning("profile: %s '%s' is repeated; the first is used", what, name)
+
+
 def _validate_connectors(profile: Profile) -> None:
+    _warn_repeated("connector id", [c.get("id") for c in profile.connectors])
     for c in profile.connectors:
         src = c.get("source") or {}
         if src.get("kind") not in KNOWN_SOURCE_KINDS:
@@ -224,6 +239,7 @@ def _validate_connectors(profile: Profile) -> None:
         # UNIQUE columns as upsert keys; anything else fails every sync.
         if ((profile.crm or {}).get("adapter") or "sqlite") == "sqlite":
             _validate_sqlite_sink(c.get("id"), sink)
+            _warn_unstored_fields(c.get("id"), transform or {})
 
 
 def _validate_identity(identity: Any) -> None:
@@ -242,7 +258,8 @@ def _validate_identity(identity: Any) -> None:
         raise ProfileError("assistant.identity.emoji is too long")
 
 
-def _validate_crm(crm: dict | None) -> None:
+def _validate_crm(profile: Profile) -> None:
+    crm = profile.crm
     if crm is None:
         return
     adapter = crm.get("adapter")
@@ -250,8 +267,12 @@ def _validate_crm(crm: dict | None) -> None:
         raise ProfileError(
             f"crm.adapter '{adapter}' is unknown (known: {sorted(KNOWN_ADAPTERS)})"
         )
-    for template in crm.get("query_templates") or []:
+    for template in profile.query_templates():
         _validate_query_template(template)
+        _validate_template_runs(template, sql=adapter == "sqlite")
+    _warn_repeated("crm template", [t["name"] for t in profile.query_templates()])
+    if adapter == "rest":
+        _validate_rest_endpoints(profile)
 
 
 def _validate_scan_sources(raw: dict) -> None:
@@ -267,6 +288,7 @@ def _validate_schedules(
     profile: Profile, known_generator_kinds: set[str], *, live_registry: bool
 ) -> None:
     connector_ids = {c.get("id") for c in profile.connectors}
+    _warn_repeated("schedule id", [s.get("id") for s in profile.schedules])
     for s in profile.schedules:
         catch_up = s.get("catch_up")
         if catch_up is not None and not isinstance(catch_up, bool):
@@ -305,6 +327,29 @@ def _validate_schedules(
                 validate_schedule(kind, s.get("cron") or "", s.get("kwargs"))
             except ValueError as exc:
                 raise ProfileError(f"schedule '{s.get('id')}': {exc}") from exc
+        if kind in CRM_SCHEDULE_KINDS:
+            _validate_crm_schedule(profile, s)
+
+
+def _validate_crm_schedule(profile: Profile, s: dict) -> None:
+    if profile.crm is None:
+        raise ProfileError(
+            f"schedule '{s.get('id')}' ({s.get('kind')}) needs a crm block"
+        )
+    if s.get("kind") != "crm_digest":
+        return
+    for name in (s.get("kwargs") or {}).get("queries") or []:
+        template = find_template(profile.query_templates(), name)
+        if template is None:
+            raise ProfileError(
+                f"schedule '{s.get('id')}' names unknown crm template '{name}'"
+            )
+        try:
+            coerce_params(template, {})  # the digest gives no parameters
+        except ValueError as exc:
+            raise ProfileError(
+                f"schedule '{s.get('id')}' cannot run crm template '{name}': {exc}"
+            ) from exc
 
 
 def _validate_source_auth(cid: Any, src: dict, auth: str) -> None:
@@ -341,6 +386,46 @@ def _validate_sqlite_sink(cid: Any, sink: dict) -> None:
         )
 
 
+def _warn_unstored_fields(cid: Any, transform: dict) -> None:
+    unknown = set((transform.get("mapping") or {}).values()) - set(LEAD_COLUMNS)
+    if unknown:
+        logger.warning(
+            "profile: connector '%s' maps to %s, which the sqlite CRM does not "
+            "store (known: %s)",
+            cid,
+            sorted(map(str, unknown)),
+            sorted(LEAD_COLUMNS),
+        )
+
+
+_ENDPOINT_RE = re.compile(r"[A-Za-z]+ +\S+")
+
+
+def _validate_rest_endpoints(profile: Profile) -> None:
+    """``crm.rest.objects``: every endpoint reads "<METHOD> /path", and an
+    object a connector writes to has the two that an upsert needs."""
+    objects = ((profile.crm or {}).get("rest") or {}).get("objects") or {}
+    for obj, actions in objects.items():
+        for action, endpoint in (actions or {}).items():
+            if endpoint and not (
+                isinstance(endpoint, str) and _ENDPOINT_RE.fullmatch(endpoint)
+            ):
+                raise ProfileError(
+                    f"crm.rest.objects.{obj}.{action} must be 'METHOD /path', "
+                    f"got {endpoint!r}"
+                )
+    if not objects:  # not configured yet, like an unset ${VAR}
+        return
+    for c in profile.connectors:
+        obj = (c.get("sink") or {}).get("object", "leads")
+        for action in ("create", "list"):
+            if not (objects.get(obj) or {}).get(action):
+                raise ProfileError(
+                    f"connector '{c.get('id')}' needs a '{action}' endpoint in "
+                    f"crm.rest.objects.{obj}"
+                )
+
+
 def _validate_assistant_text(assistant: dict) -> None:
     """Persona fields are substituted into templates as text: null or a
     non-string would raise on every render, and a blank name renders an
@@ -365,6 +450,7 @@ def _non_blank(value: Any) -> bool:
 
 # Mirrors crm.query.coerce_params: any other type would bind the raw value.
 KNOWN_QUERY_PARAM_TYPES = {"duration", "enum", "string"}
+CRM_SCHEDULE_KINDS = {"pipeline", "crm_digest"}
 _LIKE_RE = re.compile(r"\bLIKE\s+:(?:\w+_)?like\b(\s+ESCAPE\b)?", re.IGNORECASE)
 
 
@@ -406,6 +492,24 @@ def _validate_query_template(t: Any) -> None:
                 f"crm template '{name}': every 'LIKE :like' or 'LIKE "
                 ":<name>_like' needs ESCAPE '\\'"
             )
+
+
+def _validate_template_runs(t: dict, *, sql: bool) -> None:
+    """Fill the template's parameters as a query would, then compile its SQL
+    (the REST adapter runs none)."""
+    samples = {
+        # A parameter without a default is fine: the caller must name it.
+        name: {"duration": "1d", "string": "x"}.get(spec["type"]) or spec["values"][0]
+        for name, spec in (t.get("params") or {}).items()
+        if spec.get("default") is None
+    }
+    try:
+        binds = coerce_params(t, samples)
+        warning = check_template_sql(t.get("sql") or "", binds) if sql else ""
+    except ValueError as exc:
+        raise ProfileError(f"crm template '{t['name']}': {exc}") from exc
+    if warning:
+        logger.warning("profile: crm template '%s': %s", t["name"], warning)
 
 
 def _validate_timezone(tz: Any) -> None:
@@ -471,6 +575,12 @@ def _validate_ledger(block: Any) -> None:
         return
     if not isinstance(block, dict):
         raise ProfileError("ledger must be a mapping (books, currency, max_amount)")
+    unknown = set(block) - {"books", "currency", "max_amount"}
+    if unknown:
+        raise ProfileError(
+            f"ledger has unknown keys {sorted(map(str, unknown))} "
+            "(known: books, currency, max_amount)"
+        )
     books = block.get("books")
     if not _is_str_list(books) or not books or not set(books) <= KNOWN_LEDGER_BOOKS:
         raise ProfileError(
