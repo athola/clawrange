@@ -717,7 +717,8 @@ async def synthesize(
     """
     if not found:
         return None
-    import llm_proxy
+    # Local: llm imports tenant_profile, which imports this module (cycle).
+    import llm
 
     advisor = advisor or {}
     lines = []
@@ -773,7 +774,7 @@ async def synthesize(
         )
     )
     try:
-        return await llm_proxy._llm_call(prompt, max_tokens=1200)
+        return await llm._llm_call(prompt, max_tokens=1200)
     except Exception:
         # The report degrades to "synthesis off"; the cause must stay visible.
         logger.exception("deals: synthesis failed")

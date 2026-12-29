@@ -28,7 +28,7 @@ class TestPersonaReflect:
     @staticmethod
     def _llm(monkeypatch, reply):
         call = AsyncMock(return_value=reply)
-        monkeypatch.setattr("llm_proxy._llm_call", call)
+        monkeypatch.setattr("llm._llm_call", call)
         return call
 
     @pytest.mark.parametrize(

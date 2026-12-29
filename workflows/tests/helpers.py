@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 import heartbeat
-import llm_proxy
+import llm
 import reddit_search
 from ledger import store as ledger_store
 from tenant_profile import Profile
@@ -34,9 +34,7 @@ def ticking(read: Callable[[], datetime]) -> Callable[[], datetime]:
 
 def patch_balance(value):
     """Patch the OpenRouter balance lookup to return ``value``."""
-    return patch.object(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=value)
-    )
+    return patch.object(llm, "_check_openrouter_balance", AsyncMock(return_value=value))
 
 
 def ok_reply(text: str = "Here is a proper answer to the question.") -> httpx.Response:

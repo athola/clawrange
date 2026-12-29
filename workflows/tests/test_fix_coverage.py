@@ -17,10 +17,12 @@ import pytest
 from apscheduler.triggers.cron import CronTrigger
 from fastapi.testclient import TestClient
 
+import auth
 import digest
 import generators
 import github_search
 import heartbeat
+import llm
 import llm_proxy
 import reddit_search
 import research_router
@@ -36,7 +38,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 @pytest.fixture()
 def chat(monkeypatch, app):
     """POST one user message through the real proxy router; return the reply."""
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
     client = TestClient(app)
 
@@ -89,9 +91,9 @@ def _tool_call_reply() -> httpx.Response:
 class TestToolCallSingleTier:
     def test_null_content_tool_call_is_passed_through(self, keys):
         """Null content would fail the empty-reply check; tool calls skip it."""
-        tier = next(t for t in llm_proxy.CONFIG["tiers"] if t["name"] == "claude-sub")
+        tier = next(t for t in llm.CONFIG["tiers"] if t["name"] == "claude-sub")
         call = AsyncMock(return_value=_tool_call_reply())
-        with patch.object(llm_proxy, "_call_provider", call):
+        with patch.object(llm, "_call_provider", call):
             resp, rl = asyncio.run(
                 llm_proxy._try_single_tier(
                     tier, {"messages": [{"role": "user", "content": "hi"}]}
@@ -101,12 +103,12 @@ class TestToolCallSingleTier:
         data = json.loads(bytes(resp.body))
         assert data["_clawrange_tier"] == "claude-sub"
         assert data["choices"][0]["message"]["tool_calls"] == [TOOL_CALL]
-        assert "claude-sub" not in llm_proxy._circuit_state
+        assert "claude-sub" not in llm._circuit_state
 
     def test_tool_call_reaches_a_streaming_client(self, keys, monkeypatch, app):
-        monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+        monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
         call = AsyncMock(return_value=_tool_call_reply())
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
             r = TestClient(app).post(
                 "/v1/chat/completions",
                 json={
@@ -140,7 +142,7 @@ def _recording_provider(calls: list[tuple[str, list[str]]]):
 
 
 def _paid_models() -> list[str]:
-    paid = next(t for t in llm_proxy.CONFIG["tiers"] if t.get("paid"))
+    paid = next(t for t in llm.CONFIG["tiers"] if t.get("paid"))
     return list(paid["models"])
 
 
@@ -149,7 +151,7 @@ class TestPaidRouting:
         calls: list = []
         with (
             patch_balance(50.0),
-            patch.object(llm_proxy, "_call_provider", _recording_provider(calls)),
+            patch.object(llm, "_call_provider", _recording_provider(calls)),
         ):
             chat("!paid summarise the release notes")
         assert calls == [("openrouter", _paid_models())]
@@ -158,7 +160,7 @@ class TestPaidRouting:
         calls: list = []
         with (
             patch_balance(50.0),
-            patch.object(llm_proxy, "_call_provider", _recording_provider(calls)),
+            patch.object(llm, "_call_provider", _recording_provider(calls)),
         ):
             chat("summarise the release notes")
         assert calls
@@ -166,10 +168,10 @@ class TestPaidRouting:
 
     def test_paid_hint_below_the_floor_makes_no_call(self, keys, chat):
         calls: list = []
-        below = llm_proxy.OPENROUTER_BALANCE_FLOOR - 1
+        below = llm.OPENROUTER_BALANCE_FLOOR - 1
         with (
             patch_balance(below),
-            patch.object(llm_proxy, "_call_provider", _recording_provider(calls)),
+            patch.object(llm, "_call_provider", _recording_provider(calls)),
         ):
             text = chat("!claude summarise the release notes")
         assert calls == []
@@ -183,9 +185,7 @@ class TestPaidRouting:
 @pytest.fixture()
 def quiet(monkeypatch):
     """Known balance, no proactive layer due, Telegram stubbed."""
-    monkeypatch.setattr(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
-    )
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=50.0))
     monkeypatch.setenv("HEARTBEAT_LLM_SUGGEST", "0")
     now = time.monotonic()
     heartbeat._proactive_state["stale_tasks"] = now
@@ -232,7 +232,7 @@ def _low_alerts(*, brain_db) -> list[dict]:
 class TestLowBalanceAlert:
     def _beat_with_balance(self, monkeypatch, value, *, brain_db):
         monkeypatch.setattr(
-            llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=value)
+            llm, "_check_openrouter_balance", AsyncMock(return_value=value)
         )
         beat(brain_db=brain_db)
 
@@ -247,7 +247,7 @@ class TestLowBalanceAlert:
             "Low balance alert: $3.00" in ln for ln in digest._digest_state["lines"]
         )
 
-    @pytest.mark.parametrize("value", [llm_proxy.OPENROUTER_BALANCE_FLOOR, 50.0, None])
+    @pytest.mark.parametrize("value", [llm.OPENROUTER_BALANCE_FLOOR, 50.0, None])
     def test_at_or_above_floor_or_unknown_creates_none(
         self, monkeypatch, value, brain_db
     ):
@@ -259,7 +259,7 @@ class TestLowBalanceAlert:
 class TestTierRecovery:
     def test_tripped_tier_gets_a_priority_two_alert(self, monkeypatch, brain_db):
         monkeypatch.setattr(
-            llm_proxy, "_circuit_open", lambda name, probe=True: name == "claude-sub"
+            llm, "_circuit_open", lambda name, probe=True: name == "claude-sub"
         )
         beat(brain_db=brain_db)
         alerts = [
@@ -272,7 +272,7 @@ class TestTierRecovery:
     def test_alert_for_a_still_tripped_tier_says_so(self, monkeypatch, brain_db):
         task = brain_db.create_task("Investigate tier recovery: claude-sub", 2)
         monkeypatch.setattr(
-            llm_proxy, "_circuit_open", lambda name, probe=True: name == "claude-sub"
+            llm, "_circuit_open", lambda name, probe=True: name == "claude-sub"
         )
         beat(brain_db=brain_db)
         done = brain_db.get_task(task["id"])
@@ -281,7 +281,7 @@ class TestTierRecovery:
 
     def test_alert_after_recovery_says_recovered(self, monkeypatch, brain_db):
         task = brain_db.create_task("Investigate tier recovery: claude-sub", 2)
-        monkeypatch.setattr(llm_proxy, "_circuit_open", lambda name, probe=True: False)
+        monkeypatch.setattr(llm, "_circuit_open", lambda name, probe=True: False)
         beat(brain_db=brain_db)
         assert "recovered (circuit closed)" in brain_db.get_task(task["id"])["result"]
 
@@ -635,15 +635,15 @@ class TestScanCommand:
 
     def test_web_usage_result_and_failures(self, chat, monkeypatch):
         assert chat("/scan web") == "Usage: /scan web <prompt>"
-        llm = AsyncMock(return_value="Found three posts.")
-        monkeypatch.setattr(llm_proxy, "_llm_call", llm)
+        model = AsyncMock(return_value="Found three posts.")
+        monkeypatch.setattr(llm, "_llm_call", model)
         assert chat("/scan web new mcp servers") == "Found three posts."
-        assert llm.await_args.kwargs["web_search"] is True
-        llm.return_value = None
+        assert model.await_args.kwargs["web_search"] is True
+        model.return_value = None
         assert chat("/scan web x") == (
             "Web search unavailable: no search tier answered."
         )
-        llm.side_effect = UpstreamError("all tiers down")
+        model.side_effect = UpstreamError("all tiers down")
         assert chat("/scan web x") == "Web search unavailable: all tiers down"
 
     def test_unknown_scan_shows_usage(self, chat):
@@ -750,9 +750,9 @@ class TestTaskCommand:
 
 class TestTierCommand:
     def test_shows_last_used_tier(self, chat, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "_last_tier_used", "claude-sub")
+        monkeypatch.setattr(llm, "_last_tier_used", "claude-sub")
         monkeypatch.setattr(
-            llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=None)
+            llm, "_check_openrouter_balance", AsyncMock(return_value=None)
         )
         assert "Last used: claude-sub" in chat("!tier")
 

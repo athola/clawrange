@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import heartbeat
+import llm
 import llm_proxy
 
 
@@ -23,12 +24,12 @@ def test_local_names_still_resolve():
 
 
 def test_proxy_globals_start_clean():
-    assert llm_proxy._circuit_state == {}
+    assert llm._circuit_state == {}
     assert heartbeat._proactive_state == {}
     assert heartbeat._thinking_focus_index == 0
-    assert llm_proxy._notification_last_sent == {}
-    assert llm_proxy._balance_cache["checked_at"] is None
-    assert llm_proxy._last_tier_used is None
+    assert llm._notification_last_sent == {}
+    assert llm._balance_cache["checked_at"] is None
+    assert llm._last_tier_used is None
 
 
 def test_app_startup_never_writes_a_persona_into_the_checkout(app):

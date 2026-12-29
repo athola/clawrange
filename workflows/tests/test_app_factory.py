@@ -13,9 +13,9 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+import auth
 import chat_commands
 import heartbeat
-import llm_proxy
 from app import create_app
 from brain_db import BrainDB
 
@@ -25,7 +25,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 @pytest.fixture()
 def two_apps(tmp_path, monkeypatch):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     dbs = []
     for name in ("a", "b"):
         db = BrainDB(str(tmp_path / f"{name}.db"))

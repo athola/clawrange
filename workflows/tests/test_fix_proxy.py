@@ -16,8 +16,10 @@ from fastapi.testclient import TestClient
 
 import auth
 import chat_commands
+import llm
 import llm_proxy
 import persona_api
+import reply_filters
 from persona_api import Proposal
 from tests.helpers import ok_reply, patch_balance
 
@@ -63,7 +65,7 @@ def authed_app(monkeypatch, app, brain_db):
     """
 
     app.dependency_overrides.pop(auth.require_token, None)
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     monkeypatch.setattr(httpx, "AsyncClient", _loopback_to(app))
     return TestClient(app), brain_db
 
@@ -104,7 +106,7 @@ class TestPersonaInProcess:
         async def fake_llm(prompt, max_tokens=100, web_search=False):
             return "Open with the answer, then the detail."
 
-        with patch.object(llm_proxy, "_llm_call", fake_llm):
+        with patch.object(llm, "_llm_call", fake_llm):
             r = _chat(client, "!persona reflect")
         assert r.status_code == 200
         rows = _learnings(db, "Open with the answer, then the detail.")
@@ -146,7 +148,7 @@ class TestPersonaInProcess:
             patch_balance(50.0),
         ):
             with patch.object(
-                llm_proxy, "_call_provider", AsyncMock(return_value=ok_reply())
+                llm, "_call_provider", AsyncMock(return_value=ok_reply())
             ):
                 _chat(client, text)
         assert not handler.called
@@ -191,7 +193,7 @@ def keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     monkeypatch.setenv("CLAUDE_BRIDGE_TOKEN", "bridge-token")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
-    monkeypatch.setattr(llm_proxy, "_balance_status", {"ok_at": None, "error": None})
+    monkeypatch.setattr(llm, "_balance_status", {"ok_at": None, "error": None})
 
 
 def _text(resp) -> str:
@@ -200,14 +202,14 @@ def _text(resp) -> str:
 
 # ─── #30: an unknown balance must not unlock !paid ───────────────────
 
-FLOOR = llm_proxy.OPENROUTER_BALANCE_FLOOR
+FLOOR = llm.OPENROUTER_BALANCE_FLOOR
 
 
 class TestPaidFloor:
     @pytest.mark.parametrize("balance", [None, 4.0, FLOOR])
     def test_paid_denied_when_unknown_or_at_floor(self, keys, balance):
         call = AsyncMock(return_value=ok_reply())
-        with patch_balance(balance), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(balance), patch.object(llm, "_call_provider", call):
             resp = asyncio.run(llm_proxy._handle_non_streaming(BODY, "openrouter-paid"))
         assert not call.called
         text = _text(resp)
@@ -217,7 +219,7 @@ class TestPaidFloor:
 
     def test_paid_allowed_above_floor(self, keys):
         call = AsyncMock(return_value=ok_reply())
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
             resp = asyncio.run(llm_proxy._handle_non_streaming(BODY, "openrouter-paid"))
         assert call.called
         assert json.loads(bytes(resp.body))["_clawrange_tier"] == "openrouter-paid"
@@ -230,50 +232,49 @@ class TestSearchGuard:
     @pytest.mark.parametrize("balance", [None, 3.0, FLOOR])
     def test_search_denied_when_unknown_or_at_floor(self, keys, balance):
         call = AsyncMock(return_value=ok_reply())
-        with patch_balance(balance), patch.object(llm_proxy, "_call_provider", call):
-            assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) is None
+        with patch_balance(balance), patch.object(llm, "_call_provider", call):
+            assert asyncio.run(llm._llm_call("q", web_search=True)) is None
         assert not call.called
 
     def test_search_allowed_above_floor(self, keys):
         call = AsyncMock(return_value=ok_reply("Found it."))
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
-            assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) == "Found it."
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
+            assert asyncio.run(llm._llm_call("q", web_search=True)) == "Found it."
 
     def test_search_failures_trip_the_breaker(self, keys):
         call = AsyncMock(return_value=httpx.Response(500, text="boom"))
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
-            for _ in range(llm_proxy.CIRCUIT_FAILURE_THRESHOLD + 2):
-                asyncio.run(llm_proxy._llm_call("q", web_search=True))
-        assert call.call_count == llm_proxy.CIRCUIT_FAILURE_THRESHOLD
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
+            for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD + 2):
+                asyncio.run(llm._llm_call("q", web_search=True))
+        assert call.call_count == llm.CIRCUIT_FAILURE_THRESHOLD
 
     def test_search_timeout_counts_as_failure(self, keys, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "LLM_CALL_DEADLINE", 0.1)
+        monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", 0.1)
 
         async def hang(*args):
             await asyncio.sleep(5)
 
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", hang):
-            assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) is None
-        assert llm_proxy._circuit_state[llm_proxy.SEARCH_TIER]["failures"] == 1
+        with patch_balance(50.0), patch.object(llm, "_call_provider", hang):
+            assert asyncio.run(llm._llm_call("q", web_search=True)) is None
+        assert llm._circuit_state[llm.SEARCH_TIER]["failures"] == 1
 
 
 # ─── #32: a hung tier must not use up the whole background deadline ──
 
 
 def _free_tiers() -> list[dict]:
-    return [t for t in llm_proxy.CONFIG["tiers"] if not t.get("paid")]
+    return [t for t in llm.CONFIG["tiers"] if not t.get("paid")]
 
 
 class TestBackgroundAttemptTimeout:
     def test_attempt_timeout_leaves_room_for_every_free_tier(self):
         assert (
-            llm_proxy.BACKGROUND_ATTEMPT_TIMEOUT * len(_free_tiers())
-            < llm_proxy.LLM_CALL_DEADLINE
+            llm.BACKGROUND_ATTEMPT_TIMEOUT * len(_free_tiers()) < llm.LLM_CALL_DEADLINE
         )
 
     def test_hung_first_tier_fails_over(self, keys, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "LLM_CALL_DEADLINE", 2.0)
-        monkeypatch.setattr(llm_proxy, "BACKGROUND_ATTEMPT_TIMEOUT", 0.2)
+        monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", 2.0)
+        monkeypatch.setattr(llm, "BACKGROUND_ATTEMPT_TIMEOUT", 0.2)
 
         # claude-sub is preferred, so it is tried first.
         async def first_hangs(provider, models, body, api_key, deadline=None):
@@ -283,33 +284,33 @@ class TestBackgroundAttemptTimeout:
 
         with (
             patch_balance(50.0),
-            patch.object(llm_proxy, "_call_provider", first_hangs),
+            patch.object(llm, "_call_provider", first_hangs),
         ):
-            assert asyncio.run(llm_proxy._llm_call("q")) == "from openrouter"
-        assert llm_proxy._circuit_state["claude-sub"]["failures"] == 1
+            assert asyncio.run(llm._llm_call("q")) == "from openrouter"
+        assert llm._circuit_state["claude-sub"]["failures"] == 1
 
     def test_overall_deadline_records_the_inflight_tier(self, keys, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "LLM_CALL_DEADLINE", 0.2)
+        monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", 0.2)
 
         async def hang(*args):
             await asyncio.sleep(5)
 
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", hang):
-            assert asyncio.run(llm_proxy._llm_call("q")) is None
-        assert llm_proxy._circuit_state["openrouter-free"]["failures"] == 1
+        with patch_balance(50.0), patch.object(llm, "_call_provider", hang):
+            assert asyncio.run(llm._llm_call("q")) is None
+        assert llm._circuit_state["openrouter-free"]["failures"] == 1
 
     def test_chat_tier_timeout_records_failure(self, keys, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "PROVIDER_TIMEOUT", 0.1)
+        monkeypatch.setattr(llm, "PROVIDER_TIMEOUT", 0.1)
 
         async def hang(*args):
             await asyncio.sleep(2)
             return ok_reply()
 
-        tier = llm_proxy.CONFIG["tiers"][1]
-        with patch.object(llm_proxy, "_call_provider", hang):
+        tier = llm.CONFIG["tiers"][1]
+        with patch.object(llm, "_call_provider", hang):
             resp, rl = asyncio.run(llm_proxy._try_single_tier(tier, BODY))
         assert resp is None and rl is None
-        assert llm_proxy._circuit_state[tier["name"]]["failures"] == 1
+        assert llm._circuit_state[tier["name"]]["failures"] == 1
 
 
 # ─── #26: failures are logged and reported as what they were ─────────
@@ -319,8 +320,8 @@ class TestFailureReporting:
     def test_llm_call_logs_tier_status_and_body(self, keys, caplog):
         caplog.set_level(logging.INFO, logger="clawrange.llm_proxy")
         call = AsyncMock(return_value=httpx.Response(503, text="upstream overloaded"))
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
-            assert asyncio.run(llm_proxy._llm_call("q")) is None
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
+            assert asyncio.run(llm._llm_call("q")) is None
         log = caplog.text
         assert "openrouter-free" in log and "claude-sub" in log
         assert "503" in log and "upstream overloaded" in log
@@ -328,20 +329,20 @@ class TestFailureReporting:
     def test_llm_call_logs_empty_reply(self, keys, caplog):
         caplog.set_level(logging.INFO, logger="clawrange.llm_proxy")
         call = AsyncMock(return_value=ok_reply(""))
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
-            assert asyncio.run(llm_proxy._llm_call("q")) is None
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
+            assert asyncio.run(llm._llm_call("q")) is None
         assert "empty" in caplog.text
 
     def test_llm_call_logs_skipped_tier(self, monkeypatch, caplog):
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         monkeypatch.delenv("CLAUDE_BRIDGE_TOKEN", raising=False)
         caplog.set_level(logging.INFO, logger="clawrange.llm_proxy")
-        assert asyncio.run(llm_proxy._llm_call("q")) is None
+        assert asyncio.run(llm._llm_call("q")) is None
         assert "claude-sub" in caplog.text and "CLAUDE_BRIDGE_TOKEN" in caplog.text
 
     def test_exhausted_reply_names_the_real_failures(self, keys):
         call = AsyncMock(return_value=httpx.Response(500, text="boom"))
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
             text = _text(asyncio.run(llm_proxy._handle_non_streaming(BODY)))
         assert "HTTP 500" in text
         assert "rate-limited" not in text
@@ -350,21 +351,21 @@ class TestFailureReporting:
 
     def test_exhausted_reply_when_rate_limited(self, keys):
         call = AsyncMock(return_value=httpx.Response(429, text="slow down"))
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
             text = _text(asyncio.run(llm_proxy._handle_non_streaming(BODY)))
         assert "rate-limited" in text
 
     def test_chat_reply_lists_reasons_end_to_end(self, keys, monkeypatch, app):
-        monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+        monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
         call = AsyncMock(return_value=httpx.Response(404, text="no such model"))
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", call):
+        with patch_balance(50.0), patch.object(llm, "_call_provider", call):
             r = _chat(TestClient(app), "hello")
         assert "HTTP 404" in _reply(r)
 
     def test_background_notify_logs_every_event(self, caplog):
         caplog.set_level(logging.INFO, logger="clawrange.llm_proxy")
-        llm_proxy._background_notify("claude-sub", "*Error* on `claude-sub` (HTTP 500)")
-        llm_proxy._background_notify("claude-sub", "*Error* on `claude-sub` (HTTP 502)")
+        llm._background_notify("claude-sub", "*Error* on `claude-sub` (HTTP 500)")
+        llm._background_notify("claude-sub", "*Error* on `claude-sub` (HTTP 502)")
         assert "HTTP 500" in caplog.text and "HTTP 502" in caplog.text
 
 
@@ -373,9 +374,9 @@ class TestFailureReporting:
 
 class TestToolCallHistory:
     def test_assistant_tool_call_turn_survives_cleanup(self, keys, monkeypatch, app):
-        monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+        monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
         preamble = "Let me search the web for that first, then I'll gather context."
-        assert llm_proxy._is_non_answer(preamble)  # would be stripped as a deferral
+        assert reply_filters._is_non_answer(preamble)  # would be stripped as a deferral
         messages = [
             {"role": "user", "content": "What changed in the release?"},
             {
@@ -398,7 +399,7 @@ class TestToolCallHistory:
             sent.append(body["messages"])
             return ok_reply()
 
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", capture):
+        with patch_balance(50.0), patch.object(llm, "_call_provider", capture):
             r = TestClient(app).post(
                 "/v1/chat/completions", json={"messages": messages}, headers=GOOD
             )
@@ -413,14 +414,14 @@ class TestToolCallHistory:
 
 
 def _config(**overrides) -> dict:
-    cfg = json.loads(json.dumps(llm_proxy.CONFIG))
+    cfg = json.loads(json.dumps(llm.CONFIG))
     cfg.update(overrides)
     return cfg
 
 
 class TestPaidFlag:
     def test_shipped_paid_tier_is_flagged(self):
-        paid = [t["name"] for t in llm_proxy.CONFIG["tiers"] if t.get("paid")]
+        paid = [t["name"] for t in llm.CONFIG["tiers"] if t.get("paid")]
         assert paid == ["openrouter-paid"]
 
     def test_renamed_paid_tier_is_still_never_used_in_background(
@@ -430,7 +431,7 @@ class TestPaidFlag:
         for tier in cfg["tiers"]:
             if tier.get("paid"):
                 tier["name"] = "premium"
-        monkeypatch.setattr(llm_proxy, "CONFIG", cfg)
+        monkeypatch.setattr(llm, "CONFIG", cfg)
         paid_models = next(t["models"] for t in cfg["tiers"] if t.get("paid"))
         seen: list[list[str]] = []
 
@@ -438,8 +439,8 @@ class TestPaidFlag:
             seen.append(list(models))
             return httpx.Response(500, text="boom")
 
-        with patch_balance(50.0), patch.object(llm_proxy, "_call_provider", fail):
-            assert asyncio.run(llm_proxy._llm_call("q")) is None
+        with patch_balance(50.0), patch.object(llm, "_call_provider", fail):
+            assert asyncio.run(llm._llm_call("q")) is None
             asyncio.run(llm_proxy._handle_non_streaming(BODY))
         assert seen
         assert paid_models not in seen
@@ -447,38 +448,38 @@ class TestPaidFlag:
 
 class TestConfigValidation:
     def test_shipped_config_is_valid(self):
-        llm_proxy._validate_config(llm_proxy.CONFIG, llm_proxy.TIER_HINTS)
+        llm._validate_config(llm.CONFIG, llm.TIER_HINTS)
 
     def test_zai_search_provider_is_gone(self):
-        assert "zai-search" not in llm_proxy.CONFIG["providers"]
-        assert set(llm_proxy.PROVIDER_URLS) == set(llm_proxy.CONFIG["providers"])
+        assert "zai-search" not in llm.CONFIG["providers"]
+        assert set(llm.PROVIDER_URLS) == set(llm.CONFIG["providers"])
 
     def test_duplicate_tier_names_rejected(self):
         cfg = _config()
         cfg["tiers"].append(dict(cfg["tiers"][0]))
         with pytest.raises(ValueError, match="duplicate"):
-            llm_proxy._validate_config(cfg, {})
+            llm._validate_config(cfg, {})
 
     def test_unknown_provider_rejected(self):
         cfg = _config()
         cfg["tiers"][0]["provider"] = "nowhere"
         with pytest.raises(ValueError, match="nowhere"):
-            llm_proxy._validate_config(cfg, {})
+            llm._validate_config(cfg, {})
 
     def test_provider_without_url_rejected(self):
         cfg = _config()
         del cfg["providers"]["claude-sub"]["base_url"]
         with pytest.raises(ValueError, match="base_url"):
-            llm_proxy._validate_config(cfg, {})
+            llm._validate_config(cfg, {})
 
     def test_hint_to_missing_tier_rejected(self):
         with pytest.raises(ValueError, match="ghost"):
-            llm_proxy._validate_config(_config(), {"boo": "ghost"})
+            llm._validate_config(_config(), {"boo": "ghost"})
 
     def test_unknown_search_provider_rejected(self):
         cfg = _config(search={"provider": "nowhere", "models": ["m"]})
         with pytest.raises(ValueError, match="search"):
-            llm_proxy._validate_config(cfg, {})
+            llm._validate_config(cfg, {})
 
 
 # ─── G1 / S2: auth allowlist and the shipped placeholder token ───────
@@ -502,7 +503,7 @@ class TestAuthHardening:
 
     def test_placeholder_rejected_through_the_app(self, monkeypatch, app):
 
-        monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", PLACEHOLDER)
+        monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", PLACEHOLDER)
         saved = app.dependency_overrides.pop(auth.require_token, None)
         try:
             r = TestClient(app).get(

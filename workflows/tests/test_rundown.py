@@ -264,7 +264,7 @@ class TestNovember14Rundown:
             seen["prompt"] = prompt
             return "ok"
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         project = {**PROJECT, "posture": "Lead with: a single-host AI ops stack."}
         bare = {**PROJECT, "slug": "bare", "owner": "a", "repo": "bare"}
         await rundown.synthesize([project, bare], [self.THIRD_PARTY])
@@ -350,7 +350,7 @@ class TestCapabilityCheck:
             seen["prompt"] = prompt
             return "1"
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         out = await rundown.check_capabilities(self.PROJECTS, self.DRAFT)
         assert "already handles" not in out
         assert "One item asks about plugin loading [E1]." in out
@@ -366,7 +366,7 @@ class TestCapabilityCheck:
         async def fake_call(prompt, max_tokens=0, **kw):
             return reply
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         out = await rundown.check_capabilities(self.PROJECTS, self.DRAFT)
         assert "already handles" not in out
 
@@ -378,12 +378,12 @@ class TestCapabilityCheck:
         async def fake_call(prompt, max_tokens=0, **kw):
             return reply
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         assert await rundown.check_capabilities(self.PROJECTS, self.DRAFT) == self.DRAFT
 
     @pytest.mark.asyncio
     async def test_check_failure_keeps_the_draft(self, monkeypatch):
         monkeypatch.setattr(
-            rundown.llm_proxy, "_llm_call", AsyncMock(side_effect=RuntimeError)
+            rundown.llm, "_llm_call", AsyncMock(side_effect=RuntimeError)
         )
         assert await rundown.check_capabilities(self.PROJECTS, self.DRAFT) == self.DRAFT

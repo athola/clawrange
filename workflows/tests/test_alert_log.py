@@ -410,10 +410,10 @@ def test_digest_items_record_as_heartbeat(log, sent):
 
 
 def test_balance_guard_records_as_balance_guard(log, sent):
-    import llm_proxy
+    import llm
 
-    asyncio.run(llm_proxy._balance_guard_alert(0.0))
-    asyncio.run(llm_proxy._balance_guard_alert(0.0))  # debounced
+    asyncio.run(llm._balance_guard_alert(0.0))
+    asyncio.run(llm._balance_guard_alert(0.0))  # debounced
     assert [row[0] for row in log] == ["balance-guard"]
     assert "Balance guard" in log[0][1]
 
@@ -572,10 +572,9 @@ def test_get_alerts_needs_the_token(app, monkeypatch):
     from fastapi.testclient import TestClient
 
     import auth
-    import llm_proxy
 
     app.dependency_overrides.pop(auth.require_token)
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", "t0ken-for-tests")
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", "t0ken-for-tests")
     c = TestClient(app)
     assert c.get("/alerts").status_code == 401
     ok = c.get("/alerts", headers={"Authorization": "Bearer t0ken-for-tests"})
@@ -583,11 +582,9 @@ def test_get_alerts_needs_the_token(app, monkeypatch):
 
 
 def test_tier_notify_records_as_tier(client, log, sent, monkeypatch):
-    import llm_proxy
+    import llm
 
-    monkeypatch.setattr(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=None))
     assert client.post("/tier/notify").json()["sent"] is True
     assert [row[0] for row in log] == ["tier"]
 

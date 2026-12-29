@@ -9,6 +9,7 @@ import re
 
 import github_search
 import reddit_search
+import research
 import tenant_profile
 from brain_db import project_list
 from errors import UpstreamError
@@ -102,11 +103,6 @@ async def _try_research_task(description: str) -> str | None:
     # description instead of drafting the angles, so hand them back.
     if description.strip().lower().startswith("content idea for"):
         return None
-
-    # Function-local on purpose: research imports llm_proxy, which imports
-    # heartbeat and this module, so importing research at module scope
-    # here would be circular.
-    import research
 
     try:
         result = await research.orchestrate_research(

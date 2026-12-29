@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 import github_search
-import llm_proxy
+import llm
 import tenant_profile
 from brain_db import project_list
 from errors import UpstreamError, describe
@@ -252,7 +252,7 @@ async def fetch_web(project: dict, policy: dict | None = None) -> list[Evidence]
         f"Only include URLs you found in search results."
     )
     text = await asyncio.wait_for(
-        llm_proxy._llm_call(prompt, max_tokens=700, web_search=True),
+        llm._llm_call(prompt, max_tokens=700, web_search=True),
         timeout=WEB_TIMEOUT_S,
     )
     if not text:
@@ -493,7 +493,7 @@ async def synthesize(
         "a signal. If little fits, say so in one line rather than padding."
     )
     try:
-        draft = await llm_proxy._llm_call(prompt, max_tokens=1500)
+        draft = await llm._llm_call(prompt, max_tokens=1500)
     except Exception as exc:
         logger.warning("rundown: synthesis failed: %s", describe(exc))
         return None
@@ -545,7 +545,7 @@ async def check_capabilities(projects: list[dict], draft: str) -> str:
         "Reply with the numbers only, comma-separated, or NONE."
     )
     try:
-        reply = await llm_proxy._llm_call(prompt, max_tokens=50)
+        reply = await llm._llm_call(prompt, max_tokens=50)
     except Exception as exc:
         logger.warning("rundown: capability check failed: %s", describe(exc))
         return draft

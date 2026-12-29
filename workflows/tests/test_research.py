@@ -455,7 +455,7 @@ class TestTrizChannel:
                 "2. From cell biology: ATP throttle.\n"
             )
 
-        monkeypatch.setattr("llm_proxy._llm_call", fake_llm)
+        monkeypatch.setattr("llm._llm_call", fake_llm)
         results = await _fetch_triz("rate limiting LLM API calls")
         assert len(results) >= 1
         first = results[0]
@@ -468,7 +468,7 @@ class TestTrizChannel:
         async def fake_llm(prompt, max_tokens=100, web_search=False):
             return None
 
-        monkeypatch.setattr("llm_proxy._llm_call", fake_llm)
+        monkeypatch.setattr("llm._llm_call", fake_llm)
         # No reply is a tier failure, not "no analogies" (#26).
         with pytest.raises(UpstreamError):
             await _fetch_triz("anything")

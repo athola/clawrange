@@ -95,7 +95,7 @@ def test_prod_overlay_keeps_the_homelab_mount():
 
 
 def test_the_paid_balance_floor_reaches_workflows_and_is_never_empty():
-    # llm_proxy parses it at import, so an empty value would crash boot.
+    # llm.py parses it at import, so an empty value would crash boot.
     env = _compose_env()
     assert env["OPENROUTER_BALANCE_FLOOR"] == "${OPENROUTER_BALANCE_FLOOR:-10.0}"
     assert "OPENROUTER_BALANCE_FLOOR=" in (ROOT / ".env.example").read_text()

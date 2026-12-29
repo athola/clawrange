@@ -10,26 +10,28 @@ import httpx
 import pytest
 from fastapi.responses import JSONResponse
 
+import auth
 import heartbeat
+import llm
 import llm_proxy
+import provider_errors
+import reply_filters
 from tests.helpers import ok_reply
 
 FREE, SUB = "openrouter-free", "claude-sub"
 BODY = {"messages": [{"role": "user", "content": "hi"}]}
 GOOD = {"Authorization": "Bearer t"}
-REAL_CHECK = llm_proxy._check_openrouter_balance  # the fixture below fakes it
+REAL_CHECK = llm._check_openrouter_balance  # the fixture below fakes it
 
 
 @pytest.fixture(autouse=True)
 def _keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     monkeypatch.setenv("CLAUDE_BRIDGE_TOKEN", "k")
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", "t")
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", "t")
     # monkeypatch, not patch_balance: a test puts REAL_CHECK back with it, and
     # undoing two kinds of patch in the wrong order left the fake in place.
-    monkeypatch.setattr(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
-    )
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=50.0))
 
 
 def _user(text: str) -> list[dict]:
@@ -50,20 +52,20 @@ def _provider(monkeypatch, answers: dict):
         answer = answers[provider]
         return await answer() if callable(answer) else answer
 
-    monkeypatch.setattr(llm_proxy, "_call_provider", fake)
+    monkeypatch.setattr(llm, "_call_provider", fake)
     return calls
 
 
 def _trip(tier: str) -> None:
     """An open breaker whose cooldown is over: the next caller may probe."""
-    llm_proxy._circuit_state[tier] = {
-        "failures": llm_proxy.CIRCUIT_FAILURE_THRESHOLD,
-        "last_failure": time.monotonic() - llm_proxy.CIRCUIT_COOLDOWN_SECONDS - 1,
+    llm._circuit_state[tier] = {
+        "failures": llm.CIRCUIT_FAILURE_THRESHOLD,
+        "last_failure": time.monotonic() - llm.CIRCUIT_COOLDOWN_SECONDS - 1,
     }
 
 
 def _probe_free(tier: str) -> bool:
-    return "probe_at" not in llm_proxy._circuit_state.get(tier, {})
+    return "probe_at" not in llm._circuit_state.get(tier, {})
 
 
 # ─── !paid inside OpenClaw's metadata ────────────────────────────────
@@ -174,7 +176,7 @@ async def test_a_background_probe_that_proves_nothing_is_given_back(monkeypatch)
     busy = httpx.Response(503, json={"error": {"message": "x", "code": "busy"}})
     _provider(monkeypatch, {"claude-sub": busy, "openrouter": ok_reply("free")})
     _trip(SUB)
-    assert await llm_proxy._llm_call("q") == "free"
+    assert await llm._llm_call("q") == "free"
     assert _probe_free(SUB)
 
 
@@ -182,9 +184,9 @@ async def test_a_background_probe_that_proves_nothing_is_given_back(monkeypatch)
 async def test_a_background_call_out_of_time_claims_no_probe(monkeypatch):
     calls = _provider(monkeypatch, {"claude-sub": ok_reply(), "openrouter": ok_reply()})
     _trip(SUB)
-    monkeypatch.setattr(llm_proxy, "LLM_CALL_DEADLINE", -1)
+    monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", -1)
     monkeypatch.setattr(asyncio, "wait_for", lambda coro, timeout: coro)
-    assert await llm_proxy._llm_call("q") is None
+    assert await llm._llm_call("q") is None
     assert calls == [] and _probe_free(SUB)
 
 
@@ -196,7 +198,7 @@ async def test_a_background_probe_that_is_cancelled_is_given_back(monkeypatch):
     _provider(monkeypatch, {"claude-sub": hang})
     _trip(SUB)
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(llm_proxy._llm_call("q"), 0.05)
+        await asyncio.wait_for(llm._llm_call("q"), 0.05)
     assert _probe_free(SUB)
 
 
@@ -210,27 +212,27 @@ def _limited(**headers) -> httpx.Response:
 
 def test_a_reset_in_seconds_counts_from_now():
     resp = _limited(x_ratelimit_reset_requests="60")
-    assert 58 <= llm_proxy._get_reset_seconds(resp) <= 60
-    assert "1970" not in str(llm_proxy._header_reset_at(resp))
+    assert 58 <= provider_errors._get_reset_seconds(resp) <= 60
+    assert "1970" not in str(provider_errors._header_reset_at(resp))
 
 
 @pytest.mark.parametrize("scale", [1, 1000], ids=["seconds", "milliseconds"])
 def test_a_reset_epoch_is_read_in_seconds_or_milliseconds(scale):
     at = datetime.now(UTC) + timedelta(minutes=5)
     resp = _limited(x_ratelimit_reset=str(int(at.timestamp() * scale)))
-    assert 290 <= llm_proxy._get_reset_seconds(resp) <= 300
+    assert 290 <= provider_errors._get_reset_seconds(resp) <= 300
 
 
 @pytest.mark.parametrize("value", ["1e400", "9" * 400, "1e30", "nan", "-5"])
 def test_an_impossible_reset_header_is_ignored(value):
     resp = _limited(x_ratelimit_reset=value)
-    assert llm_proxy._header_reset_at(resp) is None
-    assert llm_proxy._get_reset_info(resp) == ""
+    assert provider_errors._header_reset_at(resp) is None
+    assert provider_errors._get_reset_info(resp) == ""
 
 
 def test_an_impossible_wait_in_an_error_message_is_ignored():
-    assert llm_proxy._message_reset(f"try again in {'9' * 30} hours") is None
-    assert llm_proxy._message_reset("try again in 30 seconds") == (30, "in 30s")
+    assert provider_errors._message_reset(f"try again in {'9' * 30} hours") is None
+    assert provider_errors._message_reset("try again in 30 seconds") == (30, "in 30s")
 
 
 @pytest.mark.asyncio
@@ -282,7 +284,7 @@ def test_a_cut_off_reply_is_not_streamed_as_finished(upstream, sent):
     ],
 )
 def test_prose_about_a_tag_is_kept(text):
-    assert llm_proxy._sanitize_response(text) == text
+    assert reply_filters._sanitize_response(text) == text
 
 
 @pytest.mark.parametrize(
@@ -300,7 +302,7 @@ def test_prose_about_a_tag_is_kept(text):
     ],
 )
 def test_an_invented_tool_call_is_still_cut(call):
-    assert llm_proxy._sanitize_response(f"Checking.\n{call}") == "Checking."
+    assert reply_filters._sanitize_response(f"Checking.\n{call}") == "Checking."
 
 
 @pytest.mark.parametrize(
@@ -317,12 +319,12 @@ def test_an_invented_tool_call_is_still_cut(call):
     ids=["japanese", "japanese with ascii words", "thai", "url", "label and url"],
 )
 def test_text_that_needs_no_spaces_is_not_garbled(text):
-    assert llm_proxy._is_garbled(text) is False
+    assert reply_filters._is_garbled(text) is False
 
 
 def test_run_together_english_with_a_url_is_still_garbled():
     text = "Idon'tseeanyactiveresearchsub-agentsrunningrightnow.Letmecheckthat: "
-    assert llm_proxy._is_garbled(text + "https://example.com/a") is True
+    assert reply_filters._is_garbled(text + "https://example.com/a") is True
 
 
 # ─── Failure reasons of parallel background calls ────────────────────
@@ -334,15 +336,15 @@ async def test_parallel_calls_keep_their_own_failure_reasons(monkeypatch):
         """Fails at once, while the other call is still waiting."""
         await asyncio.sleep(0.01)
         with monkeypatch.context() as m:
-            m.setattr(llm_proxy, "CONFIG", {**llm_proxy.CONFIG, "search": None})
-            assert await llm_proxy._llm_call("q", web_search=True) is None
+            m.setattr(llm, "CONFIG", {**llm.CONFIG, "search": None})
+            assert await llm._llm_call("q", web_search=True) is None
         await asyncio.sleep(0.05)
-        return llm_proxy.describe_last_failure()
+        return llm.describe_last_failure()
 
     async def slow_call() -> str:
-        assert await llm_proxy._llm_call("q") is None
+        assert await llm._llm_call("q") is None
         await asyncio.sleep(0.05)
-        return llm_proxy.describe_last_failure()
+        return llm.describe_last_failure()
 
     async def slow_500():
         await asyncio.sleep(0.02)
@@ -358,13 +360,13 @@ async def test_parallel_calls_keep_their_own_failure_reasons(monkeypatch):
 @pytest.mark.asyncio
 async def test_a_background_call_keeps_a_parallel_site_search_reason(monkeypatch):
     async def site_search() -> str:
-        assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
+        assert await llm.search_citations("q", ["reddit.com"]) is None
         await asyncio.sleep(0.03)
-        return llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER)
+        return llm.tier_failure(llm.SITE_SEARCH_TIER)
 
     async def answered() -> None:
         await asyncio.sleep(0.01)
-        assert await llm_proxy._llm_call("q") == "sub"
+        assert await llm._llm_call("q") == "sub"
 
     _provider(
         monkeypatch,
@@ -465,7 +467,7 @@ def test_the_last_line_of_a_persona_note_is_part_of_the_note(say, monkeypatch):
 
     async def dispatch(args, **_):
         seen.append(args)
-        return llm_proxy._synthetic_response("queued")
+        return llm._synthetic_response("queued")
 
     monkeypatch.setattr(llm_proxy.chat_commands, "_dispatch_persona_command", dispatch)
     assert say("/persona be terser when I ask for\nhelp") == "queued"
@@ -485,7 +487,7 @@ def test_status_below_other_text_still_answers(say, above):
 def clock(monkeypatch):
     """A monotonic clock the test moves: ``clock[0] += seconds``."""
     now = [100_000.0]
-    monkeypatch.setattr(llm_proxy.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(llm.time, "monotonic", lambda: now[0])
     return now
 
 
@@ -494,9 +496,9 @@ def clock(monkeypatch):
     ("headers", "closed_for"),
     [
         ({"retry-after": "1800"}, 1800),
-        ({"retry-after": "14400"}, llm_proxy.RATE_LIMIT_MAX_CLOSED),
-        ({}, llm_proxy.PREFERRED_LIMIT_CLOSED),
-        ({"retry-after": "5"}, llm_proxy.CIRCUIT_COOLDOWN_SECONDS),
+        ({"retry-after": "14400"}, llm.RATE_LIMIT_MAX_CLOSED),
+        ({}, llm.PREFERRED_LIMIT_CLOSED),
+        ({"retry-after": "5"}, llm.CIRCUIT_COOLDOWN_SECONDS),
     ],
     ids=["reset", "capped", "no reset named", "short reset"],
 )
@@ -518,7 +520,7 @@ async def test_a_rate_limited_subscription_is_left_alone_until_its_reset(
         if path == "chat":
             await llm_proxy._handle_non_streaming(dict(BODY))
         else:
-            await llm_proxy._llm_call("q")
+            await llm._llm_call("q")
         return list(calls)
 
     assert await ask() == ["claude-sub", "openrouter"]
@@ -531,10 +533,10 @@ async def test_a_rate_limited_subscription_is_left_alone_until_its_reset(
 @pytest.mark.asyncio
 async def test_a_named_tier_is_tried_while_its_limit_lasts(monkeypatch):
     calls = _provider(monkeypatch, {"claude-sub": ok_reply("sub")})
-    llm_proxy._record_rate_limit(SUB, 3600)
+    llm._record_rate_limit(SUB, 3600)
     assert _text(await llm_proxy._handle_non_streaming(dict(BODY), SUB)) == "sub"
     assert calls == ["claude-sub"]
-    assert not llm_proxy._circuit_open(SUB)  # the answer proves it is back
+    assert not llm._circuit_open(SUB)  # the answer proves it is back
 
 
 @pytest.mark.asyncio
@@ -554,9 +556,9 @@ async def test_waiting_for_a_reset_reopens_only_the_tiers_it_covered(monkeypatch
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
     resets = [(FREE, 5), (SUB, 900), ("other", None)]
     for name, secs in resets:
-        llm_proxy._record_rate_limit(name, secs)
+        llm._record_rate_limit(name, secs)
     await llm_proxy._wait_for_reset(5, resets, None)
-    still = {n for n, _ in resets if llm_proxy._circuit_open(n, probe=False)}
+    still = {n for n, _ in resets if llm._circuit_open(n, probe=False)}
     assert still == {SUB, "other"}
 
 
@@ -569,14 +571,14 @@ async def test_the_outage_report_names_the_latest_cause(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY")
     answers = {"claude-sub": httpx.Response(500, text="boom")}
     _provider(monkeypatch, answers)
-    await llm_proxy._llm_call("q")
+    await llm._llm_call("q")
     answers["claude-sub"] = httpx.Response(429, json={"error": {"message": "limit"}})
     await llm_proxy._handle_non_streaming(dict(BODY))
-    await llm_proxy._llm_call("q")
-    assert llm_proxy.tier_failure(SUB) == "rate-limited (breaker open)"
+    await llm._llm_call("q")
+    assert llm.tier_failure(SUB) == "rate-limited (breaker open)"
     answers["claude-sub"] = ok_reply("back")
     await llm_proxy._handle_non_streaming(dict(BODY), SUB)
-    assert SUB not in llm_proxy._tier_failure_reason
+    assert SUB not in llm._tier_failure_reason
 
 
 @pytest.mark.asyncio
@@ -598,7 +600,7 @@ DEFERRAL = "I'll load the config, then read the log carefully."
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forced", [None, "openrouter-paid"])
 async def test_a_deferral_is_returned_when_no_tier_does_better(monkeypatch, forced):
-    assert llm_proxy._is_non_answer(DEFERRAL)
+    assert reply_filters._is_non_answer(DEFERRAL)
     _provider(
         monkeypatch,
         {
@@ -608,7 +610,7 @@ async def test_a_deferral_is_returned_when_no_tier_does_better(monkeypatch, forc
     )
     reply = _text(await llm_proxy._handle_non_streaming(dict(BODY), forced))
     assert reply == (DEFERRAL + " Hold on." if forced else DEFERRAL)
-    assert llm_proxy._last_tier_used == (forced or SUB)
+    assert llm._last_tier_used == (forced or SUB)
 
 
 @pytest.mark.asyncio
@@ -642,12 +644,12 @@ SHA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 
 @pytest.mark.parametrize("text", [SHA, f"`{SHA}`", f"SHA-256: {SHA}", f"{SHA}\n{SHA}"])
 def test_a_hash_is_not_garbled(text):
-    assert llm_proxy._is_garbled(text) is False
+    assert reply_filters._is_garbled(text) is False
 
 
 def test_run_together_words_with_a_number_are_still_garbled():
     text = "Therouterhasbeenupfor3daysandtherearenofailuresinthelogtoday"
-    assert llm_proxy._is_garbled(text) is True
+    assert reply_filters._is_garbled(text) is True
 
 
 # ─── A credits lookup that keeps failing ─────────────────────────────
@@ -674,18 +676,18 @@ async def test_a_balance_nobody_could_read_for_an_hour_is_unknown(monkeypatch, c
                 return httpx.Response(200, json={"data": data})
             return httpx.Response(500)
 
-    monkeypatch.setattr(llm_proxy, "_check_openrouter_balance", REAL_CHECK)
-    monkeypatch.setattr(llm_proxy.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm, "_check_openrouter_balance", REAL_CHECK)
+    monkeypatch.setattr(llm.httpx, "AsyncClient", Client)
     paid = "openrouter-paid"
 
-    assert await llm_proxy.search_allowed()
+    assert await llm.search_allowed()
     good[0] = False
     clock[0] += 1800
-    assert await llm_proxy._check_openrouter_balance() == 40.0  # a short outage
+    assert await llm._check_openrouter_balance() == 40.0  # a short outage
     clock[0] += 1801
-    assert await llm_proxy._check_openrouter_balance() is None
-    assert await llm_proxy._check_openrouter_balance() is None  # in the backoff too
-    assert not await llm_proxy.search_allowed()
+    assert await llm._check_openrouter_balance() is None
+    assert await llm._check_openrouter_balance() is None  # in the backoff too
+    assert not await llm.search_allowed()
     available, why = await llm_proxy._available_tiers(paid)
     assert available == []
     assert "$40.00 (60 min old; lookup failing: HTTP 500)" in why[paid]
@@ -693,13 +695,11 @@ async def test_a_balance_nobody_could_read_for_an_hour_is_unknown(monkeypatch, c
     available, _ = await llm_proxy._available_tiers(None)
     assert {t["name"] for t in available} == {FREE, SUB}
 
-    heartbeat._balance_unknown_for(await llm_proxy._check_openrouter_balance())
+    heartbeat._balance_unknown_for(await llm._check_openrouter_balance())
     clock[0] += heartbeat.BALANCE_UNKNOWN_ALERT_SECS
-    unknown = heartbeat._balance_unknown_for(
-        await llm_proxy._check_openrouter_balance()
-    )
+    unknown = heartbeat._balance_unknown_for(await llm._check_openrouter_balance())
     assert unknown >= heartbeat.BALANCE_UNKNOWN_ALERT_SECS
 
     good[0] = True
     clock[0] += 61
-    assert await llm_proxy.search_allowed()
+    assert await llm.search_allowed()

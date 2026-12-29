@@ -17,14 +17,14 @@ from apscheduler.events import EVENT_JOB_ERROR, JobExecutionEvent
 import digest
 import generators
 import heartbeat
-import llm_proxy
+import llm
 import scheduler as sch
 import telegram
 from reddit_search import SearchHealth
 from tenant_profile import Profile
 from tests.helpers import patch_balance
 
-FLOOR = llm_proxy.OPENROUTER_BALANCE_FLOOR
+FLOOR = llm.OPENROUTER_BALANCE_FLOOR
 
 
 # ─── #21.g: a crashed schedule leaves a digest line ─────────────────
@@ -80,7 +80,7 @@ def test_unknown_balance_alert_says_paid_and_search_are_held():
 def test_balance_at_or_below_floor_is_not_reported_as_active(monkeypatch):
     """Above $0 but at or below the floor, paid and search are denied: the
     closing note must say so, not 'openrouter active'."""
-    monkeypatch.setattr(llm_proxy, "OPENROUTER_BALANCE_FLOOR", 10.0)
+    monkeypatch.setattr(llm, "OPENROUTER_BALANCE_FLOOR", 10.0)
     for remaining in (4.0, 10.0):
         text = heartbeat._status_alert_result("Low balance alert: x", remaining)
         assert "openrouter active" not in text
@@ -95,24 +95,24 @@ def test_balance_at_or_below_floor_is_not_reported_as_active(monkeypatch):
 @pytest.fixture()
 def keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-    monkeypatch.setattr(llm_proxy, "_balance_status", {"ok_at": None, "error": None})
+    monkeypatch.setattr(llm, "_balance_status", {"ok_at": None, "error": None})
 
 
 class TestSearchAllowed:
     @pytest.mark.parametrize("balance", [None, 3.0, FLOOR])
     def test_denied_when_unknown_or_at_floor(self, keys, balance):
         with patch_balance(balance):
-            assert asyncio.run(llm_proxy.search_allowed()) is False
+            assert asyncio.run(llm.search_allowed()) is False
 
     def test_allowed_above_floor(self, keys):
         with patch_balance(FLOOR + 40):
-            assert asyncio.run(llm_proxy.search_allowed()) is True
+            assert asyncio.run(llm.search_allowed()) is True
 
     def test_missing_key_is_not_a_floor_denial(self, monkeypatch):
         # No key: the search fails as an outage, not as the floor.
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         with patch_balance(None):
-            assert asyncio.run(llm_proxy.search_allowed()) is True
+            assert asyncio.run(llm.search_allowed()) is True
 
 
 WEB_TASK = "Scan reddit for MSP pain points"
@@ -123,8 +123,8 @@ class TestSearchDeniedFallback:
         call = AsyncMock(side_effect=replies)
         build = AsyncMock(return_value="P")
         with (
-            patch.object(llm_proxy, "search_allowed", AsyncMock(return_value=allowed)),
-            patch.object(llm_proxy, "_llm_call", call),
+            patch.object(llm, "search_allowed", AsyncMock(return_value=allowed)),
+            patch.object(llm, "_llm_call", call),
             patch.object(heartbeat, "_build_work_prompt", build),
         ):
             try:

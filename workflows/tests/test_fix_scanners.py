@@ -220,7 +220,7 @@ class TestPersonaReflect:
     async def test_defaults_to_the_active_profile(self, monkeypatch, brain_db):
         monkeypatch.setenv("CLAWRANGE_PROFILE", "marketing")
         monkeypatch.setattr(
-            "llm_proxy._llm_call", AsyncMock(return_value="Lead with the answer.")
+            "llm._llm_call", AsyncMock(return_value="Lead with the answer.")
         )
         await generators.persona_reflect_generator(brain_db)
         assert len(brain_db.list_learnings(profile="marketing")) == 1
@@ -229,7 +229,7 @@ class TestPersonaReflect:
     @pytest.mark.asyncio
     async def test_multi_line_reply_proposes_first_line(self, monkeypatch, brain_db):
         reply = "\n  Lead with the answer.\nThis keeps Telegram replies short.\n"
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=reply))
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=reply))
         await generators.persona_reflect_generator(brain_db, profile_name="cos")
         rows = brain_db.list_learnings(profile="cos")
         assert [r["content"] for r in rows] == ["Lead with the answer."]
@@ -237,7 +237,7 @@ class TestPersonaReflect:
     @pytest.mark.asyncio
     async def test_none_on_first_line_queues_nothing(self, monkeypatch, brain_db):
         reply = "None.\nNothing stood out this week."
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=reply))
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=reply))
         await generators.persona_reflect_generator(brain_db, profile_name="cos")
         assert brain_db.list_learnings(profile="cos") == []
 
@@ -247,7 +247,7 @@ class TestPersonaReflect:
     ):
 
         too_long = "x" * (persona_learning.CONTENT_MAX + 1)
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=too_long))
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=too_long))
         await generators.persona_reflect_generator(brain_db, profile_name="cos")
         assert brain_db.list_learnings(profile="cos") == []
 
@@ -578,7 +578,7 @@ class TestResearchChannelsRaise:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fetcher", ["_fetch_web", "_fetch_triz"])
     async def test_llm_channels_raise_when_the_tier_fails(self, monkeypatch, fetcher):
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=None))
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=None))
         with pytest.raises(UpstreamError):
             await getattr(research, fetcher)("x")
 

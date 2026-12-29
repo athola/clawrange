@@ -167,7 +167,7 @@ def test_the_app_starts_when_seeding_fails_and_says_so(app, monkeypatch):
 def test_the_paid_hint_works_in_telegram(client, monkeypatch):
     """OpenClaw swallows a message that starts with an exclamation mark."""
     monkeypatch.setattr(app_module, "notify", AsyncMock(return_value=True))
-    monkeypatch.setattr(app_module.llm_proxy, "_check_openrouter_balance", AsyncMock())
+    monkeypatch.setattr(app_module.llm, "_check_openrouter_balance", AsyncMock())
     text = client.post("/tier/notify").json()["message"]
     assert "add !paid at the end of a message" in text
     assert "send !" not in text

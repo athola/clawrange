@@ -8,7 +8,7 @@ import pytest
 
 import digest
 import heartbeat
-import llm_proxy
+import llm
 import research
 from tests.helpers import beat
 
@@ -16,9 +16,7 @@ from tests.helpers import beat
 @pytest.fixture()
 def quiet(monkeypatch, tmp_path):
     """A heartbeat with a known balance and no digest due."""
-    monkeypatch.setattr(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
-    )
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=50.0))
     monkeypatch.setattr("telegram.notify", AsyncMock(return_value=True))
     monkeypatch.setattr(heartbeat, "_llm_retry_counts", {})
     monkeypatch.setenv("HEARTBEAT_DIGEST_STATE", str(tmp_path / "digest.json"))
@@ -35,9 +33,9 @@ def quiet(monkeypatch, tmp_path):
 def test_scan_report_task_starts_no_search(monkeypatch, brain_db):
     """The scan already ran: closing its task must not pay for another one."""
     orchestrate = AsyncMock(return_value={"findings": []})
-    llm = AsyncMock(return_value="made up")
+    model = AsyncMock(return_value="made up")
     monkeypatch.setattr(research, "orchestrate_research", orchestrate)
-    monkeypatch.setattr(llm_proxy, "_llm_call", llm)
+    monkeypatch.setattr(llm, "_llm_call", model)
     task = brain_db.create_task(
         "Reddit scan: 'mcp' found 3 posts across ['ClaudeAI']", 3, "scan"
     )
@@ -45,7 +43,7 @@ def test_scan_report_task_starts_no_search(monkeypatch, brain_db):
     beat(brain_db=brain_db)
 
     orchestrate.assert_not_awaited()
-    llm.assert_not_awaited()
+    model.assert_not_awaited()
     done = brain_db.get_task(task["id"])
     assert done["status"] == "completed"
     assert "found 3 posts" in digest._digest_state["lines"][0]

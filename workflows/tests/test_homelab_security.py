@@ -9,7 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-import llm_proxy
+import auth
 import telegram
 from app import create_app, init_profile
 from homelab import findings, security, security_service, service, sources
@@ -247,7 +247,7 @@ def test_overrides_reach_the_watch(brain_db):
 
 @pytest.fixture()
 def api(brain_db, monkeypatch, tmp_path):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     security_service.reset()
 
     async def fake_observe(cfg, now, **kw):

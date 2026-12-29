@@ -2,8 +2,8 @@
 
 Covers /tier, !help, !task, !persona (alias !learn), /sched, /scan,
 /projects, !home, !net and /ledger. Each returns a synthetic response and
-never reaches a provider. Shared helpers and state are read from `llm_proxy`
-at call time, so this module never touches `llm_proxy` at import time.
+never reaches a provider. Shared helpers and state are read from `llm` at
+call time. Never import `llm_proxy` here: it sits on top of this module.
 
 The dispatchers llm_proxy calls (`_dispatch_task_command`,
 `_dispatch_marketing_command`, `_dispatch_persona_command`,
@@ -25,7 +25,8 @@ from fastapi.responses import JSONResponse
 
 import github_search
 import heartbeat
-import llm_proxy
+import llm
+import persona_api
 import persona_learning
 import reddit_search
 import research_router
@@ -47,25 +48,25 @@ logger = logging.getLogger("clawrange.chat_commands")
 
 def _reply(text: str) -> JSONResponse:
     """The one place a chat command's text becomes a response."""
-    return llm_proxy._synthetic_response(text)
+    return llm._synthetic_response(text)
 
 
 async def _handle_tier_command() -> JSONResponse:
     """Return current tier status, balance, and circuit breaker state."""
     lines = ["Tier Status\n"]
-    for t in llm_proxy.tier_snapshot():
+    for t in llm.tier_snapshot():
         lines.append(f"  [{t['status']}] {t['name']} — {t['description']}")
 
     # Refresh the cache (rate-limited inside), then display what is known.
-    await llm_proxy._check_openrouter_balance()
+    await llm._check_openrouter_balance()
     lines.append("")
     lines.append(
-        f"OpenRouter balance: {llm_proxy.describe_balance()} "
-        f"(floor: ${llm_proxy.OPENROUTER_BALANCE_FLOOR:.2f})"
+        f"OpenRouter balance: {llm.describe_balance()} "
+        f"(floor: ${llm.OPENROUTER_BALANCE_FLOOR:.2f})"
     )
 
-    if llm_proxy._last_tier_used:
-        lines.append(f"Last used: {llm_proxy._last_tier_used}")
+    if llm._last_tier_used:
+        lines.append(f"Last used: {llm._last_tier_used}")
     else:
         lines.append("Last used: none yet")
 
@@ -502,7 +503,7 @@ async def _scan_web(args: str) -> str:
     if not args:
         return "Usage: /scan web <prompt>"
     try:
-        result = await llm_proxy._llm_call(args, max_tokens=1000, web_search=True)
+        result = await llm._llm_call(args, max_tokens=1000, web_search=True)
     except UpstreamError as exc:
         return f"Web search unavailable: {exc}"
     # None means every search tier failed, not "nothing found".
@@ -842,11 +843,6 @@ async def _handle_persona_command(
 ) -> JSONResponse:
     """``profile_provider`` is the one the /persona routes use: it returns
     the active profile or raises HTTPException when none is loadable."""
-    # Function-local: persona_api does `from generators import ...`, and
-    # generators imports llm_proxy, which imports this module, so a
-    # module-level import fails when generators is imported first.
-    import persona_api
-
     args = args.strip()
     if not args:
         return _reply("Usage: /persona <feedback> | /persona reflect")
