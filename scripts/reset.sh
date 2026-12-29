@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Wipe all data and start fresh.
-# WARNING: This removes the DeerFlow clone and output and prunes project
-# containers. The brain database (data/brain/) is left in place.
+# Remove the containers, the DeerFlow clone and its output, to rebuild them.
+# Everything under data/ (the brain included) is left in place.
 # Usage: ./scripts/reset.sh [--force|-f]
 set -euo pipefail
 cd "$(dirname "$0")/.."

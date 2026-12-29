@@ -1,5 +1,5 @@
 # AI MSP Testbed — Full Stack
-# OpenClaw (AI gateway) + Workflows (webhook/CRM service) + DeerFlow (research agent)
+# OpenClaw (AI gateway) + Workflows (brain, queue, LLM proxy) + DeerFlow (research agent)
 #
 # DeerFlow NOTE: DeerFlow is a multi-service app (frontend + backend + langgraph + nginx).
 # It runs via its own docker-compose in ./deer-flow/docker/.
@@ -129,8 +129,8 @@ services:
     networks:
       - msp-network
 
-  # ─── Workflows: Webhook + CRM Service ─────────────────────────────
-  # Handles webhooks, lead lookups, morning briefings.
+  # ─── Workflows: the FastAPI service ───────────────────────────────
+  # Brain database, task queue, LLM proxy, scheduler, research, connectors.
   # API at http://localhost:5678
   #
   # SANDBOX: read-only root filesystem. Host mounts: the source tree (dev

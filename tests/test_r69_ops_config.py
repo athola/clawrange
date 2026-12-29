@@ -31,6 +31,7 @@ def make(tmp_path):
     ):
         path.write_text(body)
         path.chmod(0o755)
+    shutil.copy(ROOT / "scripts" / "check_env.sh", work / "scripts" / "check_env.sh")
 
     def run(*args: str, **env: str):
         proc = subprocess.run(
@@ -103,6 +104,27 @@ def test_make_profile_still_renders_and_sets_env(make):
     assert run("persona-export")[0].returncode != 0  # no PROFILE: usage
 
 
+@pytest.mark.parametrize(
+    "target", ["persona", "profile", "persona-export", "tome-bridge", "claude-bridge"]
+)
+def test_make_stops_on_an_env_value_the_shell_would_cut(make, target):
+    """`make persona` used to render without the name and exit 0."""
+    run, work = make
+    env = "PROXY_AUTH_TOKEN=t\nCLAUDE_BRIDGE_TOKEN=t\nOPERATOR_NAME=Jane Doe\n"
+    (work / ".env").write_text(env)
+    proc, argv = run(target, "PROFILE=starter")
+    assert proc.returncode != 0 and argv == ""
+    assert "line 3: OPERATOR_NAME" in proc.stderr and "Doe" not in proc.stderr
+    assert (work / ".env").read_text() == env
+
+
+def test_env_example_quotes_the_values_that_hold_words():
+    text = (ROOT / ".env.example").read_text()
+    for name in ("OPERATOR_NAME", "OPERATOR_ORG", "OPERATOR_LOCATION"):
+        assert f'\n{name}=""\n' in text
+    assert '\nHOMELAB_CURRENT_SETUP=""\n' in text
+
+
 def test_make_persona_demo_takes_a_profile_or_the_default(make):
     run, _ = make
     assert "[chief-of-staff]" in run("persona-demo")[1]
@@ -120,9 +142,28 @@ def test_setup_creates_a_private_env_file(make):
         os.umask(old)
     assert proc.returncode == 0, proc.stderr
     assert (work / ".env").stat().st_mode & 0o777 == 0o600
-    assert re.search(
-        r"^OPENCLAW_GATEWAY_TOKEN=\w{30,}$", (work / ".env").read_text(), re.M
-    )
+    text = (work / ".env").read_text()
+    names = ("OPENCLAW_GATEWAY_TOKEN", "PROXY_AUTH_TOKEN")
+    tokens = [re.search(rf"^{n}=(\w{{30,}})$", text, re.M) for n in names]
+    assert all(tokens) and len({t[1] for t in tokens if t}) == 2
+    # Nothing but the two tokens differs from the template.
+    for token in tokens:
+        assert token
+        text = text.replace(token[1], "")
+    assert text == (ROOT / ".env.example").read_text()
+
+
+def test_setup_never_touches_a_token_that_is_set(make):
+    run, work = make
+    (work / ".env.example").write_text("PROXY_AUTH_TOKEN=\n")
+    (work / ".env").write_text("PROXY_AUTH_TOKEN=mine\n")
+    os.utime(work / ".env", (1, 1))  # older than the template
+    assert run(".env")[0].returncode == 0
+    assert (work / ".env").read_text() == "PROXY_AUTH_TOKEN=mine\n"
+    (work / ".env").rename(work / "old.env")
+    (work / ".env.example").write_text("PROXY_AUTH_TOKEN=theirs\n")
+    assert run(".env")[0].returncode == 0
+    assert (work / ".env").read_text() == "PROXY_AUTH_TOKEN=theirs\n"
 
 
 @pytest.mark.parametrize(
@@ -136,6 +177,24 @@ def test_env_check_reports_a_missing_gateway_token(make, value, word):
     )
     proc, _ = run("env-check")
     assert f"{word}: OPENCLAW_GATEWAY_TOKEN" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("line", "word"),
+    [
+        ("", "WARN"),
+        ("PROXY_AUTH_TOKEN=\n", "WARN"),
+        ('PROXY_AUTH_TOKEN=""\n', "WARN"),
+        ("PROXY_AUTH_TOKEN=generate-a-token-here\n", "WARN"),
+        ("PROXY_AUTH_TOKEN='a-real-one'\n", "OK"),
+    ],
+)
+def test_env_check_reports_the_token_make_start_requires(make, line, word):
+    run, work = make
+    (work / ".env").write_text(f"OPENROUTER_API_KEY=x\n{line}")
+    proc, _ = run("env-check")
+    assert f"{word}: PROXY_AUTH_TOKEN" in proc.stdout
+    assert "a-real-one" not in proc.stdout + proc.stderr
 
 
 # ─── Pre-commit hooks ─────────────────────────────────────────────

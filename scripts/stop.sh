@@ -28,7 +28,11 @@ FAILED=false
 compose_down() {
   # The Claude connector runs from its own overlay file, so a plain
   # `docker compose down` would leave it running on the network it removes.
-  docker rm -f msp-connector >/dev/null 2>&1 || true
+  if docker inspect msp-connector >/dev/null 2>&1 \
+    && docker rm -f msp-connector >/dev/null 2>&1; then
+    echo "Removed the Claude connector too. Starting the stack does not bring it"
+    echo "  back: run 'make connector-start' after that."
+  fi
   if [ "$REMOVE_ALL" = true ]; then
     docker compose down -v --remove-orphans || FAILED=true
   else

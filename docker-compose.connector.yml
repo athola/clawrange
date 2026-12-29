@@ -11,6 +11,8 @@ services:
   connector:
     build: ./connector
     container_name: msp-connector
+    # The owner of data/connector, which `make connector-start` looks up.
+    user: "${CONNECTOR_USER:-1000:1000}"
     read_only: true
     security_opt:
       - no-new-privileges:true

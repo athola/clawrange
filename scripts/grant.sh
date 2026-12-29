@@ -61,17 +61,19 @@ secret_reason() {  # $1 = resolved path relative to $HOME
     */.ssh/* | */.gnupg/* | */.aws/* | */.azure/* | */.kube/* | */.docker/* \
       | */.claude/* | */.config/gh/* | */.password-store/* | */.local/share/keyrings/* \
       | */.config/gcloud/* | */.config/rclone/* | */.config/op/* | */.terraform.d/* \
+      | */.openclaw/* | */.git/* | */.m2/* | */.config/doctl/* | */.config/hub/* \
+      | */.local/share/kwalletd/* | */.electrum/* | */.bitcoin/* \
       | */.codex/* | */.gemini/* | */.mozilla/* | */.config/google-chrome/* | */.config/chromium/* \
       | /clawrange/data/* | /clawrange/config/*)
       echo "it is under a credential or bot-state directory"; return ;;
   esac
   case "$base" in
-    .env | .env.* | *.env | .envrc | *.pem | *.key | *.p8 | *.p12 | *.pfx | *.jks | *.keystore \
+    .env* | *.env | *.env.* | *.env~ | *.pem | *.key | *.p8 | *.p12 | *.pfx | *.jks | *.keystore \
       | *.kdbx | *.ppk | *.ovpn | *.gpg | *.asc | id_rsa* | id_dsa* | id_ecdsa* \
       | id_ed25519* | .netrc | _netrc | .pgpass | .my.cnf | .npmrc | .pypirc \
       | .git-credentials | known_hosts | rclone.conf | *_history \
       | .claude.json* | auth.json | .s3cfg | .boto | .dockercfg | *kubeconfig* \
-      | .authinfo | *.tfstate | *.tfstate.* | *.tfvars)
+      | .authinfo | wallet.dat | *.wallet | *.tfstate | *.tfstate.* | *.tfvars)
       echo "its name marks it as a secret"; return ;;
   esac
   case "$lower" in
@@ -102,7 +104,8 @@ reindex() {
     local m
     for m in "$META"/*; do
       [ -f "$m" ] || continue
-      printf '| %s | %s | %s |\n' "${m##*/}" "$(sed -n 1p "$m")" "$(sed -n 2p "$m")"
+      # A | in the path would start another column.
+      printf '| %s | %s | %s |\n' "${m##*/}" "$(sed -n '1s/|/\\|/g;1p' "$m")" "$(sed -n 2p "$m")"
     done
   } >"$GRANTS_DIR/INDEX.md.tmp"
   mv "$GRANTS_DIR/INDEX.md.tmp" "$GRANTS_DIR/INDEX.md"
@@ -111,9 +114,13 @@ reindex() {
 cmd_grant() {
   local src="${1:-}"
   [ -n "$src" ] || die "usage: grant <path>"
+  # The record and the index hold one path per line, and the bot reads both.
+  local plain="has a line break or another control character in its path; rename it first"
+  case "$src" in *[[:cntrl:]]*) die "the file $plain" ;; esac
   [ -e "$src" ] || die "$src does not exist"
   local real home rel name why
   real="$(resolve "$src")" || die "cannot resolve $src"
+  case "$real" in *[[:cntrl:]]*) die "the file $plain" ;; esac
   home="$(cd -P -- "$HOME" && pwd -P)"
   [ -f "$real" ] || die "$src is not a regular file (grant files one at a time)"
   case "$real" in
