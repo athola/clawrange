@@ -100,6 +100,13 @@ def test_page_and_its_chunks_are_saved_together(db):
 def test_schedule_id_wins_over_another_schedules_name(db):
     db.upsert_schedule("aaa", "zzz", "custom_scan", "0 9 * * *")
     db.upsert_schedule("zzz", "other", "custom_scan", "0 9 * * *")
+    # SQLite happens to try the id's index first. Without the indexes the rows
+    # come in insertion order, so only the query itself can put the id first.
+    db._conn.executescript("""
+        CREATE TABLE plain AS SELECT * FROM schedules;
+        DROP TABLE schedules;
+        ALTER TABLE plain RENAME TO schedules;
+    """)
     assert db.get_schedule("zzz")["id"] == "zzz"
     assert db.get_schedule("other")["id"] == "zzz"
 

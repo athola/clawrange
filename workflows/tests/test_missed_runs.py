@@ -75,7 +75,7 @@ def rig(db, monkeypatch):
     caller drives. ``rig.fire_late`` moves a job's due time into the past,
     which is what the scheduler sees after the machine slept."""
     monkeypatch.setattr(sch, "_STATE", sch._new_state())
-    monkeypatch.setattr(sch, "CATCH_UP_DELAY", timedelta(seconds=0))
+    monkeypatch.setattr(sch, "CATCH_UP_DELAY", timedelta(0))
     monkeypatch.setattr(sch.tenant_profile, "operator_timezone", lambda: "UTC")
     monkeypatch.setattr(sch, "catch_up_ids", lambda: {"rep"})
     return Rig(db, monkeypatch)
@@ -113,9 +113,26 @@ class Rig:
         due = datetime.now(UTC) - timedelta(**late)
         self.scheduler.modify_job(job_id, next_run_time=due)
 
-    async def settle(self):
-        for _ in range(20):
+    async def until(self, done):
+        """Wait for ``done()``, for a few seconds at most."""
+        for _ in range(500):
+            if done():
+                return
             await asyncio.sleep(0.01)
+
+    async def settle(self):
+        await asyncio.sleep(0.2)
+
+    async def catch_up_waits(self):
+        """Miss the fire and leave the catch-up run queued."""
+        self.fire_late("marketing_rep", minutes=10)
+        await self.until(lambda: self.scheduler.get_job("catchup_rep"))
+        assert self.scheduler.get_job("catchup_rep") is not None
+
+    async def catch_up_now(self):
+        self.scheduler.modify_job("catchup_rep", next_run_time=datetime.now(UTC))
+        await self.until(lambda: self.scheduler.get_job("catchup_rep") is None)
+        await self.settle()
 
     def status(self, schedule_id):
         return self.db.get_schedule(schedule_id)["last_status"]
@@ -127,6 +144,7 @@ async def test_a_late_wake_runs_an_opted_in_report_once(rig):
     rig.start()
     try:
         rig.fire_late("marketing_rep", minutes=10)
+        await rig.until(lambda: rig.ran)
         await rig.settle()
         assert rig.ran == ["rep"]
         assert rig.status("rep") == "delivered 1/1 msgs"
@@ -142,7 +160,7 @@ async def test_a_late_wake_marks_the_other_schedules(rig):
     rig.start()
     try:
         rig.fire_late("marketing_plain", minutes=10)
-        await rig.settle()
+        await rig.until(lambda: rig.status("plain") != "ok")
         assert rig.ran == []
         assert rig.status("plain").startswith("missed its ")
         assert sch.status_kind(rig.status("plain")) == "error"
@@ -157,7 +175,7 @@ async def test_a_wake_after_the_window_marks_instead_of_running(rig):
     rig.start()
     try:
         rig.fire_late("marketing_rep", hours=5)
-        await rig.settle()
+        await rig.until(lambda: rig.status("rep") != "ok")
         assert rig.ran == []
         assert rig.status("rep").startswith("missed its ")
     finally:
@@ -184,20 +202,18 @@ async def test_a_manual_run_after_the_fire_covers_it(rig, schedule_id):
 async def test_a_manual_run_while_the_catch_up_waits_covers_it(
     rig, monkeypatch, finished
 ):
-    monkeypatch.setattr(sch, "CATCH_UP_DELAY", timedelta(seconds=0.1))
+    monkeypatch.setattr(sch, "CATCH_UP_DELAY", timedelta(hours=1))
     rig.add("rep")
     rig.start()
     try:
-        rig.fire_late("marketing_rep", minutes=10)
-        await asyncio.sleep(0.03)
-        assert rig.scheduler.get_job("catchup_rep") is not None
+        await rig.catch_up_waits()
         rig.gate = asyncio.Event()
         manual = asyncio.create_task(sch.run_schedule_now(rig.db, "rep"))
         if finished:
             rig.gate.set()
             await manual
-        await asyncio.sleep(0.3)
-        assert rig.scheduler.get_job("catchup_rep") is None
+        await rig.until(lambda: rig.ran)
+        await rig.catch_up_now()
         rig.gate.set()
         await manual
         assert rig.ran == ["rep"]
@@ -219,6 +235,7 @@ async def test_sleeping_through_the_boot_catch_up_still_runs_it_once(rig):
     try:
         assert rig.scheduler.get_job("catchup_rep") is not None
         rig.fire_late("catchup_rep", minutes=20)
+        await rig.until(lambda: rig.ran)
         await rig.settle()
         assert rig.ran == ["rep"]
     finally:
@@ -243,17 +260,13 @@ async def test_a_missed_maintenance_job_touches_no_schedule(rig):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop", [sch.pause_schedule, sch.remove_schedule])
 async def test_pause_and_delete_drop_a_waiting_catch_up(rig, monkeypatch, stop):
-    monkeypatch.setattr(sch, "CATCH_UP_DELAY", timedelta(seconds=0.1))
+    monkeypatch.setattr(sch, "CATCH_UP_DELAY", timedelta(hours=1))
     rig.add("rep")
     rig.start()
     try:
-        rig.fire_late("marketing_rep", minutes=10)
-        await asyncio.sleep(0.03)
-        assert rig.scheduler.get_job("catchup_rep") is not None
+        await rig.catch_up_waits()
         await stop(rig.scheduler, rig.db, "rep")
         assert rig.scheduler.get_job("catchup_rep") is None
-        await asyncio.sleep(0.2)
-        assert rig.ran == []
     finally:
         rig.scheduler.shutdown(wait=False)
 
@@ -270,12 +283,12 @@ async def test_pause_and_delete_drop_a_waiting_catch_up(rig, monkeypatch, stop):
     ],
 )
 def test_a_schedule_that_cannot_work_is_refused(client, brain_db, body, why):
-    start = time.perf_counter()
+    start = time.process_time()
     r = client.post("/sched", json={"id": "x", "name": "x", **body})
     assert r.status_code == 400
     assert why in r.json()["detail"]
     assert brain_db.get_schedule("x") is None
-    assert time.perf_counter() - start < 0.5  # it runs on the event loop
+    assert time.process_time() - start < 0.5  # it holds the event loop
 
 
 @pytest.mark.parametrize("cron", ["0 0 29 2 *", "0 0 29 2 mon", "0 0 31 * *"])

@@ -153,6 +153,8 @@ def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> lis
 
 MAX_SEARCH_LIMIT = 100
 MAX_GRAPH_NODES = 500  # pages one graph search returns
+MAX_KNN = 4096  # the most neighbours sqlite-vec returns for one query
+PROMOTION_WINDOW_DAYS = 14  # how long subreddit hits count towards promotion
 
 # Chunks the embedding provider refused (per model table), so the backfill
 # stops re-sending them. A rewritten chunk gets a new id and is tried again;
@@ -191,6 +193,9 @@ def _connect(db_path: str) -> tuple[sqlite3.Connection, str | None]:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    # Without this, INSERT OR REPLACE deletes a row without firing its DELETE
+    # trigger, which is what keeps the ledger and paper tables append-only.
+    conn.execute("PRAGMA recursive_triggers=ON")
 
     vec_error: str | None = None
     try:
@@ -458,6 +463,8 @@ class BrainDB:
                 last_searched_at TEXT,
                 is_curated      INTEGER NOT NULL DEFAULT 0,
                 promoted_at     TEXT,
+                window_hits     INTEGER NOT NULL DEFAULT 0,
+                window_start_at TEXT,
                 PRIMARY KEY (subreddit, project_slug)
             );
 
@@ -603,6 +610,26 @@ class BrainDB:
         alert_cols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)")}
         if "caught_up_at" not in alert_cols:
             conn.execute("ALTER TABLE alerts ADD COLUMN caught_up_at TEXT")
+        # A backup from before 14 Nov 2026 can lack the listing's title.
+        deal_cols = {r[1] for r in conn.execute("PRAGMA table_info(deal_observations)")}
+        if "title" not in deal_cols:
+            conn.execute(
+                "ALTER TABLE deal_observations ADD COLUMN title TEXT NOT NULL"
+                " DEFAULT ''"
+            )
+        # The promotion window, apart from the totals the digest shows. It
+        # starts where the old rule counted from: the first hit.
+        sub_cols = {r[1] for r in conn.execute("PRAGMA table_info(subreddit_stats)")}
+        if "window_hits" not in sub_cols:
+            conn.execute(
+                "ALTER TABLE subreddit_stats ADD COLUMN window_hits INTEGER"
+                " NOT NULL DEFAULT 0"
+            )
+            conn.execute("ALTER TABLE subreddit_stats ADD COLUMN window_start_at TEXT")
+            conn.execute(
+                "UPDATE subreddit_stats SET window_hits = hits,"
+                " window_start_at = first_hit_at"
+            )
 
     # ─── Internal helpers ────────────────────────────────────────
 
@@ -792,16 +819,24 @@ class BrainDB:
         return True
 
     def store_embeddings(self, rows: list[tuple[int, list[float]]]) -> int:
-        """Store (chunk_id, vector) pairs in the active table, one commit."""
+        """Store (chunk_id, vector) pairs in the active table, one commit.
+
+        A chunk stored before, or twice in ``rows``, keeps its last vector.
+        """
         if self._vec_table is None or not rows:
             return 0
+        latest = dict(rows)
+        # vec0 ignores OR REPLACE: a repeated id fails the whole batch.
         self._conn.executemany(
-            f"INSERT OR REPLACE INTO {self._vec_table} (chunk_id, vector) "
-            "VALUES (?, ?)",
-            [(cid, struct.pack(f"{len(v)}f", *v)) for cid, v in rows],
+            f"DELETE FROM {self._vec_table} WHERE chunk_id = ?",
+            [(cid,) for cid in latest],
+        )
+        self._conn.executemany(
+            f"INSERT INTO {self._vec_table} (chunk_id, vector) VALUES (?, ?)",
+            [(cid, struct.pack(f"{len(v)}f", *v)) for cid, v in latest.items()],
         )
         self._conn.commit()
-        return len(rows)
+        return len(latest)
 
     def missing_embeddings(self, limit: int = 256) -> list[dict[str, Any]]:
         """Chunks with no vector in the active table (id, content).
@@ -870,6 +905,19 @@ class BrainDB:
             return []
         limit = clamp_limit(limit)
         blob = struct.pack(f"{len(query_vector)}f", *query_vector)
+        # One long page, or vectors whose chunk was rewritten, can take every
+        # place, so ask for more until enough pages came back.
+        k = limit * 2
+        pages = self._nearest_pages(blob, k)
+        if len(pages) < limit:
+            most = min(self.embedding_count(), MAX_KNN)
+            while len(pages) < limit and k < most:
+                k = min(k * 2, most)
+                pages = self._nearest_pages(blob, k)
+        return pages[:limit]
+
+    def _nearest_pages(self, blob: bytes, k: int) -> list[dict[str, Any]]:
+        """The pages of the k nearest vectors, each with its best chunk."""
         rows = self._conn.execute(
             f"""
             SELECT ce.chunk_id, ce.distance,
@@ -882,31 +930,23 @@ class BrainDB:
             AND k = ?
             ORDER BY ce.distance
             """,
-            (blob, limit * 2),  # Fetch more for dedup
+            (blob, k),
         ).fetchall()
 
-        # Deduplicate: best chunk per page
-        seen_slugs: set[str] = set()
-        results: list[dict[str, Any]] = []
+        pages: dict[str, dict[str, Any]] = {}
         for row in rows:
-            slug = row["page_slug"]
-            if slug in seen_slugs:
-                continue
-            seen_slugs.add(slug)
-            results.append(
+            pages.setdefault(
+                row["page_slug"],
                 {
-                    "slug": slug,
+                    "slug": row["page_slug"],
                     "title": row["title"],
                     "page_type": row["page_type"],
                     "snippet": row["content"][:200],
                     "score": 1.0 - row["distance"],  # cosine distance -> similarity
                     "match_type": "vector",
-                }
+                },
             )
-            if len(results) >= limit:
-                break
-
-        return results
+        return list(pages.values())
 
     def has_embeddings(self) -> bool:
         """True when the active model's table holds vectors to search."""
@@ -1099,8 +1139,12 @@ class BrainDB:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def delete_link(self, link_id: int) -> bool:
-        cursor = self._conn.execute("DELETE FROM links WHERE id = ?", (link_id,))
+    def delete_link(self, slug: str, link_id: int) -> bool:
+        """Delete one of this page's links, whichever end the page is."""
+        cursor = self._conn.execute(
+            "DELETE FROM links WHERE id = ? AND (from_slug = ? OR to_slug = ?)",
+            (link_id, slug, slug),
+        )
         self._conn.commit()
         return cursor.rowcount > 0
 
@@ -1823,19 +1867,33 @@ class BrainDB:
         self._conn.commit()
 
     def record_subreddit_hit(self, subreddit: str, project_slug: str) -> None:
-        """Record one relevance hit for a (subreddit, project) pair."""
+        """Record one relevance hit for a (subreddit, project) pair.
+
+        ``hits`` is the total ever, which the digest shows. ``window_hits``
+        counts towards promotion and starts again when its window is over.
+        """
         sub = subreddit.lower().strip()
         now = utcnow_iso()
         self._conn.execute(
             """INSERT INTO subreddit_stats
                  (subreddit, project_slug, hits, impressions,
-                  first_hit_at, last_hit_at)
-               VALUES (?, ?, 1, 0, ?, ?)
+                  first_hit_at, last_hit_at, window_hits, window_start_at)
+               VALUES (:sub, :slug, 1, 0, :now, :now, 1, :now)
                ON CONFLICT(subreddit, project_slug) DO UPDATE SET
                  hits = hits + 1,
-                 first_hit_at = COALESCE(first_hit_at, excluded.first_hit_at),
-                 last_hit_at = excluded.last_hit_at""",
-            (sub, project_slug, now, now),
+                 first_hit_at = COALESCE(first_hit_at, :now),
+                 last_hit_at = :now,
+                 window_hits = IIF(window_start_at >= :cutoff, window_hits + 1, 1),
+                 window_start_at =
+                   IIF(window_start_at >= :cutoff, window_start_at, :now)""",
+            {
+                "sub": sub,
+                "slug": project_slug,
+                "now": now,
+                "cutoff": (
+                    datetime.now(UTC) - timedelta(days=PROMOTION_WINDOW_DAYS)
+                ).isoformat(),
+            },
         )
         self._conn.commit()
 
@@ -1869,22 +1927,20 @@ class BrainDB:
         self,
         project_slug: str,
         min_hits: int = 5,
-        window_days: int = 14,
+        window_days: int = PROMOTION_WINDOW_DAYS,
     ) -> list[dict[str, Any]]:
-        """Non-curated subs with >= min_hits whose first_hit_at falls
-        within window_days of last_hit_at — i.e. sustained recent yield
-        as opposed to a single ancient hit. Returned rows are eligible
-        for auto-promotion into the project's subreddits list."""
+        """Non-curated subs with >= min_hits in one window of window_days:
+        sustained yield, as opposed to a few hits spread over months.
+        Returned rows are eligible for auto-promotion into the project's
+        subreddits list."""
         rows = self._conn.execute(
             """SELECT * FROM subreddit_stats
                WHERE project_slug = ?
                  AND is_curated = 0
                  AND promoted_at IS NULL
-                 AND hits >= ?
-                 AND first_hit_at IS NOT NULL
-                 AND last_hit_at IS NOT NULL
+                 AND window_hits >= ?
                  AND CAST(
-                       (julianday(last_hit_at) - julianday(first_hit_at))
+                       (julianday(last_hit_at) - julianday(window_start_at))
                      AS INTEGER) <= ?
                ORDER BY hits DESC""",
             (project_slug, min_hits, window_days),
