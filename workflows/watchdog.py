@@ -18,7 +18,7 @@ Alert policy: one alert when the stall is first seen, a re-alert every
 HEARTBEAT_WATCH_REALERT_SECS while it continues, one recovery notice
 when heartbeats return. Outside active hours the gate is legitimately
 closed, so a stale stamp is not an outage. Nor is time this process did not
-run (the laptop slept): silence is then counted from the first pass after it.
+run (the machine slept): silence is then counted from the first pass after it.
 """
 
 import json
@@ -41,7 +41,7 @@ REALERT_SECS = float(os.getenv("HEARTBEAT_WATCH_REALERT_SECS", "7200"))
 
 
 PASS_MINUTES = 5
-# Two missed passes: this process was not running either (a suspended laptop,
+# Two missed passes: this process was not running either (a suspended machine,
 # a restart), so nothing can be said about heartbeats in that time.
 PASS_GAP_SECS = 2 * PASS_MINUTES * 60
 

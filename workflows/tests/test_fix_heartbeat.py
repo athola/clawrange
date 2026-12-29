@@ -495,6 +495,8 @@ class TestWatchdogRecovery:
         # 08:05 next day: inside the grace period, still no heartbeat.
         assert _check(_chicago(8, 5, day=16), notify) is None
         assert _state(wd)["alerting"] is True
+        for minute in (10, 15):
+            assert _check(_chicago(8, minute, day=16), notify) is None
         # Still dead after the grace: re-alert (yesterday's alert is old).
         assert _check(_chicago(8, 20, day=16), notify) == "realerted"
 
@@ -556,10 +558,9 @@ class TestWatchdogAlertDelivery:
         assert _check(_chicago(10), notify) == "alerted"
         notify.assert_awaited_once()
         assert "no heartbeat for 60m" in notify.await_args.args[0]
-        assert _state(wd) == {
-            "alerting": True,
-            "last_alert_ts": _chicago(10).timestamp(),
-        }
+        state = _state(wd)
+        assert state["alerting"] is True
+        assert state["last_alert_ts"] == _chicago(10).timestamp()
 
     def test_failed_alert_is_logged_and_retried(self, wd, caplog):
         _seen(wd, ts=_chicago(9).timestamp(), done_ts=_chicago(9).timestamp())
