@@ -120,6 +120,7 @@ class TestGenerators:
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
         monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: False)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
         notify = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify)
 

@@ -14,7 +14,9 @@ INTERNAL = re.compile(r"_(PATH|STATE)$")
 
 def _code_vars() -> set[str]:
     found: set[str] = set()
-    for path in (ROOT / "workflows").glob("*.py"):
+    for path in (ROOT / "workflows").rglob("*.py"):
+        if "tests" in path.parts:
+            continue
         found |= set(re.findall(r"""["'](HEARTBEAT_[A-Z_]+)["']""", path.read_text()))
     return {v for v in found if not INTERNAL.search(v)}
 

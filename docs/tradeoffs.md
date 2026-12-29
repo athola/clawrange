@@ -530,7 +530,7 @@ is not built.
   session and reach the LLM, unlike the pulse's snippets; each is capped
   at 300 characters.
 - **Evidence**: `workflows/reddit_web.py`, `llm_proxy.search_citations`,
-  `generators._collect_web_pulse_candidates`,
+  `generators.pulse._collect_web_pulse_candidates`,
   `workflows/tests/test_reddit_web.py`.
 
 ## TR-028: Reddit without approved credentials is retired
@@ -757,7 +757,7 @@ is not built.
   determined editor.
 - **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
   `workflows/brain_db.py`, `paper_sleeves_generator` and `_paper_lines`
-  in `workflows/generators.py`; tests in
+  in `workflows/generators/money.py`; tests in
   `workflows/tests/test_paper_{store,models,rules,fills,sources,replay,service,generator}.py`
   (the one-pass versus bar-by-bar equivalence test covers AC-6.2).
 
@@ -1185,7 +1185,7 @@ is not built.
   a ccxt exchange adapter: balance reads first, a paper engine, then
   approval-gated orders with trade-only keys. Both wait on a funded
   account and about 4 weeks of review history.
-- **Evidence**: `income_review_generator` in `workflows/generators.py`
+- **Evidence**: `income_review_generator` in `workflows/generators/money.py`
   (registered in `GENERATORS`) and `workflows/tests/test_income_review.py`.
 
 ## TR-013: Persona config and approval-gated meta-learning
@@ -1298,7 +1298,7 @@ is not built.
 - **Negative consequences**: throughput is bounded by the operator's
   attention. Drafts that are not reviewed go stale.
 - **Evidence**: `content_idea` and `comment_draft` in
-  `workflows/generators.py` only call `create_task`. No code path posts to
+  `workflows/generators/` only call `create_task`. No code path posts to
   Reddit, HN, GitHub or X.
 
 ## TR-010: One server-side research orchestrator, called as a tool

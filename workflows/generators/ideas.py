@@ -205,7 +205,10 @@ async def comment_draft_generator(
                 project_slug,
             )
 
-    summary_clause = f" OP context: {post_summary}." if post_summary else ""
+    # Someone else's post, in a task an agent later reads as instructions.
+    post_url = common._task_text(post_url, 500)
+    summary = common._task_text(post_summary, 300)
+    summary_clause = f" OP context: {summary}." if summary else ""
     posture_clause = f" Posture: {posture}" if posture else ""
 
     desc = (

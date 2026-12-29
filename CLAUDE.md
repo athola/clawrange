@@ -104,7 +104,12 @@ Tailscale and Caddy gateway.
     the `clawrange.*` loggers (`clawrange.heartbeat`, `clawrange.digest`)
   - `research_router.py`: routes heartbeat tasks to the marketing scanners
     and the research orchestrator
-  - `scheduler.py`, `generators.py`: APScheduler jobs and generators
+  - `scheduler.py`: APScheduler jobs. `generators/`: what they run, one
+    module per topic; `__init__.py` holds only the `GENERATORS` registry.
+    `common.py` (status rows, delivery wording) and `post_picks.py` (Reddit
+    picks) are shared, called as `common.name`; `pulse.py` owns the hot
+    pulse's throttle and quiet-hours state. Import everything but
+    `GENERATORS` from its topic module
   - `watchdog.py`: heartbeat watchdog — alerts Telegram directly when
     OpenClaw heartbeats stall during active hours. Time it was not running
     itself (the machine slept) is not counted as a stall
@@ -524,8 +529,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - New chat commands go in `workflows/commands/` as a module imported by
   `commands/__init__.py`, plus a `customCommands` entry in `openclaw.json`
   (a test compares the two). Do not add them to `chat_commands.py`.
-- New scheduled generators go in `workflows/generators.py` and must be
-  added to the `GENERATORS` registry.
+- New scheduled generators go in the matching topic module of
+  `workflows/generators/` (or a new one) and must be added to the
+  `GENERATORS` registry in `generators/__init__.py`.
 - New connector kinds go in `workflows/connectors/` and must be registered
   in `connectors/__init__.py` AND mirrored in `tenant_profile.KNOWN_*_KINDS`
   so a profile fails validation at load time, not at first cron fire.

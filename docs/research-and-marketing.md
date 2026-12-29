@@ -263,7 +263,7 @@ workflows service (the default `starter` profile seeds none):
 
 #### `morning_digest`: the 8am rundown
 
-Delivered by `morning_digest_generator` (in `workflows/generators.py`).
+Delivered by `morning_digest_generator` (in `workflows/generators/morning.py`).
 On a fresh boot with the `marketing` profile, `seed_from_profile`
 registers a `0 8 * * *` schedule
 in the operator timezone (`SCHEDULER_TZ`, else the profile's

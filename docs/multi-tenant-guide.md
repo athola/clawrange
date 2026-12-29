@@ -480,8 +480,8 @@ run it. Nothing here places an order: there is no broker key anywhere.
   transforms,sinks}.py` and register it in `connectors/__init__.py`. Mirror
   the kind in `tenant_profile.KNOWN_*_KINDS` so profiles fail fast.
 - **New CRM backend**: implement `CRMAdapter`, register in `get_adapter`.
-- **New generator**: add it to `workflows/generators.py` and the `GENERATORS`
-  registry. Reference it by `kind` in a schedule.
+- **New generator**: add it to a topic module in `workflows/generators/` and to the
+  `GENERATORS` registry in its `__init__.py`. Reference it by `kind` in a schedule.
 - **Browser scraping** (JS-rendered portals): out of scope for the bundled
   sources. Add a `headless` source kind backed by the chrome tooling.
 
