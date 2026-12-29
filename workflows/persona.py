@@ -142,7 +142,9 @@ def render_ops_persona(profile: Profile) -> str | None:
 
 
 def _learned_region(learnings: list, kind: str) -> str:
-    rows = [x for x in learnings if x.get("kind") == kind]
+    # learned.yaml may leave kind out; seed_overlay reads that as persona, so
+    # rendering from the file must too.
+    rows = [x for x in learnings if (x.get("kind") or "persona") == kind]
     if not rows:
         return ""
     lines = ["", "## Learned", ""]
