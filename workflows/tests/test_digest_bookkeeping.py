@@ -1,0 +1,203 @@
+"""What a digest, pulse or CRM run records, and when: only what really
+happened (a search that was answered, a report that arrived)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import generators
+import reddit_search
+import reddit_web
+import telegram
+from crm.sqlite_adapter import SQLiteCRM
+from reddit_search import RedditPost
+from tests.helpers import crm_profile
+
+
+def _post(i: str, sub: str) -> RedditPost:
+    return RedditPost(
+        id=i,
+        url=f"https://reddit.com/r/{sub}/comments/{i}",
+        title="mcp server",
+        subreddit=sub,
+        score=5,
+        comments=1,
+        created_utc="2026-01-01T00:00:00+00:00",
+    )
+
+
+def _project(db, slug: str, sub: str) -> None:
+    db.upsert_project(
+        slug, "o", slug, topics=[], subreddits=[sub], search_terms=["mcp"], posture=""
+    )
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    """Reddit, the other channels and Telegram, all faked."""
+    w = SimpleNamespace(curated=[], everywhere=[], sent=[], ok=True)
+
+    async def deliver(text):
+        w.sent.append(text)
+        return (1, 1) if w.ok else (0, 1)
+
+    monkeypatch.setattr(reddit_search, "retired", lambda: False)
+    monkeypatch.setattr(
+        reddit_search,
+        "search_subreddits",
+        AsyncMock(side_effect=lambda *a, **k: w.curated),
+    )
+    monkeypatch.setattr(
+        reddit_search, "search_all", AsyncMock(side_effect=lambda *a, **k: w.everywhere)
+    )
+    monkeypatch.setattr(
+        generators.rundown, "gather_other_channels", AsyncMock(return_value=([], []))
+    )
+    monkeypatch.setattr(generators.rundown, "synthesize", AsyncMock(return_value=None))
+    monkeypatch.setattr(telegram, "notify_long", deliver)
+    monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+    return w
+
+
+async def _digest(db) -> None:
+    await generators.morning_digest_generator(db, extra_subreddits=[])
+
+
+def _impressions(db) -> int:
+    return sum(r["impressions"] for r in db.list_subreddit_stats())
+
+
+@pytest.mark.asyncio
+async def test_a_promotion_waits_for_the_report_that_names_it(brain_db, wire):
+    """A failed send used to promote anyway: the project's list changed and
+    no later report ever said so."""
+    _project(brain_db, "p", "x")
+    brain_db.upsert_schedule("morning_digest", "MD", "morning_digest", "0 8 * * *")
+    for _ in range(5):
+        brain_db.record_subreddit_hit("newsub", "p")
+
+    def subs() -> str:
+        return str(brain_db.get_project("p")["subreddits"])
+
+    wire.ok = False
+    await _digest(brain_db)
+    assert "Newly promoted to curated: r/newsub → p" in wire.sent[-1]
+    assert "newsub" not in subs()
+    assert "0 promoted" in brain_db.get_schedule("morning_digest")["last_status"]
+
+    wire.ok = True
+    await _digest(brain_db)
+    assert "Newly promoted to curated: r/newsub → p" in wire.sent[-1]
+    assert "newsub" in subs()
+
+    await _digest(brain_db)
+    assert "Newly promoted" not in wire.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_post_appears_once_per_digest_and_never_again(brain_db, wire):
+    """Two projects matched the same post: it was a pick for one and
+    "emerging" for the other, and came back the next day."""
+    _project(brain_db, "a", "suba")
+    _project(brain_db, "b", "subb")
+    wire.curated = [_post("zz1", "subb")]
+    wire.everywhere = [_post("zz1", "subb"), _post("zz2", "elsewhere")]
+    await _digest(brain_db)
+    listed = [ln for ln in wire.sent[-1].splitlines() if ln.startswith("  •")]
+    assert sorted(ln[-4:-1] for ln in listed) == ["zz1", "zz2"]
+    await _digest(brain_db)
+    assert "comments/zz" not in wire.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_digest_without_reddit_records_no_impressions(
+    brain_db, wire, monkeypatch
+):
+    _project(brain_db, "p", "x")
+    monkeypatch.setattr(reddit_search, "retired", lambda: True)
+    await _digest(brain_db)
+    assert _impressions(brain_db) == 0
+
+    async def refused(*args, health, **kwargs):
+        health.record(403)
+        return []
+
+    monkeypatch.setattr(reddit_search, "retired", lambda: False)
+    monkeypatch.setattr(reddit_search, "search_subreddits", refused)
+    await _digest(brain_db)
+    assert _impressions(brain_db) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
+    brain_db, wire, monkeypatch
+):
+    _project(brain_db, "p", "x")
+
+    async def pulse() -> int:
+        await generators.hot_pulse_generator(
+            brain_db, extra_subreddits=[], quiet_hours_start=0, quiet_hours_end=0
+        )
+        return _impressions(brain_db)
+
+    monkeypatch.setattr(reddit_search, "retired", lambda: True)
+    monkeypatch.setattr(reddit_web, "configured", lambda: False)
+    assert await pulse() == 0
+
+    web = AsyncMock(
+        return_value=generators._WebPulse({}, "held", failed_all=False, held=True)
+    )
+    monkeypatch.setattr(reddit_web, "configured", lambda: True)
+    monkeypatch.setattr(generators, "_collect_web_pulse_candidates", web)
+    assert await pulse() == 0
+    web.return_value = generators._WebPulse({}, "down", failed_all=True, held=False)
+    assert await pulse() == 0
+    web.return_value = generators._WebPulse({}, "ok", failed_all=False, held=False)
+    assert await pulse() == 1
+
+
+@pytest.fixture
+def crm(tmp_path):
+    c = SQLiteCRM(str(tmp_path / "crm.db"))
+    c.init()
+    c.upsert(
+        "leads", [{"name": "A_b*", "email": "a_b@x.com", "status": "in_talks"}], "email"
+    )
+    return c
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queries", "start", "names"),
+    [
+        (["nope_a", "nope_b"], "error: no query worked", "2 queries, 2 failed"),
+        (["new_leads_count", "nope_a"], "delivered 1/1", "2 queries, 1 failed"),
+        (["new_leads_count"], "delivered 1/1", "(1 queries)"),
+    ],
+)
+async def test_the_crm_digest_status_counts_failed_queries(
+    brain_db, wire, crm, queries, start, names
+):
+    brain_db.upsert_schedule("cd", "CD", "crm_digest", "0 8 * * *")
+    await generators.crm_digest_generator(
+        brain_db, queries=queries, profile=crm_profile(), crm=crm, schedule_id="cd"
+    )
+    status = brain_db.get_schedule("cd")["last_status"]
+    assert status.startswith(start) and names in status
+
+
+@pytest.mark.asyncio
+async def test_lead_data_cannot_break_the_crm_digest_markdown(brain_db, wire, crm):
+    await generators.crm_digest_generator(
+        brain_db,
+        queries=["leads_by_status", "nope_a"],
+        profile=crm_profile(),
+        crm=crm,
+    )
+    header, _, body = wire.sent[-1].partition("\n\n")
+    assert header == "*CRM digest*"
+    assert "in\\_talks" in body and "nope\\_a" in body
+    assert "_" not in body.replace("\\_", "")

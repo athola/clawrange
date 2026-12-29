@@ -114,7 +114,7 @@ async def test_crm_digest_generator_formats_and_delivers(crm, monkeypatch):
     )
 
     assert sent and sent[0] == digest
-    assert "new_leads_count" in digest
+    assert "new\\_leads\\_count" in digest  # escaped for Telegram Markdown
     assert "won" in digest  # leads_by_status row rendered
 
 
