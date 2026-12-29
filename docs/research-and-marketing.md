@@ -179,9 +179,10 @@ The bridge:
 3. Claims each match, runs `claude --print '/tome:research <topic>'`
    as a subprocess (timeout default 1800s), and posts the output
    back via `/task/{id}/result`.
-4. Marks tasks `failed` with diagnostic on timeout (rc=124),
-   missing-binary (rc=127), or non-zero exit. A topic over 300
-   characters or with control characters is failed without running.
+4. Marks tasks `failed` with diagnostic on timeout (rc=124) or
+   non-zero exit. A topic over 300 characters or with control
+   characters is failed without running. When the `claude` CLI is
+   missing, tasks stay pending and a one-pass run exits 2.
 
 The topic is queue text, so the bridged session is locked down: only
 the `WebSearch`, `WebFetch`, `Skill` and `Agent` tools exist and are

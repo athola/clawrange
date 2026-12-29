@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+from email.message import Message
 from pathlib import Path
 
 import pytest
@@ -295,7 +296,7 @@ class TestRunOnce:
 @pytest.fixture(autouse=True)
 def _claude_is_installed(monkeypatch):
     """CI has no claude CLI; tests that need it missing patch this again."""
-    monkeypatch.setattr(tome_bridge.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("shutil.which", lambda name: f"/bin/{name}")
 
 
 class TestBridgeHardening:
@@ -646,3 +647,63 @@ class TestBridgeNetworkErrors:
         with pytest.raises(SystemExit):
             tome_bridge.main(["--watch", "--interval", "1"])
         assert len(passes) == 2
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("http://x", code, "no", Message(), None)
+
+
+class TestResultIsNotLost:
+    def test_output_that_is_not_utf8_is_kept(self, tmp_path):
+        fake = tmp_path / "claude"
+        fake.write_text("#!/bin/sh\nprintf 'found \\377 it'\n")
+        fake.chmod(0o755)
+        rc, out = tome_bridge.run_tome_research(str(fake), "topic", 30)
+        assert rc == 0
+        assert out == "found \ufffd it"
+
+    @pytest.mark.parametrize(
+        ("code", "calls"),
+        [(400, 1), (404, 1), (401, 1), (408, 5), (429, 5), (500, 5)],
+    )
+    def test_a_refusal_is_final_and_an_outage_is_retried(
+        self, monkeypatch, caplog, code, calls
+    ):
+        tried = []
+
+        def complete(*a):
+            tried.append(a)
+            raise _http_error(code)
+
+        monkeypatch.setattr(tome_bridge.time, "sleep", lambda s: None)
+        monkeypatch.setattr(tome_bridge, "complete_task", complete)
+        assert not tome_bridge.complete_with_retry("b", "t1", "findings", "completed")
+        assert len(tried) == calls
+        assert "findings" in caplog.text
+        assert ("task stays active" in caplog.text) is (calls > 1)
+
+
+class TestMissingClaude:
+    TASKS = [{"id": "t1", "description": "research:tome: a"}]
+
+    @pytest.fixture(autouse=True)
+    def _missing(self, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        self.claimed: list[str] = []
+        monkeypatch.setattr(
+            tome_bridge, "claim_task", lambda base, tid: self.claimed.append(tid)
+        )
+
+    def _main(self, monkeypatch, tasks, *args):
+        monkeypatch.setattr(tome_bridge, "list_pending_tasks", lambda base: tasks)
+        return tome_bridge.main(list(args))
+
+    def test_exits_2_and_leaves_the_task_pending(self, monkeypatch):
+        assert self._main(monkeypatch, self.TASKS) == 2
+        assert self.claimed == []
+
+    def test_a_pass_with_nothing_to_run_is_fine(self, monkeypatch):
+        assert self._main(monkeypatch, [{"id": "x", "description": "Other"}]) == 0
+
+    def test_dry_run_needs_no_claude(self, monkeypatch):
+        assert self._main(monkeypatch, self.TASKS, "--dry-run") == 0

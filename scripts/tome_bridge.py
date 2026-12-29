@@ -29,7 +29,7 @@ Env:
 Exit codes:
   0  success (one pass with no tasks, or all processed)
   1  workflows unreachable
-  2  claude CLI missing
+  2  claude CLI missing (tome tasks stay pending)
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -180,7 +181,9 @@ def run_tome_research(claude_bin: str, topic: str, timeout: int) -> tuple[int, s
                 env=env,
                 check=False,
                 capture_output=True,
-                text=True,
+                # One bad byte must not cost half an hour of research.
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 cwd=workdir,
             )
@@ -242,11 +245,21 @@ def process_one_task(
     return True
 
 
+def _refused(exc: Exception) -> bool:
+    """True for a 4xx that another try cannot change."""
+    return (
+        isinstance(exc, urllib.error.HTTPError)
+        and 400 <= exc.code < 500
+        and exc.code not in (408, 429)
+    )
+
+
 def complete_with_retry(base: str, task_id: str, result: str, status: str) -> bool:
     """Post a task result, retrying transient failures with bounded backoff.
 
     Returns True once it lands. After the last attempt it logs the result
     itself, so the research output is never lost silently, and returns False.
+    A refusal (4xx) is final: it is not retried.
     """
     delay = COMPLETE_BACKOFF_SECS
     for attempt in range(1, COMPLETE_ATTEMPTS + 1):
@@ -254,6 +267,18 @@ def complete_with_retry(base: str, task_id: str, result: str, status: str) -> bo
             complete_task(base, task_id, result, status)
             return True
         except NETWORK_ERRORS as exc:
+            if _refused(exc):
+                # E.g. the task was cancelled, or an earlier attempt landed
+                # and only its reply was lost.
+                logger.error(
+                    "tome bridge: workflows refused the result of %s (%s, %s). "
+                    "Result:\n%s",
+                    task_id,
+                    status,
+                    exc,
+                    result,
+                )
+                return False
             logger.warning(
                 "tome bridge: complete_task attempt %d/%d failed for %s: %s",
                 attempt,
@@ -291,6 +316,12 @@ def run_once(base: str, claude_bin: str, timeout: int, dry_run: bool) -> int:
     except NETWORK_ERRORS as exc:
         logger.error("tome bridge: workflows unreachable at %s: %s", base, exc)
         return 1
+
+    if not dry_run and any(extract_topic(t.get("description", "")) for t in tasks):
+        if shutil.which(claude_bin) is None:
+            # Before claiming: the tasks can still run once it is back.
+            logger.error("tome bridge: claude CLI not found: %s", claude_bin)
+            return 2
 
     handled = 0
     for t in tasks:
@@ -337,8 +368,8 @@ def main(argv: list[str] | None = None) -> int:
             # not end the poll loop. Back off as if workflows were down.
             logger.exception("tome bridge: pass failed")
             rc = 1
-        if rc == 1:
-            # Workflows down; back off but keep watching.
+        if rc != 0:
+            # Workflows down or claude missing; back off but keep watching.
             time.sleep(min(args.interval * 2, 300))
         else:
             time.sleep(args.interval)
