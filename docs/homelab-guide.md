@@ -294,7 +294,7 @@ checkout.
 ## Rollback
 
 To switch the watch off, remove (or empty) the five env vars from `.env`
-and run `make start`. Every source becomes unconfigured and goes silent.
+and run `make start` (dev) or `make start-prod` (production). Every source becomes unconfigured and goes silent.
 Alternatively, remove the `homelab` block from the profile, which also
 unmounts the routes. Either way the stack runs as it did before. Learned
 baselines stay in `homelab_state`, where they do nothing. Revoke the token

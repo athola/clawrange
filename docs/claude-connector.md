@@ -187,7 +187,12 @@ Every call also checks that its path survives unchanged.
    `CONNECTOR_ALLOWED_GITHUB_LOGINS=<your GitHub login>`, `GITHUB_OAUTH_CLIENT_ID`,
    `GITHUB_OAUTH_CLIENT_SECRET`, and
    `CONNECTOR_JWT_SIGNING_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")`.
-4. `make start`, then `make connector-start`.
+4. `make start` (dev) or `make start-prod` (production), then
+   `make connector-start`. Stopping the stack removes the connector:
+   `make restart` brings it back if it was running, but after `make stop` or
+   `make stop-prod` run `make connector-start` again.
+   The container runs as the owner of `data/connector`, where it saves
+   sign-ins.
 5. Publish it:
    - Funnel: `tailscale funnel --bg 8765` (the first run may ask you to
      allow Funnel in the tailnet policy).

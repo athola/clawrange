@@ -125,4 +125,4 @@ stalled, one recovery notice when heartbeats return.
   Completed alerts count, or they would be recreated every cycle
 - The heartbeat creates only the alert, stale-queue and grounded
   research tasks above. The operator creates their own work tasks via
-  `!task`
+  `/task`

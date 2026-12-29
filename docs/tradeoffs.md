@@ -13,7 +13,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 | TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
-| TR-026 | execute | accepted | Claude connector: one public MCP container, GitHub OAuth plus a login allowlist, no destructive tools |
+| TR-026 | execute | accepted | Claude connector: one public MCP container, GitHub OAuth plus a login allowlist, no deletes (control tools added by TR-031) |
 | TR-024 | execute | accepted | OpenClaw loses its view of the host home; owner grants single files, read-only, from the host only |
 | TR-023 | execute | accepted | Paper sleeves: separate append-only store, rules pre-registered by hash, never trades |
 | TR-022 | execute | accepted | Income ledger: local append-only store, `/ledger` entry, weekly review gated in code (no LLM draft without new entries) |
@@ -1539,7 +1539,7 @@ is not built.
 ## TR-002: Minimal CRMAdapter interface and templated-SQL only
 
 - **Phase**: specify
-- **Status**: proposed
+- **Status**: accepted
 - **Decision (Y-statement)**: In the context of querying a pluggable CRM by
   natural language, facing both injection risk and the need for relational +
   time-series answers, we decided the LLM **selects a named, parameterized
@@ -1559,7 +1559,7 @@ is not built.
 ## TR-001: Multi-tenant via hybrid declarative profile and connector registry
 
 - **Phase**: brainstorm
-- **Status**: proposed
+- **Status**: accepted
 - **Decision (Y-statement)**: In the context of making ClawRange
   pull-down-and-configure for a different business owner, facing a code-base
   with persona, seeds, and capabilities hardcoded to one tenant, we decided to

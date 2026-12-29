@@ -32,36 +32,36 @@ port 11434 if you run one; the stack does not start it.
 ## Quick Start
 
 ```bash
-make setup          # creates .env from the template, a gateway token, git hooks
-# edit .env: add OPENROUTER_API_KEY and a PROXY_AUTH_TOKEN, e.g.
-#   echo "PROXY_AUTH_TOKEN=$(openssl rand -hex 32)" >> .env
+make setup          # creates .env with generated tokens, installs git hooks
+# edit .env: add OPENROUTER_API_KEY
+make env-check      # says what .env still needs
 make start          # bring up OpenClaw and workflows
 make health         # confirm both services answer /healthz
 make test           # run the validation suite
 ```
 
 `make start` refuses to start with `PROXY_AUTH_TOKEN` or
-`OPENCLAW_GATEWAY_TOKEN` empty. `make setup` generates the second one.
-On a fresh clone it also renders `openclaw/soul.md` from the active
+`OPENCLAW_GATEWAY_TOKEN` empty; `make setup` generates both. Values in
+`.env` that hold spaces or shell characters need quotes, and `make start`
+names the line of any that lack them. On a fresh clone it also renders `openclaw/soul.md` from the active
 profile before the containers start.
 
 To see one real end-to-end run (scheduler, LLM proxy and Telegram), fire
 a seeded job instead of waiting for its cron. The default `starter`
-profile seeds no jobs; the `marketing` example seeds `morning_digest`,
-`hot_pulse`, `daily-content-idea`, `homelab_deals` and
-`daily-research-pulse`:
+profile seeds no jobs. The `marketing` example does: `/sched` lists them,
+and `morning_digest` always sends a report:
 
 ```bash
 set -a; . ./.env; set +a                                  # load PROXY_AUTH_TOKEN
 curl -s localhost:5678/sched                              # seeded jobs
-curl -s -X POST localhost:5678/sched/<id>/run \
+curl -s -X POST localhost:5678/sched/morning_digest/run \
   -H "Authorization: Bearer $PROXY_AUTH_TOKEN"            # run one now
 curl -s localhost:5678/tier                               # tier and balance
 ```
 
-Each rundown always sends, so an empty Telegram means delivery failed,
-not that nothing matched. The report's `Setup needed` block names any
-missing credential.
+No message after that one means delivery failed, not that nothing
+matched. Its `Setup needed` block names any missing credential. Other jobs
+can be silent when all is well, or only queue tasks.
 
 **Upgrading an existing install** from an older OpenClaw pin: run the
 doctor step in [Upgrading OpenClaw](docs/DEPLOYMENT_GUIDE.md#upgrading-openclaw)
@@ -73,7 +73,7 @@ before the first start, or the container stops at start.
   connectors and CRM are profile YAML under `config/profiles/<name>/`,
   selected by `CLAWRANGE_PROFILE`. Examples: `starter`, `marketing`,
   `lead-crm`, `chief-of-staff`.
-- **Approval-gated persona learning.** `!persona <feedback>` queues a
+- **Approval-gated persona learning.** `/persona <feedback>` queues a
   `[DRAFT]` proposal; approved ones re-render the persona and export to
   git with `make persona-export`.
 - **Tiered LLM proxy.** OpenAI-compatible `/v1/chat/completions` and
@@ -106,7 +106,9 @@ before the first start, or the container stops at start.
 | [docs/TESTBED_GUIDE.md](docs/TESTBED_GUIDE.md) | A local testbed |
 | [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) | Tailscale and Caddy deployment, upgrades, troubleshooting |
 | [docs/claude-connector.md](docs/claude-connector.md) | Using ClawRange from Claude (claude.ai, Claude Duet, Claude Code) as a custom connector |
+| [docs/homelab-guide.md](docs/homelab-guide.md) | Watching Home Assistant, Uptime Kuma and the network: setup, commands, rollback |
 | [docs/tradeoffs.md](docs/tradeoffs.md) | Design decisions and what each gave up |
+| [docs/lessons-learned.md](docs/lessons-learned.md) | What went wrong, and what it taught |
 | [CLAUDE.md](CLAUDE.md#api-endpoints) | Every HTTP route, and conventions for changing the code |
 | [CHANGELOG.md](CHANGELOG.md) | Changes per release, with upgrade notes first |
 
