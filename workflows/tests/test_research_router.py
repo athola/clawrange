@@ -106,3 +106,38 @@ async def test_a_draft_that_mentions_research_is_not_researched(monkeypatch):
     )
     assert out is None
     run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_scan_looks_past_the_ten_most_starred(brain_db, project, monkeypatch):
+    """The search always returns the same top results first."""
+
+    async def repos(query, min_stars=0, limit=25):
+        return [_repo(i) for i in range(30)][:limit]
+
+    monkeypatch.setattr(github_search, "search_repos", repos)
+    monkeypatch.setattr(github_search, "search_issues", AsyncMock(return_value=[]))
+    outs = [
+        await research_router._try_marketing_scan("Scan github for p: x", brain_db)
+        for _ in range(3)
+    ]
+    assert "https://github.com/o/r10" in (outs[2] or "")
+
+
+@pytest.mark.parametrize(
+    ("text", "links"),
+    [
+        (
+            "[[1]](https://a.com/1)[[2]](https://b.com/2)",
+            ["https://a.com/1", "https://b.com/2"],
+        ),
+        (
+            "[a](https://a.com/x)[b](https://b.com/y)",
+            ["https://a.com/x", "https://b.com/y"],
+        ),
+        ("see `https://a.com/x`.", ["https://a.com/x"]),
+        ("(https://a.com/x_(y))", ["https://a.com/x_(y)"]),
+    ],
+)
+def test_links_that_touch_other_markup_stay_whole(text, links):
+    assert research_router.links_in(text) == links

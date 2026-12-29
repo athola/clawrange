@@ -357,3 +357,12 @@ class TestSplitCountsTelegramUnits:
             assert all(telegram.text_units(p) <= telegram.MAX_CHARS for p in parts)
         joined = "".join("".join(p.split()) for p in parts).replace("\u2026", "")
         assert joined == "".join(text.split())
+
+
+@pytest.mark.parametrize("char", ["x", "\U0001f525"])
+def test_sentence_parts_without_a_space_stay_within_the_limit(char):
+    parts = telegram.split_sentences(char * 250, limit=100)
+    assert telegram.text_units(parts[0]) <= 100
+    # Later parts add the ellipsis and its space.
+    assert all(telegram.text_units(p) <= 102 for p in parts[1:])
+    assert "".join(p.removeprefix("\u2026 ") for p in parts) == char * 250

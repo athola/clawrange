@@ -82,7 +82,7 @@ _RESEARCH_TARGET = re.compile(
 )
 
 
-_LINK = re.compile(r"https?://[^\s<>\"\]]+")
+_LINK = re.compile(r"https?://[^\s<>\"\[\]`]+")
 
 
 def links_in(text: str) -> list[str]:
@@ -240,8 +240,9 @@ async def _try_marketing_scan(description: str, brain_db) -> str | None:
                 " OR ".join(search_terms[:3]) if search_terms else " ".join(topics[:3])
             )
 
-            repos = await github_search.search_repos(query, min_stars=5, limit=10)
-            issues = await github_search.search_issues(query, limit=10)
+            # Many: the same ones come first every time, and are shown once.
+            repos = await github_search.search_repos(query, min_stars=5, limit=50)
+            issues = await github_search.search_issues(query, limit=50)
             repos = _unseen(brain_db, "github_repo", repos, slug)
             issues = _unseen(brain_db, "github_issue", issues, slug)
             if not repos and not issues:

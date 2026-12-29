@@ -640,3 +640,10 @@ class TestResearchReviewFixes:
         import research
 
         assert not hasattr(research, "fuzzy_deduplicate")
+
+
+def test_a_linked_finding_does_not_vouch_for_a_summary_without_one():
+    title = "agent memory for coding assistants"
+    linked = Finding("reddit", "discourse", title, "https://a.com", 0.5, "")
+    summary = Finding("web", "triz", title, "", 0.5, "what it says")
+    assert compute_triangulation_bonus(summary, [linked, summary]) == 0.0
