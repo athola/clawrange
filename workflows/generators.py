@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import statistics
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1452,19 +1453,30 @@ def _seed_schedules_from_profile(brain_db, profile) -> list[dict]:
     """Idempotently register the profile's baseline schedules.
 
     Only inserts when the schedule_id is missing so hand-edits to cron,
-    kwargs, or paused state via the /sched API survive reboots.
+    kwargs, or paused state via the /sched API survive reboots. A name the
+    operator already uses for another schedule skips only that one: this
+    runs in startup, where raising would keep the API that can undo it down.
     """
     out: list[dict] = []
     for spec in profile.schedules:
         existing = brain_db.get_schedule(spec["id"])
         if existing is None:
-            row = brain_db.upsert_schedule(
-                spec["id"],
-                spec["name"],
-                spec["kind"],
-                spec["cron"],
-                spec.get("kwargs"),
-            )
+            try:
+                row = brain_db.upsert_schedule(
+                    spec["id"],
+                    spec["name"],
+                    spec["kind"],
+                    spec["cron"],
+                    spec.get("kwargs"),
+                )
+            except sqlite3.IntegrityError as exc:
+                logger.warning(
+                    "seed_schedules: schedule %s not created, its name %r is taken: %s",
+                    spec["id"],
+                    spec["name"],
+                    exc,
+                )
+                continue
             out.append(row)
             logger.info("seed_schedules: created %s", spec["id"])
         else:
@@ -1478,21 +1490,33 @@ def seed_from_profile(brain_db, profile) -> list[dict]:
     Safe to call on every boot; upsert_project uses ON CONFLICT to preserve
     hand-edits to topics/subreddits/posture. Also registers the profile's
     baseline schedules so a fresh deploy gets its standing jobs without
-    manual /sched setup.
+    manual /sched setup. A repo already tracked under another slug skips
+    that project and seeds the rest.
     """
     out: list[dict] = []
     for spec in profile.projects:
         existing = brain_db.get_project(spec["slug"])
         if existing is None:
-            row = brain_db.upsert_project(
-                spec["slug"],
-                spec["owner"],
-                spec["repo"],
-                topics=spec.get("topics", []),
-                subreddits=spec.get("subreddits", []),
-                search_terms=spec.get("search_terms", []),
-                posture=spec.get("posture", ""),
-            )
+            try:
+                row = brain_db.upsert_project(
+                    spec["slug"],
+                    spec["owner"],
+                    spec["repo"],
+                    topics=spec.get("topics", []),
+                    subreddits=spec.get("subreddits", []),
+                    search_terms=spec.get("search_terms", []),
+                    posture=spec.get("posture", ""),
+                )
+            except sqlite3.IntegrityError as exc:
+                logger.warning(
+                    "seed_from_profile: project %s not created, %s/%s is "
+                    "already tracked: %s",
+                    spec["slug"],
+                    spec["owner"],
+                    spec["repo"],
+                    exc,
+                )
+                continue
             out.append(row)
             logger.info("seed_from_profile: created project %s", spec["slug"])
         else:
