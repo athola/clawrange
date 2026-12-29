@@ -17,7 +17,8 @@ threshold follows the heartbeat job's cadence (every 10m, active hours
 Alert policy: one alert when the stall is first seen, a re-alert every
 HEARTBEAT_WATCH_REALERT_SECS while it continues, one recovery notice
 when heartbeats return. Outside active hours the gate is legitimately
-closed, so a stale stamp is not an outage.
+closed, so a stale stamp is not an outage. Nor is time this process did not
+run (the laptop slept): silence is then counted from the first pass after it.
 """
 
 import json
@@ -38,6 +39,11 @@ logger = logging.getLogger("clawrange.watchdog")
 STALL_SECS = float(os.getenv("HEARTBEAT_WATCH_STALL_SECS", "900"))
 REALERT_SECS = float(os.getenv("HEARTBEAT_WATCH_REALERT_SECS", "7200"))
 
+
+PASS_MINUTES = 5
+# Two missed passes: this process was not running either (a suspended laptop,
+# a restart), so nothing can be said about heartbeats in that time.
+PASS_GAP_SECS = 2 * PASS_MINUTES * 60
 
 # Consecutive failed passes before the watchdog reports itself broken.
 FAILED_PASS_ALERT = 3
@@ -98,26 +104,39 @@ def _window_open_ts(now_dt: datetime) -> float:
     return opened.timestamp()
 
 
-def _silent_since(last_seen: float | None, now_dt: datetime) -> float:
+def _silent_since(
+    last_seen: float | None, now_dt: datetime, awake_since: float | None = None
+) -> float:
     """Start of the current silence: the last heartbeat, but never earlier
-    than the window opening. The gate was closed overnight, so a stamp from
-    last evening is not 12 hours of missed heartbeats."""
-    opened = _window_open_ts(now_dt)
-    return opened if last_seen is None else max(float(last_seen), opened)
+    than the window opening or ``awake_since``. The gate was closed
+    overnight, so a stamp from last evening is not 12 hours of missed
+    heartbeats, and neither is one from before the machine slept."""
+    starts = [_window_open_ts(now_dt)]
+    if last_seen is not None:
+        starts.append(float(last_seen))
+    if awake_since is not None:
+        starts.append(awake_since)
+    return max(starts)
 
 
-def stalled(last_seen: float | None, now_ts: float, now_dt: datetime) -> bool:
+def stalled(
+    last_seen: float | None,
+    now_ts: float,
+    now_dt: datetime,
+    awake_since: float | None = None,
+) -> bool:
     """True when heartbeats should be arriving but are not.
 
     A missing stamp counts as stalled once the window has been open for
     STALL_SECS: on a fresh deploy or a broken proxy path, "never seen a
     heartbeat" is the outage. Right after the window opens, though, the
     first heartbeat has had no time to arrive, so nothing is flagged until
-    a full STALL_SECS has elapsed since opening (the grace period).
+    a full STALL_SECS has elapsed since opening (the grace period). The same
+    grace follows ``awake_since``, when the watchdog itself came back.
     """
     if not in_active_hours(now_dt):
         return False
-    return (now_ts - _silent_since(last_seen, now_dt)) >= STALL_SECS
+    return (now_ts - _silent_since(last_seen, now_dt, awake_since)) >= STALL_SECS
 
 
 def _read_json(path: str) -> dict:
@@ -129,7 +148,7 @@ def _read_json(path: str) -> dict:
         return {}
 
 
-def _write_json(path: str, data: dict) -> None:
+def _write_json(path: str, data: dict) -> bool:
     tmp = f"{path}.tmp"
     try:
         with open(tmp, "w") as fh:
@@ -137,6 +156,32 @@ def _write_json(path: str, data: dict) -> None:
         os.replace(tmp, path)  # atomic: a crash never leaves half a file
     except OSError as exc:
         logger.warning("watchdog state write failed (%s): %s", path, exc)
+        return False
+    return True
+
+
+def _past(value: object, now_ts: float) -> float | None:
+    """A stored time, or None when it is junk or ahead of the clock."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if value <= now_ts else None
+
+
+def _note_pass(state: dict, now_ts: float) -> float | None:
+    """Record this pass in ``state``; returns when the watchdog last came
+    back from a gap in its own passes, if ever.
+
+    When the record cannot be stored, a gap is not believed: every later
+    pass would find the same old record and no stall would ever alert.
+    """
+    last = _past(state.get("last_pass_ts"), now_ts)
+    awake = _past(state.get("awake_since"), now_ts)
+    gap = last is not None and now_ts - last > PASS_GAP_SECS
+    state["last_pass_ts"] = now_ts
+    state["awake_since"] = now_ts if gap else awake
+    if not _write_json(_state_path(), state):
+        return awake
+    return state["awake_since"]
 
 
 async def check(
@@ -166,13 +211,14 @@ async def check(
     state = _read_json(_state_path())
     last_alert = state.get("last_alert_ts")
     alerting = bool(state.get("alerting"))
+    awake_since = _note_pass(state, now_ts)
 
     if not in_active_hours(now_dt):
         # The gate is closed: silence is expected and proves nothing either
         # way, so neither alert nor announce a recovery.
         return None
 
-    if not stalled(seen, now_ts, now_dt):
+    if not stalled(seen, now_ts, now_dt, awake_since):
         # Only a heartbeat newer than the alert is a recovery; "not stalled"
         # also covers the grace period right after the window opens.
         returned = seen is not None and (
@@ -187,7 +233,8 @@ async def check(
                 # Keep the alert state so the next pass retries the notice.
                 logger.warning("watchdog: recovery notice not delivered; retrying")
                 return None
-            _write_json(_state_path(), {"alerting": False, "last_alert_ts": None})
+            state.update(alerting=False, last_alert_ts=None)
+            _write_json(_state_path(), state)
             return "recovered"
         return None
 
@@ -196,7 +243,9 @@ async def check(
             return None
 
     minutes = (
-        None if seen is None else int((now_ts - _silent_since(seen, now_dt)) // 60)
+        None
+        if seen is None
+        else int((now_ts - _silent_since(seen, now_dt, awake_since)) // 60)
     )
     hint = "check the OpenClaw container (docker logs msp-openclaw)"
     if seen is None and arrived is None:
@@ -215,7 +264,8 @@ async def check(
         f"Heartbeat watchdog: {detail}. Telegram digests are stalled — {hint}."
     )
     if ok:
-        _write_json(_state_path(), {"alerting": True, "last_alert_ts": now_ts})
+        state.update(alerting=True, last_alert_ts=now_ts)
+        _write_json(_state_path(), state)
         return "realerted" if alerting else "alerted"
     # State unchanged, so the next pass retries the alert.
     logger.warning("watchdog: stall alert not delivered (%s); retrying", detail)
@@ -281,7 +331,7 @@ def register(scheduler) -> None:
     scheduler.add_job(
         check_heartbeat,
         "interval",
-        minutes=5,
+        minutes=PASS_MINUTES,
         id="heartbeat_watchdog",
         replace_existing=True,
     )

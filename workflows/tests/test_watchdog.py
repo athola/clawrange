@@ -8,7 +8,7 @@ silence into a Telegram alert.
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -92,6 +92,11 @@ class TestCheck:
             )
         )
 
+    def _passes(self, tmp_path, seen_ts, start, end, notify):
+        """The 5-minute passes strictly between two times."""
+        for ts in range(int(start) + 300, int(end), 300):
+            assert self._run(tmp_path, seen_ts, ts, notify=notify) is None
+
     def test_alerts_on_stall(self, isolated):
         notify = AsyncMock()
         base = _chicago(10).timestamp()
@@ -114,8 +119,9 @@ class TestCheck:
         notify = AsyncMock()
         base = _chicago(10).timestamp()
         self._run(isolated, base - 3600, base, notify=notify)
+        self._passes(isolated, base - 3600, base, base + 7200, notify)
         # Two hours later, still stalled: nag again.
-        action = self._run(isolated, base - 3600 - 7200, base + 7201, notify=notify)
+        action = self._run(isolated, base - 3600, base + 7201, notify=notify)
         assert action == "realerted"
         assert notify.await_count == 2
 
@@ -128,9 +134,10 @@ class TestCheck:
         action = self._run(isolated, base + 50, base + 120, notify=notify)
         assert action == "recovered"
         assert notify.await_count == 2
-        # It stalls again right after: alert immediately, not throttled
+        # It stalls again right after: alert at the threshold, not throttled
         # by the previous outage.
-        action = self._run(isolated, base + 50, base + 3650, notify=notify)
+        self._passes(isolated, base + 50, base + 120, base + 950, notify)
+        action = self._run(isolated, base + 50, base + 1020, notify=notify)
         assert action == "alerted"
         assert notify.await_count == 3
 
@@ -227,3 +234,64 @@ class TestRecoveryAndPersistence:
         assert calls == [(f"{target}.tmp", str(target))]
         assert json.loads(target.read_text()) == {"x": 2}
         assert not (tmp_path / "state.json.tmp").exists()
+
+
+# ─── The watchdog's own absence (a suspended laptop, a restart) ─────
+
+
+class TestAfterAGap:
+    """Silence while the watchdog was not running either proves nothing."""
+
+    def _at(self, tmp_path, seen, minutes, notify):
+        now = _chicago(10) + timedelta(minutes=minutes)
+        _write_seen(tmp_path / "seen.json", seen)
+        return asyncio.run(
+            watchdog.check(now_ts=now.timestamp(), now_dt=now, notify=notify)
+        )
+
+    def test_waking_up_is_not_a_stall(self, isolated):
+        notify = AsyncMock()
+        seen = _chicago(10).timestamp()
+        assert self._at(isolated, seen, 1, notify) is None
+        assert self._at(isolated, seen, 121, notify) is None
+        # OpenClaw's first heartbeat after the wake arrives.
+        fresh = seen + 125 * 60
+        assert self._at(isolated, fresh, 126, notify) is None
+        notify.assert_not_awaited()
+
+    def test_a_stall_that_outlasts_the_wake_alerts(self, isolated):
+        notify = AsyncMock()
+        seen = _chicago(10).timestamp()
+        self._at(isolated, seen, 1, notify)
+        actions = [self._at(isolated, seen, m, notify) for m in (121, 126, 131, 136)]
+        assert actions == [None, None, None, "alerted"]
+        assert "no heartbeat for 15m" in notify.await_args.args[0]
+
+    def test_one_late_pass_is_no_gap(self, isolated):
+        notify = AsyncMock()
+        seen = _chicago(10).timestamp()
+        assert self._at(isolated, seen, 6, notify) is None
+        assert self._at(isolated, seen, 16, notify) == "alerted"
+
+    def test_a_pass_record_that_cannot_be_stored_hides_no_stall(
+        self, isolated, monkeypatch
+    ):
+        """The old record would make every pass look like the first after a
+        gap."""
+        notify = AsyncMock()
+        seen = _chicago(10).timestamp()
+        self._at(isolated, seen, 1, notify)
+
+        def full(*args):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(watchdog.os, "replace", full)
+        assert self._at(isolated, seen, 60, notify) == "alerted"
+
+    @pytest.mark.parametrize("stored", ["x", None, True, 9e12])
+    def test_a_junk_record_neither_raises_nor_hides_a_stall(self, isolated, stored):
+        (isolated / "watchdog.json").write_text(
+            json.dumps({"last_pass_ts": stored, "awake_since": stored})
+        )
+        seen = _chicago(10).timestamp()
+        assert self._at(isolated, seen, 60, AsyncMock()) == "alerted"
