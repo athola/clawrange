@@ -2529,7 +2529,11 @@ class TestRedditAdapter:
         assert _parse_since("24h") == "day"
         assert _parse_since("7d") == "week"
         assert _parse_since("30d") == "month"
-        assert _parse_since("unknown") == "week"
+        assert _parse_since("90d") == "year"
+        assert _parse_since("400d") == "all"
+        for bad in ("unknown", "", "0d", "1y", "7 d", "99999d"):
+            with pytest.raises(ValueError):
+                _parse_since(bad)
 
 
 # ─── GitHub Adapter Unit Tests ───────────────────────────────────

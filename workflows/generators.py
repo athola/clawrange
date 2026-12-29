@@ -1196,6 +1196,15 @@ async def hot_pulse_generator(
         return
     projects, scan_subreddits, project_sub_sets = plan
 
+    if not reddit_search.retired():
+        try:
+            reddit_search._parse_since_hours(window)
+        except ValueError as exc:
+            # Every search would fail on it, which reads as a quiet cycle.
+            _record_status(brain_db, schedule_id, f"error: window: {exc}")
+            logger.warning("hot_pulse: window: %s", exc)
+            return
+
     held = False
     searched = True
     window_label = window

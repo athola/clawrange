@@ -159,6 +159,20 @@ async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
     assert await pulse() == 1
 
 
+@pytest.mark.asyncio
+async def test_a_pulse_with_an_unreadable_window_says_so(brain_db, wire):
+    """It searched the past week instead, and each fire looked like a hit."""
+    _project(brain_db, "p", "x")
+    brain_db.upsert_schedule("hot_pulse", "HP", "hot_pulse", "0 * * * *")
+    wire.curated = [_post("zz1", "x")]
+    await generators.hot_pulse_generator(
+        brain_db, window="1 day", quiet_hours_start=0, quiet_hours_end=0
+    )
+    status = brain_db.get_schedule("hot_pulse")["last_status"]
+    assert status.startswith("error: window: since must look like")
+    assert wire.sent == []
+
+
 @pytest.fixture
 def crm(tmp_path):
     c = SQLiteCRM(str(tmp_path / "crm.db"))
