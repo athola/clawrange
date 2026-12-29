@@ -19,6 +19,7 @@ from crm.sqlite_adapter import SQLiteCRM
 from errors import UpstreamError
 from reddit_search import RedditPost, SearchHealth
 from tenant_profile import Profile
+from tests.helpers import patch_reddit_transport
 
 TOPICS = ["topic A", "topic B", "topic C"]
 
@@ -375,18 +376,6 @@ class TestGitHubSearchRaises:
         assert await github_search.search_issues("x") == []
 
 
-def _reddit_transport(monkeypatch, handler):
-    real_client = httpx.AsyncClient
-
-    def factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return real_client(*args, **kwargs)
-
-    monkeypatch.setattr(reddit_search.httpx, "AsyncClient", factory)
-    for var in ("REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"):
-        monkeypatch.delenv(var, raising=False)
-
-
 def _oauth_env(monkeypatch):
     for var in (
         "REDDIT_CLIENT_ID",
@@ -436,7 +425,7 @@ def _fake_asyncpraw(monkeypatch, fail=(), close_fails=False):
 class TestRedditSearchRaises:
     @pytest.mark.asyncio
     async def test_public_search_all_refused_raises(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(500))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
         health = SearchHealth()
         with pytest.raises(UpstreamError):
             await reddit_search.search_subreddits("x", ["a", "b"], health=health)
@@ -444,7 +433,7 @@ class TestRedditSearchRaises:
 
     @pytest.mark.asyncio
     async def test_public_search_without_health_raises(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(403))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(403))
         with pytest.raises(UpstreamError):
             await reddit_search.search_subreddits("x", ["a"])
 
@@ -455,7 +444,7 @@ class TestRedditSearchRaises:
         def handler(req):
             return httpx.Response(next(statuses), json={"data": {"children": []}})
 
-        _reddit_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         health = SearchHealth()
         out = await reddit_search.search_subreddits("x", ["a", "b"], health=health)
         assert out == []
@@ -470,7 +459,7 @@ class TestRedditSearchRaises:
                 return httpx.Response(200, text=feed)
             return httpx.Response(403)
 
-        _reddit_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         monkeypatch.setattr(reddit_search, "_sleep", AsyncMock())
         health = SearchHealth()
         for topic in ("one", "two"):
@@ -481,7 +470,7 @@ class TestRedditSearchRaises:
 
     @pytest.mark.asyncio
     async def test_failed_feed_raises_on_every_call(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(403))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(403))
         monkeypatch.setattr(reddit_search, "_sleep", AsyncMock())
         health = SearchHealth()
         for topic in ("one", "two"):
@@ -539,7 +528,7 @@ class TestRedditSearchRaises:
 
     @pytest.mark.asyncio
     async def test_search_all_http_error_raises(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(429))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(429))
         health = SearchHealth()
         with pytest.raises(UpstreamError):
             await reddit_search.search_all("x", health=health)
@@ -550,7 +539,7 @@ class TestRedditSearchRaises:
         def handler(req):
             raise httpx.ConnectError("down")
 
-        _reddit_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         with pytest.raises(UpstreamError):
             await reddit_search.search_all("x")
 
@@ -695,7 +684,7 @@ class TestGeneratorsSurviveScannerOutage:
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(500))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
         monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: False)
         monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
         notify = AsyncMock(return_value=True)
@@ -714,7 +703,7 @@ class TestGeneratorsSurviveScannerOutage:
         brain_db.upsert_project(
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(500))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
         monkeypatch.setattr(github_search, "_get_client", lambda: None)
         monkeypatch.setattr(rundown, "fetch_hn", _nothing)
         monkeypatch.setattr(rundown, "fetch_web", _nothing)

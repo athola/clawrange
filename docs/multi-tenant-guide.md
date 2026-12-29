@@ -510,9 +510,9 @@ enhancements are appended to the rendered persona under a `## Learned`
 region and persisted. Nothing is applied without approval, the same posture
 as outward-facing actions.
 
-- **Give feedback:** `!persona lead with the recommendation` (or the
-  `!learn` alias) queues the feedback as a `[DRAFT]` proposal.
-- **Reflect on demand:** `!persona reflect` asks the LLM for one suggestion and
+- **Give feedback:** `/persona lead with the recommendation` queues the
+  feedback as a `[DRAFT]` proposal.
+- **Reflect on demand:** `/persona reflect` asks the LLM for one suggestion and
   queues it. It is given no conversations. A `persona_reflect` schedule can
   run the same pass on a cadence (see the `chief-of-staff` profile's
   `seeds.schedules`).

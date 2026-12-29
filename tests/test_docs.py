@@ -26,6 +26,7 @@ def test_a_runbook_step_names_the_production_start_too(rel):
 COMMAND_TEXTS = [
     ROOT / "README.md",
     ROOT / "openclaw" / "HEARTBEAT.md",
+    ROOT / "docs" / "multi-tenant-guide.md",
     *sorted((ROOT / "config" / "profiles").glob("*/*.yaml")),
     *sorted((ROOT / "workflows" / "persona_templates").glob("*.md")),
 ]
