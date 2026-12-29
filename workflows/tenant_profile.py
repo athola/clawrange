@@ -154,15 +154,7 @@ def validate(
     ``known_generator_kinds`` defaults to the live ``GENERATORS`` registry
     (lazy-imported to avoid an import cycle); tests pass an explicit set.
     """
-    raw = profile.raw
-    if "profile" not in raw:
-        raise ProfileError("profile is missing the required 'profile' key")
-    if raw["profile"] != profile.name:
-        raise ProfileError(
-            f"profile key '{raw['profile']}' does not match directory "
-            f"name '{profile.name}'"
-        )
-
+    _validate_name(profile)
     live_registry = known_generator_kinds is None
     if known_generator_kinds is None:
         # Function-local on purpose: generators imports tenant_profile at
@@ -173,8 +165,37 @@ def validate(
 
         known_generator_kinds = set(GENERATORS)
 
-    connector_ids = {c.get("id") for c in profile.connectors}
+    raw = profile.raw
+    assistant = profile.assistant
+    _validate_connectors(profile)
+    _validate_identity(assistant.get("identity"))
+    _validate_assistant_text(assistant)
+    _validate_ops(assistant.get("ops"))
+    _validate_crm(profile.crm)
+    _validate_timezone(assistant.get("timezone"))
+    _validate_search_hygiene(assistant.get("search_hygiene"))
+    _validate_scan_sources(raw)
+    _validate_homelab_deals(raw.get("homelab_deals"))
+    _validate_homelab(raw.get("homelab"))
+    _validate_outreach(raw.get("outreach"))
+    _validate_income_review(raw.get("income_review"))
+    _validate_ledger(raw.get("ledger"))
+    _validate_paper(raw.get("paper"))
+    _validate_schedules(profile, known_generator_kinds, live_registry=live_registry)
 
+
+def _validate_name(profile: Profile) -> None:
+    raw = profile.raw
+    if "profile" not in raw:
+        raise ProfileError("profile is missing the required 'profile' key")
+    if raw["profile"] != profile.name:
+        raise ProfileError(
+            f"profile key '{raw['profile']}' does not match directory "
+            f"name '{profile.name}'"
+        )
+
+
+def _validate_connectors(profile: Profile) -> None:
     for c in profile.connectors:
         src = c.get("source") or {}
         if src.get("kind") not in KNOWN_SOURCE_KINDS:
@@ -204,49 +225,48 @@ def validate(
         if ((profile.crm or {}).get("adapter") or "sqlite") == "sqlite":
             _validate_sqlite_sink(c.get("id"), sink)
 
-    assistant = profile.raw.get("assistant") or {}
-    identity = assistant.get("identity")
-    if identity is not None:
-        if not isinstance(identity, dict):
-            raise ProfileError("assistant.identity must be a mapping")
-        unknown = set(identity) - IDENTITY_FIELDS
-        if unknown:
-            raise ProfileError(
-                f"assistant.identity has unknown keys {sorted(unknown)} "
-                f"(known: {sorted(IDENTITY_FIELDS)})"
-            )
-        emoji = identity.get("emoji", "")
-        if emoji and len(str(emoji)) > EMOJI_MAX_LEN:
-            raise ProfileError("assistant.identity.emoji is too long")
-    _validate_assistant_text(assistant)
 
-    _validate_ops(assistant.get("ops"))
+def _validate_identity(identity: Any) -> None:
+    if identity is None:
+        return
+    if not isinstance(identity, dict):
+        raise ProfileError("assistant.identity must be a mapping")
+    unknown = set(identity) - IDENTITY_FIELDS
+    if unknown:
+        raise ProfileError(
+            f"assistant.identity has unknown keys {sorted(unknown)} "
+            f"(known: {sorted(IDENTITY_FIELDS)})"
+        )
+    emoji = identity.get("emoji", "")
+    if emoji and len(str(emoji)) > EMOJI_MAX_LEN:
+        raise ProfileError("assistant.identity.emoji is too long")
 
-    crm = profile.crm
-    if crm is not None:
-        adapter = crm.get("adapter")
-        if adapter not in KNOWN_ADAPTERS:
-            raise ProfileError(
-                f"crm.adapter '{adapter}' is unknown (known: {sorted(KNOWN_ADAPTERS)})"
-            )
-        for template in crm.get("query_templates") or []:
-            _validate_query_template(template)
 
-    _validate_timezone(profile.assistant.get("timezone"))
-    _validate_search_hygiene(profile.assistant.get("search_hygiene"))
-    lists = profile.raw.get("awesome_lists")
+def _validate_crm(crm: dict | None) -> None:
+    if crm is None:
+        return
+    adapter = crm.get("adapter")
+    if adapter not in KNOWN_ADAPTERS:
+        raise ProfileError(
+            f"crm.adapter '{adapter}' is unknown (known: {sorted(KNOWN_ADAPTERS)})"
+        )
+    for template in crm.get("query_templates") or []:
+        _validate_query_template(template)
+
+
+def _validate_scan_sources(raw: dict) -> None:
+    lists = raw.get("awesome_lists")
     if lists is not None and not (_is_str_list(lists) and all("/" in x for x in lists)):
         raise ProfileError("awesome_lists must be a list of owner/repo names")
-    subs = (profile.raw.get("reddit") or {}).get("default_subreddits")
+    subs = (raw.get("reddit") or {}).get("default_subreddits")
     if subs is not None and not _is_str_list(subs):
         raise ProfileError("reddit.default_subreddits must be a list of names")
-    _validate_homelab_deals(profile.raw.get("homelab_deals"))
-    _validate_homelab(profile.raw.get("homelab"))
-    _validate_outreach(profile.raw.get("outreach"))
-    _validate_income_review(profile.raw.get("income_review"))
-    _validate_ledger(profile.raw.get("ledger"))
-    _validate_paper(profile.raw.get("paper"))
 
+
+def _validate_schedules(
+    profile: Profile, known_generator_kinds: set[str], *, live_registry: bool
+) -> None:
+    connector_ids = {c.get("id") for c in profile.connectors}
     for s in profile.schedules:
         catch_up = s.get("catch_up")
         if catch_up is not None and not isinstance(catch_up, bool):
