@@ -582,6 +582,8 @@ class TestAuthHardening:
             "OPENROUTER_API_KEY=sk-or-secret\n"
             "TELEGRAM_BOT_TOKEN=123:secret\n"
         )
+        (tmp_path / "scripts").mkdir()
+        shutil.copy(REPO / "scripts" / "check_env.sh", tmp_path / "scripts")
         proc = subprocess.run(
             ["make", "-s", "-f", str(REPO / "Makefile"), "tome-bridge"],
             cwd=tmp_path,
@@ -608,7 +610,8 @@ class TestStartProdSoulGuard:
         (root / "scripts").mkdir(parents=True)
         (root / "openclaw").mkdir()
         shutil.copy(REPO / "Makefile", root / "Makefile")
-        shutil.copy(REPO / "scripts" / "start.sh", root / "scripts" / "start.sh")
+        for script in ("start.sh", "check_env.sh"):
+            shutil.copy(REPO / "scripts" / script, root / "scripts" / script)
         (root / ".env").write_text(
             "OPENROUTER_API_KEY=sk-test\nPROXY_AUTH_TOKEN=a-real-token\n"
             "OPENCLAW_GATEWAY_TOKEN=a-real-gateway-token\n"
