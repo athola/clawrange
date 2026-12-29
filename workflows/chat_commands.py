@@ -69,7 +69,7 @@ async def _handle_tier_command() -> JSONResponse:
     else:
         lines.append("Last used: none yet")
 
-    lines.append("Paid auto-fallback: off (send !paid or !claude to enable)")
+    lines.append("Paid tier: only when you add !paid at the end of a message")
     return _reply("\n".join(lines))
 
 
@@ -697,7 +697,7 @@ async def _dispatch_task_command(cmd: dict, *, brain_db) -> JSONResponse:
     elif cmd["type"] == "action":
         text = _handle_task_action(cmd["action"], cmd["args"], brain_db)
     else:
-        text = "Unknown task command. Try: !task <description> or !tasks"
+        text = "Unknown task command. Try: /task <description> or /tasks"
     return _reply(text)
 
 
@@ -744,7 +744,7 @@ def _handle_tasks_list(brain_db) -> str:
     """Show the current task queue."""
     tasks = brain_db.list_tasks()
     if not tasks:
-        return "Task queue is empty. Send !task <description> to add one."
+        return "Task queue is empty. Send /task <description> to add one."
 
     pending = [t for t in tasks if t["status"] == TaskStatus.PENDING]
     active = [t for t in tasks if t["status"] == TaskStatus.ACTIVE]
@@ -766,7 +766,7 @@ def _handle_tasks_list(brain_db) -> str:
                 lines.append(f"     → {t['result'][:80]}")
 
     lines.append(
-        "\nCommands: !task <desc> | !task cancel <id> | !task priority <id> <1-5>"
+        "\nCommands: /task <desc> | /task cancel <id> | /task priority <id> <1-5>"
     )
     return "\n".join(lines)
 
@@ -806,7 +806,7 @@ def _handle_task_action(action: str, args: str, brain_db) -> str:
         # isdecimal, not isdigit: int() rejects digits such as "\u00b2".
         new_p = int(parts[1]) if len(parts) > 1 and parts[1].isdecimal() else None
         if new_p is None or not 1 <= new_p <= 5:
-            return f"Usage: !task priority {task_id} <1-5>"
+            return f"Usage: /task priority {task_id} <1-5>"
         brain_db.update_priority(task_id, new_p)
         return f"Task #{task_id} priority set to {new_p}."
     return f"Unknown action: {action}. Try: cancel, priority"
@@ -864,7 +864,7 @@ async def _handle_persona_command(
             return _reply(f"Persona reflection failed: {type(exc).__name__}: {exc}")
         return _reply(
             f"Persona reflection done: {queued} proposal(s) pending. "
-            "Review drafts with !tasks."
+            "Review drafts with /tasks."
         )
     try:
         row = await asyncio.to_thread(

@@ -81,6 +81,9 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 REDACTED = "[redacted]"
 TMUX_SOCKET = "clawrange-claude"
 _POLL_SECONDS = 0.25
+# How long a hung-up session may take to exit before it is killed. The reply
+# waits for it, so this stays below _DEADLINE_MARGIN.
+_EXIT_GRACE = 1.0
 
 
 class BridgeError(Exception):
@@ -525,7 +528,7 @@ class TmuxRunner:
         timeout: float | None = None,
     ) -> str:
         session_id = str(uuid.uuid4())
-        name = f"ccb-{session_id[:8]}"
+        name = self._session_name(session_id)
         req = self.reqdir / session_id
         req.mkdir(mode=0o700)
         try:
@@ -543,13 +546,40 @@ class TmuxRunner:
         finally:
             self._cleanup(session_id, name)
 
-    def _cleanup(self, session_id: str, name: str | None) -> None:
+    @staticmethod
+    def _session_name(session_id: str) -> str:
+        return f"ccb-{session_id[:8]}"
+
+    def _end_session(self, name: str) -> None:
+        """Kill a session and wait until its claude has exited.
+
+        kill-session only sends a hangup, and claude may still write to its
+        transcript on the way out: deleting the file first brought it back.
+        """
+        try:
+            shown = self._tmux("display-message", "-p", "-t", name, "#{pane_pid}")
+            self._tmux("kill-session", "-t", name)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning("could not kill tmux session %s", name)
+            return
+        shown_pid = shown.stdout.strip()
+        pid = int(shown_pid) if shown_pid.isdecimal() else 0
+        if shown.returncode != 0 or pid <= 1:  # 0 would signal our own group
+            return  # the session was already gone
+        give_up = time.monotonic() + _EXIT_GRACE
+        try:
+            while time.monotonic() < give_up:
+                os.kill(pid, 0)
+                time.sleep(0.02)
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            logger.warning("could not wait for tmux session %s to exit", name)
+
+    def _cleanup(self, session_id: str, name: str) -> None:
         """Remove one session's traces; each step runs even if one fails."""
-        if name:
-            try:
-                self._tmux("kill-session", "-t", name)
-            except (OSError, subprocess.SubprocessError):
-                logger.warning("could not kill tmux session %s", name)
+        self._end_session(name)
         # The prompt file holds the whole conversation, the transcript too.
         shutil.rmtree(self.reqdir / session_id, ignore_errors=True)
         try:
@@ -568,7 +598,7 @@ class TmuxRunner:
         """
         left = [d.name for d in self.reqdir.iterdir() if d.is_dir()]
         for session_id in left:
-            self._cleanup(session_id, None)
+            self._cleanup(session_id, self._session_name(session_id))
         try:
             self._tmux("kill-server")
         except (OSError, subprocess.SubprocessError):

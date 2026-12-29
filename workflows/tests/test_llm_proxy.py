@@ -1055,6 +1055,26 @@ class TestNonAnswerDetection:
             "I need to research this first, then I'll give you a real answer."
         )
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "First, restart the router, then wait two minutes. Let me know if it "
+            "still drops.",
+            "Preheat the oven to 400F first, then roast for 25 minutes. Prepare "
+            "the sauce while it cooks.",
+            "Yes. First run `make start`, then check the config. Let me know how "
+            "it goes!",
+            "I'll keep that in context. First pick is the N100 box, then the Pi 5.",
+            "Load the config, read the log carefully, then start with the router.",
+        ],
+    )
+    def test_passes_short_instructions(self, text):
+        assert not llm_proxy._is_non_answer(text)
+
+    def test_detects_a_promise_with_a_curly_apostrophe(self):
+        text = "I\u2019ll gather the context and research this properly."
+        assert llm_proxy._is_non_answer(text)
+
     def test_passes_normal_response(self):
         from llm_proxy import _is_non_answer
 
@@ -2843,9 +2863,7 @@ class TestHeartbeatInterceptor:
         # An hour later the digest delivers the buffered completion: the
         # item goes straight to Telegram and the relayed response is the
         # closing summary.
-        digest._digest_state["last_flush"] = (
-            _time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         r = client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -2894,9 +2912,7 @@ class TestHeartbeatInterceptor:
             )
             assert r.status_code == 200
 
-        digest._digest_state["last_flush"] = (
-            _time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -3062,9 +3078,7 @@ class TestHeartbeatInterceptor:
         assert statuses[old_task["id"]] == "completed"
 
         # ...and the completion surfaces in the next hourly digest
-        digest._digest_state["last_flush"] = (
-            time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         r = client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -3115,9 +3129,7 @@ class TestHeartbeatInterceptor:
             assert content == "NO_REPLY"  # created tasks buffer into the digest
 
             # Once the digest hour elapses the suggestion is delivered
-            digest._digest_state["last_flush"] = (
-                time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-            )
+            digest._digest_state["last_flush"] = 0.0
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -5230,9 +5242,7 @@ class TestDigestNotLostOnFailure:
         _reset_state()
         for key in ("stale_tasks", "llm_thinking"):
             heartbeat._proactive_state[key] = time.monotonic()
-        digest._digest_state["last_flush"] = (
-            time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
 
     def _beat(self, *, client):
         return client.post(
@@ -5331,6 +5341,10 @@ class TestTierHintBoundary:
             ("look at foo!claude bar", None),
             ("see https://x.io/a!paid", None),
             ("!claudette is a name", None),
+            ("tidy the !paid-invoices folder", None),
+            ("close the !sub-task", None),
+            ("answer in depth !paid", "openrouter-paid"),
+            ("answer in depth (short) !paid.", "openrouter-paid"),
         ],
     )
     def test_boundaries(self, text, expected):
