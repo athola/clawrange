@@ -20,7 +20,7 @@ import connectivity
 import telegram
 import tenant_profile
 from clock import local_label, local_time, utcnow
-from errors import UpstreamError
+from errors import REQUEST_FAILED, TIMED_OUT, UpstreamError
 
 from . import actions, findings, security, sources, todo
 from .actions import authorize
@@ -59,13 +59,6 @@ _pending = actions.new_codes()
 # Codes this process really issued (code -> when), so a replayed or late code
 # is told apart from a guess and counts no attempt against pending actions.
 _issued: dict[str, datetime] = {}
-
-
-def reset_actions() -> None:
-    """Forget pending codes and the send history (tests, config reload)."""
-    global _pending
-    _pending = actions.new_codes()
-    _issued.clear()
 
 
 def _short(text: str) -> str:
@@ -171,9 +164,10 @@ def _compose(lines: list[str]) -> tuple[str, list[str]]:
     """One message of alert lines, capped; the lines that did not fit."""
     header = f"Homelab: {len(lines)} alert(s)"
     shown: list[str] = []
-    size = len(header) + 40  # room for the overflow note
+    # In Telegram's units: a message over its limit would block the outbox.
+    size = telegram.text_units(header) + 40  # room for the overflow note
     for line in lines:
-        size += len(line) + 3
+        size += telegram.text_units(line) + 3
         if shown and size > MESSAGE_CAP:
             break
         shown.append(line[:MESSAGE_CAP])
@@ -440,8 +434,13 @@ async def _ha_entity(cfg: HomelabConfig, brain_db, entity_id: str) -> str:
         raise ValueError("Home Assistant is not configured.")
     try:
         known = {e.entity_id for e in await sources.fetch_ha_states(cfg)}
-    except UpstreamError:
-        known = set(load_state(brain_db).ha_unavailable_since)
+    except UpstreamError as exc:
+        if entity_id not in load_state(brain_db).ha_unavailable_since:
+            raise ValueError(
+                f"Could not read Home Assistant ({safe_label(str(exc), 60)}), and "
+                f"{safe_label(entity_id)} is not one the watch holds as unavailable."
+            ) from exc
+        return findings.mute_key("ha", entity_id)
     if entity_id not in known:
         raise ValueError(f"Home Assistant has no entity {safe_label(entity_id)}.")
     return findings.mute_key("ha", entity_id)
@@ -500,6 +499,28 @@ async def _resolve_target(cfg: HomelabConfig, brain_db, target: str) -> tuple[st
     return await _ha_entity(cfg, brain_db, text.lower()), text.lower()
 
 
+def _snoozed_target(mutes: dict[str, Any], target: str) -> tuple[str, str] | None:
+    """(mute key, label) of the one live snooze ``target`` names, else None.
+
+    Ending a snooze must not need its source: it may be down, or the entity
+    or monitor may be gone.
+    """
+    text = target.strip()
+    kind, sep, rest = text.partition(":")
+    source, name = "", text
+    if sep and kind.lower() in ("ha", "kuma"):
+        source, name = kind.lower(), rest.strip()
+    keys = {findings.mute_key("kuma", name), findings.mute_key("ha", name.lower())}
+    labels = {name.casefold(), safe_label(name).casefold()}
+    hits = [
+        (key, entry["label"])
+        for key, entry in mutes["targets"].items()
+        if key.startswith(f"{source}:" if source else "")
+        and (key in keys or entry["label"].casefold() in labels)
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _check_minutes(minutes: Any, most: int) -> int:
     if not isinstance(minutes, int) or isinstance(minutes, bool):
         raise ValueError("minutes must be a whole number")
@@ -524,7 +545,10 @@ async def snooze(
         raise ValueError("target must be an entity id or a monitor name")
     if len(target) > TARGET_MAX_CHARS:
         raise ValueError(f"target is longer than {TARGET_MAX_CHARS} characters")
-    key, label = await _resolve_target(cfg, brain_db, target)
+    ending = None
+    if not minutes:
+        ending = _snoozed_target(_stored_mutes(brain_db, now), target)
+    key, label = ending or await _resolve_target(cfg, brain_db, target)
     async with _mutes_lock:
         mutes = _stored_mutes(brain_db, now)
         if minutes:
@@ -753,6 +777,14 @@ async def request_action(
     )
 
 
+def _may_have_run(exc: UpstreamError) -> bool:
+    """The request may have reached Home Assistant though no answer came back.
+
+    A refused connection never carried it, and an HTTP status is an answer.
+    """
+    return str(exc).startswith((TIMED_OUT, REQUEST_FAILED))
+
+
 async def confirm_action(
     cfg: HomelabConfig,
     code: str,
@@ -796,7 +828,13 @@ async def confirm_action(
     try:
         await sources.call_ha_service(cfg, domain, name, entity_id)
     except UpstreamError as exc:
-        return f"Home Assistant call failed: {safe_label(str(exc), 80)}."
+        reason = safe_label(str(exc), 80)
+        if _may_have_run(exc):
+            return (
+                f"No answer from Home Assistant ({reason}): it may or may not have "
+                f"run. Check {safe_label(entity_id)} before you ask again."
+            )
+        return f"Home Assistant call failed: {reason}."
     return f"Done: {safe_label(service)} on {safe_label(entity_id)}."
 
 
@@ -844,10 +882,20 @@ async def _send_items(
         try:
             await sources.add_todo_item(cfg, entity_id, item)
         except UpstreamError as exc:
-            done = f" Added: {_named(items[:n])}." if n else ""
+            reason = safe_label(str(exc), 80)
+            if not _may_have_run(exc):
+                done = f" Added: {_named(items[:n])}." if n else ""
+                return (
+                    f"Adding to {label} failed: {reason}.{done}"
+                    f" Not added: {_named(items[n:])}."
+                )
+            left = items[n + 1 :]
+            unsent = f" Not sent: {_named(left)}." if left else ""
+            done = f" Sent, not confirmed: {_named(items[:n])}." if n else ""
             return (
-                f"Adding to {label} failed: {safe_label(str(exc), 80)}.{done}"
-                f" Not added: {_named(items[n:])}."
+                f"No answer from Home Assistant ({reason}) for: {_named([item])}. "
+                f"It may be on {label} or not; check before you resend."
+                f"{done}{unsent}"
             )
     # HA answers 200 even when it changed nothing (an unknown entity, say),
     # so read the list back before claiming anything.

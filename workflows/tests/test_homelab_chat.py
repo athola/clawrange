@@ -12,7 +12,7 @@ import telegram
 from app import create_app
 from commands import REGISTRY
 from commands import todo as todo_cmd
-from homelab import HOMELAB_REPLY_MARKER, service, sources
+from homelab import HOMELAB_REPLY_MARKER, sources
 from homelab.models import Census, Device, EntityState, Monitor, Observation
 from tenant_profile import Profile
 
@@ -61,7 +61,6 @@ class Recorder:
 def rig(brain_db, monkeypatch):
     """An app with a homelab profile, canned observations and a fake Telegram."""
     monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
-    service.reset_actions()
     sink = Recorder()
     monkeypatch.setattr(telegram, "notify", sink)
     fetches = []
@@ -121,8 +120,7 @@ def rig(brain_db, monkeypatch):
         return rest
 
     r.chat, r.say, r.raw = chat, say, raw
-    yield r
-    service.reset_actions()
+    return r
 
 
 # ─── extraction ─────────────────────────────────────────────────────
@@ -926,6 +924,32 @@ def test_partial_failure_names_what_was_added(todo_rig, monkeypatch):
     reply = todo_rig.say("/todo a\nb\nc")
     assert "failed" in reply and "HTTP 500" in reply
     assert "Added: a." in reply and "Not added: b; c." in reply
+
+
+def test_an_add_with_no_answer_claims_neither_way(todo_rig, monkeypatch):
+    """The item may be on the list: "Not added" would get it added twice."""
+    from errors import UpstreamError
+
+    async def second_times_out(cfg, entity_id, item, **kw):
+        todo_rig.lists[entity_id].append(item)
+        if item == "b":
+            raise UpstreamError("timed out")
+
+    monkeypatch.setattr(sources, "add_todo_item", second_times_out)
+    reply = todo_rig.say("/todo a\nb\nc")
+    assert "Not added" not in reply and "Added" not in reply
+    assert "for: b." in reply and "check before you resend" in reply
+    assert "Sent, not confirmed: a." in reply and "Not sent: c." in reply
+
+
+def test_a_refused_connection_is_a_plain_failure(todo_rig, monkeypatch):
+    from errors import UpstreamError
+
+    async def refused(cfg, entity_id, item, **kw):
+        raise UpstreamError("connection failed")
+
+    monkeypatch.setattr(sources, "add_todo_item", refused)
+    assert "Not added: a." in todo_rig.say("/todo a")
 
 
 def test_one_unreadable_list_does_not_hide_the_other(todo_rig, monkeypatch):

@@ -34,9 +34,7 @@ HA_ONLY = HomelabConfig.from_block(
 
 
 @pytest.fixture(autouse=True)
-def _fresh_actions(monkeypatch):
-    service.reset_actions()
-
+def _two_lights(monkeypatch):
     async def states(cfg, **kw):
         return (
             EntityState("light.kitchen", "on", "Kitchen"),
@@ -44,8 +42,6 @@ def _fresh_actions(monkeypatch):
         )
 
     monkeypatch.setattr(sources, "fetch_ha_states", states)
-    yield
-    service.reset_actions()
 
 
 class Sink:
@@ -414,6 +410,28 @@ async def test_confirm_reports_ha_failure_without_token(monkeypatch):
     code = await _issue()
     out = await service.confirm_action(CFG, code, T0, Sink())
     assert "failed" in out and "500" in out and TOKEN not in out
+
+
+def test_an_alert_message_is_measured_as_telegram_does():
+    """One it refuses as too long would block the outbox for good."""
+    lines = ["\U0001f525" * 200] * 20
+    text, rest = service._compose(lines)
+    assert telegram.text_units(text) <= 4096
+    assert rest and len(rest) + text.count("\n- ") == len(lines)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["timed out", "request failed (ReadError)"])
+async def test_an_action_with_no_answer_may_have_run(monkeypatch, reason):
+    """Calling it failed invites a second toggle, which undoes the first."""
+
+    async def silent(cfg, *a, **k):
+        raise UpstreamError(reason)
+
+    monkeypatch.setattr(sources, "call_ha_service", silent)
+    out = await service.confirm_action(CFG, await _issue(), T0, Sink())
+    assert "failed:" not in out and "Done" not in out
+    assert "may or may not have run" in out and "before you ask again" in out
 
 
 @pytest.mark.asyncio
