@@ -25,6 +25,10 @@ os.environ.setdefault(
 # Reddit tests exercise the keyless path, so they run with it opted in;
 # test_reddit_retired.py drops the flag to test the retired default.
 os.environ.setdefault("REDDIT_PUBLIC_FALLBACK", "1")
+# App startup renders a missing persona to openclaw/soul.md in the checkout,
+# and start.sh then keeps that file instead of rendering the real profile.
+# _isolate_soul_path moves it per test; this covers wider-scoped fixtures.
+os.environ["SOUL_PATH"] = os.path.join(_tmpdir, "soul.md")
 
 
 import pytest  # noqa: E402
@@ -174,6 +178,21 @@ def _reset_proxy_globals(monkeypatch):
         return True
 
     monkeypatch.setattr("connectivity.online", online)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_soul_path(tmp_path_factory, monkeypatch):
+    """App startup never writes a persona into the checkout."""
+    monkeypatch.setenv("SOUL_PATH", str(tmp_path_factory.mktemp("soul") / "soul.md"))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_homelab_codes(monkeypatch):
+    """No pending Home Assistant code or send history from another test."""
+    from homelab import actions, service
+
+    monkeypatch.setattr(service, "_pending", actions.new_codes())
+    monkeypatch.setattr(service, "_issued", {})
 
 
 @pytest.fixture(autouse=True)

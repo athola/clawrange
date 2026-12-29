@@ -335,3 +335,25 @@ class TestNotifyLong:
         monkeypatch.setattr(telegram, "notify", AsyncMock(return_value=False))
         ok, total = await telegram.notify_long("hi", attempts=2, _sleep=AsyncMock())
         assert (ok, total) == (0, 1)
+
+
+class TestSplitCountsTelegramUnits:
+    """Telegram's limit is in UTF-16 units: most emoji take two."""
+
+    @pytest.mark.parametrize("split", [telegram.split_text, telegram.split_sentences])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "\U0001f525" * 3900,
+            "\U0001f525 hot " * 1500,
+            "\n".join(["\U0001f525" * 90] * 60),
+            "x" * 3999 + "\U0001f525" + "y" * 10,
+        ],
+    )
+    def test_every_part_fits_and_nothing_is_lost(self, split, text):
+        parts = split(text)
+        assert all(telegram.text_units(p) <= 4096 for p in parts)
+        if split is telegram.split_text:
+            assert all(telegram.text_units(p) <= telegram.MAX_CHARS for p in parts)
+        joined = "".join("".join(p.split()) for p in parts).replace("\u2026", "")
+        assert joined == "".join(text.split())

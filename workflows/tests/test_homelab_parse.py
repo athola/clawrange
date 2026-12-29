@@ -6,18 +6,24 @@ import pytest
 
 from homelab.models import Device, EntityState, KevEntry, Monitor
 from homelab.parse import (
+    _tables,
     devices_from_census,
     entities_from_states,
     kev_entries,
     mgmt_ports_skipping,
     monitors_from_kuma,
-    parse_routeros_tables,
     parse_system_resource,
     router_version,
     safe_label,
 )
 
 # ─── RouterOS tables ────────────────────────────────────────────────
+
+
+def _rows(raw):
+    """The rows of each table in RouterOS ``print`` output."""
+    return [rows for _, rows in _tables(raw)]
+
 
 LEASES = (
     "Flags: X - disabled, R - radius, D - dynamic, B - blocked\r\n"
@@ -40,7 +46,7 @@ ARP = (
 
 
 def test_tables_split_and_flags_and_two_digit_index():
-    tables = parse_routeros_tables(LEASES + ARP)
+    tables = _rows(LEASES + ARP)
     assert len(tables) == 2
     leases, arp = tables
     assert [r["#"] for r in leases] == ["0", "1", "57"]
@@ -51,7 +57,7 @@ def test_tables_split_and_flags_and_two_digit_index():
 
 
 def test_blank_hostname_cell_is_empty_string():
-    leases = parse_routeros_tables(LEASES)[0]
+    leases = _rows(LEASES)[0]
     assert leases[1]["HOST-NAME"] == ""
     assert leases[1]["MAC-ADDRESS"] == "02:AA:BB:CC:DD:01"
 
@@ -63,13 +69,13 @@ def test_flags_absent_single_flag_column_width():
         " 0  192.0.2.10  00:00:5E:00:53:01  printer-1\n"
         " 1  192.0.2.11  00:00:5E:00:53:02  nas-1\n"
     )
-    (rows,) = parse_routeros_tables(raw)
+    (rows,) = _rows(raw)
     assert [r["HOST-NAME"] for r in rows] == ["printer-1", "nas-1"]
     assert all(r["flags"] == "" for r in rows)
 
 
 def test_crlf_and_trailing_whitespace_do_not_leak_into_cells():
-    rows = parse_routeros_tables(LEASES)[0]
+    rows = _rows(LEASES)[0]
     assert rows[0]["HOST-NAME"] == "printer-1"
     assert not any("\r" in v for r in rows for v in r.values())
     assert not any(v != v.strip() for r in rows for v in r.values())
@@ -80,16 +86,16 @@ def test_value_wider_than_header_falls_back_to_whitespace_split():
         " #   ADDRESS MAC-ADDRESS        HOST-NAME\n"
         " 0   198.51.100.200 00:00:5E:00:53:05 printer-1\n"
     )
-    (rows,) = parse_routeros_tables(raw)
+    (rows,) = _rows(raw)
     assert rows[0]["ADDRESS"] == "198.51.100.200"
     assert rows[0]["MAC-ADDRESS"] == "00:00:5E:00:53:05"
     assert rows[0]["HOST-NAME"] == "printer-1"
 
 
 def test_empty_and_garbage_input():
-    assert parse_routeros_tables("") == []
-    assert parse_routeros_tables("not a table\nat all\n") == []
-    assert parse_routeros_tables(" #   ADDRESS\n") == [[]]
+    assert _rows("") == []
+    assert _rows("not a table\nat all\n") == []
+    assert _rows(" #   ADDRESS\n") == [[]]
 
 
 def test_devices_merge_lease_and_arp_by_mac():

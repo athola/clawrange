@@ -12,7 +12,7 @@ import llm_proxy
 import telegram
 import tenant_profile
 from app import create_app, init_profile
-from homelab import service, sources
+from homelab import sources
 from homelab.models import (
     Census,
     Device,
@@ -42,7 +42,6 @@ CENSUS = Census(
 @pytest.fixture()
 def api(brain_db, monkeypatch, tmp_path):
     monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
-    service.reset_actions()
     app = create_app(brain_db=brain_db)
     # the real bearer check, not conftest's bypass
     init_profile(
@@ -51,8 +50,7 @@ def api(brain_db, monkeypatch, tmp_path):
         profile=Profile(name="t", raw={"homelab": BLOCK}),
         soul_path=str(tmp_path / "soul.md"),
     )
-    yield TestClient(app)
-    service.reset_actions()
+    return TestClient(app)
 
 
 @pytest.fixture()

@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
 import auth
+import http_body
 import telegram
 from homelab import security_service, service
 from homelab.config import HomelabConfig, warn_incomplete
@@ -155,15 +156,6 @@ def create_homelab_router(profile) -> APIRouter:
         if not cfg.configured:
             raise HTTPException(status_code=409, detail="homelab is not configured")
 
-    async def _body(request: Request) -> dict[str, Any]:
-        try:
-            raw = await request.json()
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid JSON body") from None
-        if not isinstance(raw, dict):
-            raise HTTPException(status_code=400, detail="Body must be a JSON object")
-        return raw
-
     # Snooze and quiet mode (TR-031): they only keep the watch's own
     # Telegram alerts quiet; nothing in Home Assistant or Kuma changes.
     @router.get("/homelab/mutes")
@@ -173,7 +165,7 @@ def create_homelab_router(profile) -> APIRouter:
     @router.post("/homelab/snooze")
     async def snooze(request: Request, cfg: HomelabConfig = config):
         _need_config(cfg)
-        body = await _body(request)
+        body = await http_body.json_object(request)
         try:
             return await service.snooze(
                 request.app.state.brain_db,
@@ -187,7 +179,7 @@ def create_homelab_router(profile) -> APIRouter:
     @router.post("/homelab/quiet")
     async def quiet(request: Request, cfg: HomelabConfig = config):
         _need_config(cfg)
-        body = await _body(request)
+        body = await http_body.json_object(request)
         try:
             return await service.quiet(request.app.state.brain_db, body.get("minutes"))
         except ValueError as exc:

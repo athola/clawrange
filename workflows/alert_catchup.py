@@ -12,6 +12,8 @@ import re
 from datetime import datetime, timedelta
 from typing import Any
 
+from apscheduler.triggers.cron import CronTrigger
+
 import telegram
 import tenant_profile
 from clock import local_label, utcnow
@@ -42,6 +44,49 @@ ITEM_CHARS = 300
 SOURCE_CHARS = 60
 # Written for Markdown, shown here as plain text.
 _ESCAPE = re.compile(r"\\([_*`\[])")
+
+
+def _next_fire(brain_db, schedule_id: str, after: datetime) -> datetime | None:
+    """When the schedule fires next after ``after``; None when it cannot say."""
+    import scheduler  # imports this module
+
+    row = brain_db.get_schedule(schedule_id)
+    if row is None:
+        return None
+    tz_name = tenant_profile.operator_timezone(fallback="UTC")
+    trigger = CronTrigger(**scheduler._parse_cron(row["cron"]), timezone=tz_name)
+    return trigger.get_next_fire_time(None, after)
+
+
+def _rerun_delivered(brain_db, rows: list[dict[str, Any]]) -> set[int]:
+    """Failed reports whose schedule ran again and got the report through.
+
+    Only a ``catch_up: true`` schedule is run again after a failed delivery,
+    with a whole new report. One delivered after the next regular fire is
+    another edition and stands for nothing. A part of the new report that
+    did not arrive is a row of its own.
+    """
+    import scheduler
+
+    settled: set[int] = set()
+    for source in scheduler.catch_up_ids() & {r["source"] for r in rows}:
+        sent = [
+            a["updated_at"]
+            for a in brain_db.list_alerts(
+                hours=LOG_KEPT.days * 24, limit=200, source=source
+            )
+            if a["delivered"] and a["caught_up_at"] is None
+        ]
+        for row in (r for r in rows if r["source"] == source):
+            until = _next_fire(
+                brain_db, source, datetime.fromisoformat(row["created_at"])
+            )
+            if until is not None and any(
+                row["updated_at"] < at and datetime.fromisoformat(at) < until
+                for at in sent
+            ):
+                settled.add(row["id"])
+    return settled
 
 
 def _settled_down(rows: list[dict[str, Any]], before: datetime) -> list[dict[str, Any]]:
@@ -94,6 +139,15 @@ async def catch_up(brain_db, now: datetime | None = None) -> int:
     now = now or utcnow()
     brain_db.settle_superseded_alerts(CUMULATIVE)
     logged = brain_db.missed_alerts(since=now - LOG_KEPT, exclude=SELF_RETRYING)
+    try:
+        rerun = _rerun_delivered(brain_db, logged)
+    except Exception:
+        # Saying something twice beats not saying it.
+        logger.exception("catch-up: could not check for reports sent again")
+        rerun = set()
+    if rerun:
+        brain_db.mark_caught_up(sorted(rerun))
+        logged = [r for r in logged if r["id"] not in rerun]
     start = (now - WINDOW).isoformat()
     missed = [r for r in logged if r["updated_at"] >= start]
     rows = _settled_down(missed, now - MIN_AGE)

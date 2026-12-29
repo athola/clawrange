@@ -68,6 +68,11 @@ def _parse_row(line: str, names: list[str], starts: list[int]) -> dict[str, str]
 
 
 def _tables(raw: str) -> list[tuple[list[str], list[dict[str, str]]]]:
+    """RouterOS 7 ``print`` output: column names and rows of each table.
+
+    Each row maps column name to cell text, plus ``#`` (the index) and
+    ``flags`` (the letters between index and first column).
+    """
     tables: list[tuple[list[str], list[dict[str, str]]]] = []
     header: tuple[list[str], list[int]] | None = None
     for line in raw.splitlines():
@@ -82,15 +87,6 @@ def _tables(raw: str) -> list[tuple[list[str], list[dict[str, str]]]]:
             if row:
                 tables[-1][1].append(row)
     return tables
-
-
-def parse_routeros_tables(raw: str) -> list[list[dict[str, str]]]:
-    """Parse RouterOS 7 ``print`` output; one list of row dicts per table.
-
-    Each row maps column name to cell text, plus ``#`` (the index) and
-    ``flags`` (the letters between index and first column).
-    """
-    return [rows for _, rows in _tables(raw)]
 
 
 def _norm_mac(value: str) -> str | None:
@@ -355,12 +351,15 @@ def plain_label(text: str, limit: int = 40) -> str:
     return clean
 
 
+def escape_markdown(text: str) -> str:
+    """``text`` with the specials of Telegram's legacy Markdown escaped."""
+    return "".join("\\" + ch if ch in _MD_SPECIALS else ch for ch in text)
+
+
 def safe_label(text: str, limit: int = 40) -> str:
     """Make an attacker-chosen string safe to put in a Telegram message.
 
-    ``plain_label``, then legacy Markdown specials are backslash-escaped so
-    one odd hostname cannot make Telegram reject the whole message.
+    ``plain_label``, then ``escape_markdown`` so one odd hostname cannot make
+    Telegram reject the whole message.
     """
-    return "".join(
-        "\\" + ch if ch in _MD_SPECIALS else ch for ch in plain_label(text, limit)
-    )
+    return escape_markdown(plain_label(text, limit))

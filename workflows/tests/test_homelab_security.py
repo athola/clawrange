@@ -1,6 +1,7 @@
 """Security health, hardening plan and confirmed monitoring settings."""
 
 import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -1241,3 +1242,71 @@ async def test_the_notice_counts_every_cancelled_change(brain_db):
 def test_cancelled_says_how_many_and_the_real_limit(dropped, text):
     exc = codes_mod.Cancelled(dropped, attempts=4)
     assert exc.sentence("change") == text
+
+
+# ─── counts are not the display cap; approval text is literal ───────
+
+
+def test_counts_are_not_cut_with_the_lists():
+    state = _state()
+    for n in range(40):
+        state.known_macs[f"00:00:5E:00:60:{n:02X}"] = NOW.isoformat()
+    kev = tuple(
+        KevEntry(f"CVE-2001-{n:04d}", "2024-01-02", "RouterOS", "x", "x")
+        for n in range(30)
+    )
+    out = security.security_summary(
+        _obs(census=replace(_obs().census, kev=kev)), state, WatchConfig()
+    )
+    new = out["network"]["new_devices"]
+    said = {f["key"]: f["text"] for f in out["findings"]}
+    total = new["in_window"] - new["in_window_randomized"]
+    assert total >= 40 and len(new["in_window_universal"]) == security.DEVICE_CAP
+    assert said["devices:new"].startswith(f"{total} new device(s)")
+    step = next(
+        s for s in security.hardening_plan(out)["steps"] if s["id"] == "update-routeros"
+    )
+    assert step["why"].startswith("30 MikroTik KEV entries")
+
+
+def test_a_partly_read_port_scan_is_not_called_a_closed_port():
+    obs = _obs(census=replace(_obs().census, mgmt_ports=(22,)))
+    state = replace(_state(), baseline_ports=[22, 8291])
+    part = {**obs.errors, "census.ports": "1 malformed open entries skipped"}
+    out = security.security_summary(replace(obs, errors=part), state, WatchConfig())
+    assert out["network"]["mgmt_ports"]["closed"] == []
+    keys = {f["key"] for f in out["findings"]}
+    assert "ports:changed" not in keys and "census:part:ports" in keys
+
+
+@pytest.mark.asyncio
+async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
+    """Unescaped, Telegram reads the underscores as italics and drops them."""
+    security_service.reset()
+    sent = []
+
+    async def sink(text):
+        sent.append(text)
+        return True
+
+    entity = "binary_sensor.front_door_tamper_x"
+    change = {"kind": "ignore_entity", "op": "add", "value": entity}
+    cfg = HomelabConfig.from_block({})
+    out = await security_service.propose(
+        brain_db, cfg, change, dry_run=False, now=NOW, notify=sink
+    )
+    escaped = entity.replace("_", "\\_")
+    assert f"Ignore {escaped}:" in sent[0]
+    # The API reply is not Markdown.
+    assert f"Ignore {entity}:" in out["plan"]["summary"]
+    code = re.search(r"\b\d{6}\b", sent[0]).group()
+    await security_service.confirm(brain_db, cfg, code, now=NOW, notify=sink)
+
+    # A rollback quotes the earlier summary: escaped once, not twice.
+    later = NOW + timedelta(minutes=5)
+    out = await security_service.propose(
+        brain_db, cfg, {"kind": "rollback"}, dry_run=False, now=later, notify=sink
+    )
+    assert f"Roll back: Ignore {escaped}:" in sent[1]
+    assert f"Roll back: Ignore {entity}:" in out["plan"]["summary"]
+    security_service.reset()

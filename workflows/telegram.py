@@ -26,8 +26,8 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# Telegram rejects a sendMessage body over 4096 chars; stay a little under
-# so the plain-text retry never tips a chunk over the edge.
+# Telegram rejects a sendMessage body over 4096 UTF-16 units (text_units);
+# stay a little under so an ellipsis never tips a chunk over the edge.
 MAX_CHARS = 4000
 
 # Bot API timeouts: message sends, and the fire-and-forget typing/delete calls.
@@ -189,22 +189,32 @@ def text_units(text: str) -> int:
     return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
+def _fitting(text: str, limit: int) -> int:
+    """How many leading characters of ``text`` fit in ``limit`` units."""
+    units = 0
+    for i, ch in enumerate(text):
+        units += 2 if ord(ch) > 0xFFFF else 1
+        if units > limit:
+            return i
+    return len(text)
+
+
 def split_text(text: str, limit: int = MAX_CHARS) -> list[str]:
-    """Split a long report into sendable chunks.
+    """Split a long report into chunks of at most ``limit`` UTF-16 units.
 
     Packs whole paragraphs, then whole lines, so a `[title](url)` line is
     never cut in half. Only a single line longer than `limit` is hard-split,
     at a word boundary when it has one.
     """
-    if len(text) <= limit:
+    if text_units(text) <= limit:
         return [text]
 
     pieces: list[str] = []
     for line in text.split("\n"):
-        while len(line) > limit:
-            cut = line.rfind(" ", 0, limit)
+        while (end := _fitting(line, limit)) < len(line):
+            cut = line.rfind(" ", 0, end)
             if cut <= 0:
-                cut = limit
+                cut = end
             pieces.append(line[:cut].rstrip())
             line = line[cut:].lstrip()
         pieces.append(line)
@@ -213,7 +223,7 @@ def split_text(text: str, limit: int = MAX_CHARS) -> list[str]:
     current = ""
     for piece in pieces:
         candidate = f"{current}\n{piece}" if current else piece
-        if len(candidate) <= limit:
+        if text_units(candidate) <= limit:
             current = candidate
             continue
         if current.strip():
@@ -235,22 +245,23 @@ def split_sentences(text: str, limit: int = MAX_CHARS) -> list[str]:
     parts carry an ellipsis prefix so a burst of messages reads as one item
     flowing on rather than unrelated entries.
     """
-    if len(text) <= limit:
+    if text_units(text) <= limit:
         return [text]
     parts: list[str] = []
     rest = text
     while rest:
-        if len(rest) <= limit:
+        end = _fitting(rest, limit)
+        if end == len(rest):
             parts.append(rest)
             break
-        head = rest[:limit]
+        head = rest[:end]
         cut = max(
             head.rfind(". "), head.rfind("! "), head.rfind("? "), head.rfind("\n")
         )
-        if cut < limit // 2:
+        if cut < end // 2:
             cut = head.rfind(" ")
         if cut <= 0:
-            cut = limit
+            cut = end - 1
         parts.append(rest[: cut + 1].rstrip())
         rest = rest[cut + 1 :].lstrip()
     # Exactly one marker on every continuation part.
