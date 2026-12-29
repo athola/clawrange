@@ -9,6 +9,9 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 import auth
@@ -18,15 +21,16 @@ import llm_proxy
 import reddit_search
 import reddit_web
 import research
+import research_router
 import scheduler as scheduler_mod
 import telegram
 import tenant_profile
 from alerts_api import router as alerts_router
-from brain import create_brain_router
+from brain import Limit, create_brain_router
 from brain_db import BrainDB, TaskStatus
 from crm import get_adapter
 from crm_api import create_crm_router
-from errors import UpstreamError
+from errors import UpstreamError, describe
 from generators import seed_from_profile
 from homelab_api import create_homelab_router
 from llm_proxy import router as llm_router
@@ -101,7 +105,9 @@ def init_profile(
     the resolved profile. A profile-load failure (e.g. a misspelled
     ``CLAWRANGE_PROFILE``) does not crash boot: it logs at ERROR, sets
     ``app.state.profile_error`` (``/healthz`` then reports degraded) and leaves
-    the baseline (no seeds, no CRM) untouched. ``http_client`` is injectable so
+    the baseline (no seeds, no CRM) untouched. A failure while seeding is
+    reported the same way and the rest of the profile still loads: the API
+    that can repair the row must come up. ``http_client`` is injectable so
     the connector-sync route can be tested offline.
     """
     app.state.profile_error = None
@@ -121,7 +127,11 @@ def init_profile(
             return None
 
     app.state.profile = profile
-    seed_from_profile(brain_db, profile)
+    try:
+        seed_from_profile(brain_db, profile)
+    except Exception as exc:
+        app.state.profile_error = f"{profile.name}: seeding failed: {describe(exc)}"
+        logger.exception("init_profile: seeding %s failed", profile.name)
 
     # Render the persona only when no soul.md is present, so hand-edits and
     # the marketing verbatim soul are never clobbered on restart. Rendered
@@ -398,7 +408,7 @@ async def tier_notify():
     floor = llm_proxy.OPENROUTER_BALANCE_FLOOR
     lines.append(f"\nBalance: {llm_proxy.describe_balance()} (floor: ${floor:.2f})")
     lines.append(f"Last used: {llm_proxy._last_tier_used or 'none'}")
-    lines.append("Paid fallback: off (send !paid or !claude to enable)")
+    lines.append("Paid fallback: off (add !paid at the end of a message to use it)")
 
     text = "\n".join(lines)
     with telegram.alert_source("tier"):
@@ -718,7 +728,12 @@ async def scan_github(body: GithubScan, brain_db: Brain):
         traffic = await github_search.get_self_traffic(
             project["owner"], project["repo"]
         )
-        return {"traffic": traffic.model_dump() if traffic else None}
+        if traffic is None:
+            reason = await research_router.traffic_unavailable(
+                project["owner"], project["repo"]
+            )
+            raise HTTPException(status_code=502, detail=reason)
+        return {"traffic": traffic.model_dump()}
 
     topic = body.topic
     if not topic:
@@ -845,7 +860,7 @@ def healthz_research():
 
 
 @router.get("/research/sessions")
-def list_research_sessions(brain_db: Brain, limit: int = 25):
+def list_research_sessions(brain_db: Brain, limit: Limit = 25):
     """List recent research sessions, newest first."""
     sessions = brain_db.list_research_sessions(limit=limit)
     return {"sessions": sessions, "total": len(sessions)}
@@ -858,6 +873,36 @@ def get_research_session(session_id: str, brain_db: Brain):
     if not session:
         raise HTTPException(status_code=404, detail="Research session not found")
     return session
+
+
+# ─── Text That Cannot Be Stored ───────────────────────────────────
+
+
+async def _refuse_half_character(request: Request, exc: Exception) -> JSONResponse:
+    """422 for a JSON body holding half an emoji (a lone UTF-16 surrogate).
+
+    Text cut by length in JavaScript ends in one. It cannot be encoded, so
+    neither SQLite nor a response takes it. Raised by anything else, the
+    error stays a server error.
+    """
+    # Starlette's cached body. Reading it here instead would wait for ever on
+    # a request whose body was never sent, or is already consumed.
+    body = getattr(request, "_json", None)
+    try:
+        json.dumps(body, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        detail = "text holds half a character (a lone surrogate, often a cut emoji)"
+        return JSONResponse(status_code=422, content={"detail": detail})
+    raise exc
+
+
+async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
+    """FastAPI's 422, which repeats the input and so can fail on it too."""
+    assert isinstance(exc, RequestValidationError)
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError as encode_exc:
+        return await _refuse_half_character(request, encode_exc)
 
 
 # ─── App Factory ──────────────────────────────────────────────────
@@ -883,6 +928,8 @@ def create_app(brain_db: BrainDB | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    app.add_exception_handler(UnicodeEncodeError, _refuse_half_character)
+    app.add_exception_handler(RequestValidationError, _validation_error)
     db = brain_db if brain_db is not None else open_brain()
     app.state.brain_db = db
 
