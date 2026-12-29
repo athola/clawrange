@@ -5331,6 +5331,10 @@ class TestTierHintBoundary:
             ("look at foo!claude bar", None),
             ("see https://x.io/a!paid", None),
             ("!claudette is a name", None),
+            ("tidy the !paid-invoices folder", None),
+            ("close the !sub-task", None),
+            ("answer in depth !paid", "openrouter-paid"),
+            ("answer in depth (short) !paid.", "openrouter-paid"),
         ],
     )
     def test_boundaries(self, text, expected):

@@ -1,5 +1,8 @@
 """The filter that keeps private and poisoned turns from every model."""
 
+import json
+import time
+
 import pytest
 
 import llm_proxy
@@ -58,3 +61,39 @@ def test_a_deferral_is_dropped_but_a_tool_call_never_is():
     deferral = _turn("assistant", text)
     call = _turn("assistant", text, tool_calls=[{"id": "1"}])
     assert llm_proxy._forwardable_history([deferral, call]) == [call]
+
+
+LABELS = {
+    "2026.11 context": "Conversation info: ⟦openclaw:ctx⟧\n",
+    "metadata": "Conversation info (untrusted metadata):\n",
+    "context": "Replied message (untrusted, for context):\n",
+    "timestamp": "[Sun 2026-11-29 15:04 CST] Conversation info: ⟦openclaw:ctx⟧\n",
+}
+
+
+@pytest.mark.parametrize("shape", [str, _parts], ids=["text", "parts"])
+@pytest.mark.parametrize("label", LABELS.values(), ids=LABELS.keys())
+@pytest.mark.parametrize(
+    "marker", [HOMELAB_REPLY_MARKER, LEDGER_REPLY_MARKER, *REGISTRY.markers()]
+)
+def test_a_private_reply_quoted_in_metadata_is_dropped(marker, label, shape):
+    """Wherever it sits in the block, in a past turn and in the current one."""
+    quote = {"id": 7, "reply": {"to": [{"body": f"> {marker}\n#4 $1,250 acme```}}"}]}}
+    block = f"{label}```json\n{json.dumps(quote, indent=2)}\n```\n\n"
+    turns = [
+        _turn("user", shape(CTX + block + "what is this?")),
+        _turn("assistant", "Something private."),
+        _turn("user", shape(block + "and now?")),
+    ]
+    assert llm_proxy._forwardable_history(turns) == [
+        _turn("user", shape(CTX + "what is this?")),
+        turns[1],
+        _turn("user", shape("and now?")),
+    ]
+
+
+@pytest.mark.parametrize("start", ["", CTX], ids=["alone", "after a block"])
+def test_a_long_run_of_blanks_is_read_quickly(start):
+    began = time.perf_counter()
+    llm_proxy._forwardable_history([_turn("user", start + " " * 50_000)])
+    assert time.perf_counter() - began < 2

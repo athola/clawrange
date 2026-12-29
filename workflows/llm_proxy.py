@@ -685,9 +685,12 @@ def _sanitize_response(text: str) -> str:
 
 # Text that needs no spaces: URLs, and the scripts written without them
 # (Thai, Lao, Tibetan, Burmese, Khmer, Japanese and Chinese, with their
-# punctuation and full-width forms).
+# punctuation and full-width forms), and hashes, keys and tokens: 32 or more
+# such characters with a digit and no long run of lowercase, as words have.
 _SPACELESS_TEXT = re.compile(
     r"https?://\S+"
+    r"|(?<![A-Za-z0-9+/=_-])(?=[A-Za-z+/=_-]*[0-9])"
+    r"(?![A-Za-z0-9+/=_-]*[a-z]{15})[A-Za-z0-9+/=_-]{32,}"
     r"|[\u0e00-\u0fff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u9fff"
     r"\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]+"
 )
@@ -826,7 +829,7 @@ def _detect_tier_hint(messages: list[dict]) -> str | None:
     """
     text = _get_last_user_message(messages).lower()
     for keyword, tier in TIER_HINTS.items():
-        if re.search(rf"(?<!\S)!{re.escape(keyword)}\b", text):
+        if re.search(rf"(?<!\S)!{re.escape(keyword)}(?![\w-])", text):
             return tier
     return None
 
@@ -913,11 +916,17 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
 # or, since OpenClaw 2026.11, "<label>: ⟦openclaw:ctx⟧\n```json...", where
 # 2026.11.6 also puts the timestamp envelope in front of the label. Several
 # blocks can stack (Conversation info, Sender, ...): all leading ones go.
-_OPENCLAW_META_RE = re.compile(
-    r"^(?:[^\n]*(?:\(untrusted metadata\)\s*:|:\s*⟦openclaw:[a-z_-]+⟧)"
-    r"\s*```json\s*\{.*?\}\s*```\s*)+",
-    re.DOTALL | re.IGNORECASE,
+# A block ends at a fence that starts its own line: JSON has no raw newline
+# inside a string, so quoted text cannot fake that. Any "(untrusted ...)"
+# label counts: which one OpenClaw puts on a quoted reply is not known.
+# The possessive "*+" keeps a long run of blanks from being tried every way.
+_OPENCLAW_META_BLOCK = (
+    r"[^\n]*(?:\(untrusted[^()\n]*\)\s*:|:\s*⟦openclaw:[a-z_-]+⟧)"
+    r"\s*```json\s*\{.*?\}[ \t\r]*\n[ \t]*```\s*+"
 )
+_META_FLAGS = re.DOTALL | re.IGNORECASE
+_OPENCLAW_META_BLOCK_RE = re.compile(_OPENCLAW_META_BLOCK, _META_FLAGS)
+_OPENCLAW_META_RE = re.compile(rf"^\s*+(?:{_OPENCLAW_META_BLOCK})+", _META_FLAGS)
 
 
 # OpenClaw 2026.8+ appends a separate user message carrying runtime context
@@ -1846,12 +1855,21 @@ async def _answer_by_code(
         if pasted is not None:
             return pasted
 
-    # Intercept !help — return full command reference
-    last_line = msg_lower.rstrip().rsplit("\n", 1)[-1].strip()
-    if msg_lower in _HELP_COMMANDS or last_line in _HELP_COMMANDS:
+    task_action = chat_commands._extract_task_command(last_user_msg)
+    marketing_cmd = chat_commands._extract_marketing_command(last_user_msg)
+    persona_args = chat_commands._extract_persona_command(last_user_msg)
+
+    # Intercept !help and /tier, also on the last line (the text above it may
+    # be an envelope we do not know). Not below a command that takes the whole
+    # message: its last line is part of its text.
+    owns_text = (
+        task_action is not None or marketing_cmd is not None or persona_args is not None
+    )
+    asked = "" if owns_text else msg_lower.rsplit("\n", 1)[-1].strip()
+    if asked in _HELP_COMMANDS:
         return chat_commands._handle_help()
 
-    if msg_lower in _TIER_COMMANDS or last_line in _TIER_COMMANDS:
+    if asked in _TIER_COMMANDS:
         return await chat_commands._handle_tier_command()
 
     # Intercept heartbeat messages — run checks in Python instead of LLM
@@ -1864,7 +1882,6 @@ async def _answer_by_code(
     # Intercept !task commands — enqueue, list, cancel, reprioritize. On the
     # last line of other text only a read runs: that text may be quoted, so
     # a write is refused, and never handed to a model (TR-027).
-    task_action = chat_commands._extract_task_command(last_user_msg)
     if task_action is None:
         raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
         task_action = chat_commands._extract_task_command(raw_last_line)
@@ -1876,7 +1893,6 @@ async def _answer_by_code(
         )
 
     # Intercept marketing commands (/sched, /scan, /projects, /marketing)
-    marketing_cmd = chat_commands._extract_marketing_command(last_user_msg)
     if marketing_cmd is not None:
         return await chat_commands._dispatch_marketing_command(
             marketing_cmd,
@@ -1886,7 +1902,6 @@ async def _answer_by_code(
 
     # Intercept !persona / !learn (alias, TR-013) — explicit feedback and
     # on-demand reflection
-    persona_args = chat_commands._extract_persona_command(last_user_msg)
     if persona_args is not None:
         return await chat_commands._dispatch_persona_command(
             persona_args,
@@ -2013,10 +2028,50 @@ def _is_poisoned(msg: dict) -> bool:
     )
 
 
+def _without_private_quotes(text: str) -> str:
+    """``text`` minus each leading metadata block that quotes a private reply.
+
+    Replying to a [ledger] or [homelab] message in Telegram can put its text
+    in the user turn's metadata; what the user typed stays.
+    """
+    meta = _OPENCLAW_META_RE.match(text)
+    if meta is None:
+        return text
+    kept = [
+        block
+        for block in _OPENCLAW_META_BLOCK_RE.findall(meta.group())
+        if not any(marker in block for marker in _REPLY_MARKERS)
+    ]
+    return "".join(kept) + text[meta.end() :]
+
+
+def _forwardable_turn(msg: dict) -> dict:
+    """The message as a model may see it: a user turn loses private quotes."""
+    if msg.get("role") != "user":
+        return msg
+    content = msg.get("content")
+    if isinstance(content, str):
+        return {**msg, "content": _without_private_quotes(content)}
+    if isinstance(content, list):
+        parts = [
+            {**part, "text": _without_private_quotes(part["text"])}
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+            else part
+            for part in content
+        ]
+        return {**msg, "content": parts}
+    return msg
+
+
 def _forwardable_history(messages: list[dict]) -> list[dict]:
     """The chat history a model may see: no turn that code answered (money,
-    lists, homelab names) and no poisoned assistant turn."""
-    return [m for m in messages if not _is_code_answered(m) and not _is_poisoned(m)]
+    lists, homelab names), none of its text quoted in a later turn, and no
+    poisoned assistant turn."""
+    return [
+        _forwardable_turn(m)
+        for m in messages
+        if not _is_code_answered(m) and not _is_poisoned(m)
+    ]
 
 
 @router.post("/v1/chat/completions")
