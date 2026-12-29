@@ -62,7 +62,7 @@ _FOR_RE = re.compile(r"\bfor\b", re.IGNORECASE)
 # GPU memory sizes a title states ("6GB", "24 GB"); RAM lots run larger.
 _GB_RE = re.compile(r"\b(\d{1,3})\s?gb\b", re.IGNORECASE)
 
-# "$1,049.99", "USD 499", "$1.2k". The k must end the word: "$500 K80", "$20kit".
+# "$1,049.99", "USD 499", "$1.2k". The k must end the word ("$900 K80").
 AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+(?=[kK]\b)|\.\d{2})?(?:[kK]\b)?"
 _PRICE_RE = re.compile(rf"(?:\$|\bUSD\s?)\s?(?P<amount>{AMOUNT})")
 
