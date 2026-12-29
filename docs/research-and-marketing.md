@@ -187,9 +187,13 @@ The topic is queue text, so the bridged session is locked down: only
 the `WebSearch`, `WebFetch`, `Skill` and `Agent` tools exist and are
 pre-approved (`--tools`, `--allowedTools`, `--permission-mode
 dontAsk`), no MCP server config is loaded (`--strict-mcp-config`), and
-it runs in an empty temporary directory rather than the repo. It cannot
-read files or run commands, and the bridge removes `PROXY_AUTH_TOKEN`
-from its environment, so it never holds a credential for the queue.
+it runs in an empty temporary directory rather than the repo. No tool
+can read files or run commands. The CLI itself attaches any file an
+`@path` in the prompt names, before a tool runs, so the bridge writes
+every `@` in a topic as `(at)`: `@scope/pkg` is researched as
+`(at)scope/pkg`. It writes backticks as `'` for the same reason. The
+bridge removes `PROXY_AUTH_TOKEN` from the session's environment, so it
+never holds a credential for the queue.
 
 A rejected token is not an outage. When workflows answers 401 or 403,
 the bridge logs `rejected the request ... set PROXY_AUTH_TOKEN for the

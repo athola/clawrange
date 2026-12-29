@@ -73,6 +73,16 @@ COMPLETE_ATTEMPTS = 5
 COMPLETE_BACKOFF_SECS = 2.0
 _UNSAFE_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
+# The CLI attaches the file an "@path" in the prompt names before any tool
+# runs, so --tools cannot stop it, and an absolute path beats the empty
+# working directory. A slash command also runs !`command` in its text.
+# Rewritten, not rejected: "@scope/pkg" and "a@b.com" are fair topics, and
+# no pattern has to guess which "@" the CLI expands. The lookalikes are here
+# in case the CLI normalizes them.
+_PROMPT_SYNTAX = str.maketrans(
+    {"@": "(at)", "\uff20": "(at)", "\ufe6b": "(at)", "`": "'"}
+)
+
 _TOME_PATTERNS = (
     re.compile(r"^research:tome:\s*(?P<topic>.+)$", re.IGNORECASE),
     re.compile(r"^\[research:tome\]\s*(?P<topic>.+)$", re.IGNORECASE),
@@ -149,7 +159,7 @@ def run_tome_research(claude_bin: str, topic: str, timeout: int) -> tuple[int, s
     cmd = [
         claude_bin,
         "--print",
-        f"/tome:research {topic}",
+        f"/tome:research {topic.translate(_PROMPT_SYNTAX)}",
         f"--tools={tools}",
         f"--allowedTools={tools}",
         "--permission-mode",
