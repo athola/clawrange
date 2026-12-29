@@ -11,6 +11,7 @@ import pytest
 import generators
 import reddit_search
 import reddit_web
+import scheduler
 import telegram
 from crm.sqlite_adapter import SQLiteCRM
 from reddit_search import RedditPost
@@ -201,6 +202,20 @@ async def test_the_crm_digest_status_counts_failed_queries(
     )
     status = brain_db.get_schedule("cd")["last_status"]
     assert status.startswith(start) and names in status
+
+
+@pytest.mark.asyncio
+async def test_an_undelivered_crm_digest_is_retried_even_when_every_query_failed(
+    brain_db, wire, crm
+):
+    """The boot catch-up re-runs a failed delivery, not an error."""
+    brain_db.upsert_schedule("cd", "CD", "crm_digest", "0 8 * * *")
+    wire.ok = False
+    await generators.crm_digest_generator(
+        brain_db, queries=["nope"], profile=crm_profile(), crm=crm, schedule_id="cd"
+    )
+    status = brain_db.get_schedule("cd")["last_status"]
+    assert scheduler.status_kind(status) == "delivery_failed"
 
 
 @pytest.mark.asyncio

@@ -1784,7 +1784,8 @@ async def crm_digest_generator(
     sent, total = await telegram.notify_long(digest)
     counts = f"{len(queries)} queries" + (f", {failed} failed" if failed else "")
     status = _delivery_status(sent, total, counts)
-    if failed and failed == len(queries):
+    # A failed delivery keeps its own status: the boot catch-up retries it.
+    if failed and failed == len(queries) and sent == total:
         status = f"error: no query worked; {status}"
     _record_status(brain_db, schedule_id, status, now)
     return digest
