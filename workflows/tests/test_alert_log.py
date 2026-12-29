@@ -595,20 +595,9 @@ def test_tier_notify_records_as_tier(client, log, sent, monkeypatch):
 # ─── homelab: the confirmation code stays on Telegram ───────────────
 
 
-@pytest.fixture()
-def actions():
-    """The homelab module's pending codes, clean before and after."""
+def test_a_homelab_confirmation_code_never_reaches_the_log(monkeypatch, log, sent):
     from homelab import service
 
-    service.reset_actions()
-    yield service
-    service.reset_actions()
-
-
-def test_a_homelab_confirmation_code_never_reaches_the_log(
-    monkeypatch, log, sent, actions
-):
-    service = actions
     cfg = AsyncMock()
     cfg.configured = {"ha"}
     monkeypatch.setattr(service, "authorize", lambda rules, svc, ent: None)
@@ -629,8 +618,10 @@ def test_a_homelab_confirmation_code_never_reaches_the_log(
     assert log == []
 
 
-def test_request_action_defaults_to_the_private_notifier(actions):
-    default = inspect.signature(actions.request_action).parameters["notify"].default
+def test_request_action_defaults_to_the_private_notifier():
+    from homelab import service
+
+    default = inspect.signature(service.request_action).parameters["notify"].default
     assert default is telegram.notify_private
 
 
