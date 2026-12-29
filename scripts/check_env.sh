@@ -4,7 +4,8 @@
 #
 # Docker Compose reads NAME=Jane Doe as one value; the shell runs Doe as a
 # command. This refuses the lines the shell would run, redirect or fail on,
-# and says which. It never prints a value.
+# and says which. A value the shell only cuts short or changes gets a warning:
+# installs start with those today. It never prints a value.
 file="${1:-.env}"
 [ -f "$file" ] || exit 0
 
@@ -13,6 +14,8 @@ function bad(line, name, why) {
   printf "ERROR: %s line %d%s %s.\n", file, line, (name == "" ? "" : ": " name), why
   problems++
 }
+
+function change(why) { if (changed == "") changed = why }
 
 # Is the $ at the front of s safe? Sets skip to the characters it covers.
 function dollar(s,    c, name, depth, k) {
@@ -33,7 +36,7 @@ function dollar(s,    c, name, depth, k) {
     if (index(substr(s, 1, skip), "$(") || index(substr(s, 1, skip), "`")) return 0
     return c != "}" || (name in known) || (name in ENVIRON)
   }
-  if (c == "$") { skip = 2; return 1 }
+  if (c == "$") { skip = 2; change("has $$, which the shell replaces with a number"); return 1 }
   if (c !~ /[A-Za-z_]/) return 1
   match(s, /^.[A-Za-z0-9_]+/)
   skip = RLENGTH
@@ -50,6 +53,7 @@ function scan(s,    i, c, rest, first) {
       if (c == SQ) quote = ""
     } else if (c == "\\") {
       if (i == length(s) && quote == "") return "ends in a backslash, which joins the next line to it"
+      if (quote == "") change("has a backslash, which the shell drops")
       i++
     } else if (c == "`") {
       return "has a backquote, which runs a command"
@@ -64,7 +68,10 @@ function scan(s,    i, c, rest, first) {
     } else if (c == " " || c == "\t" || c == ";" || c == "&") {
       rest = substr(s, i + 1)
       sub(/^[ \t]+/, "", rest)
-      if (rest == "" || substr(rest, 1, 1) == "#") return ""
+      if (rest == "" || substr(rest, 1, 1) == "#") {
+        if (c == ";" || c == "&") change("has a " c ", where the shell ends the value")
+        return ""
+      }
       return "has " (c == ";" || c == "&" ? "a " c : "a space") " outside quotes"
     } else if (index("|<>()", c)) {
       return "has a " c " outside quotes"
@@ -83,6 +90,7 @@ function scan(s,    i, c, rest, first) {
 {
   if (quote == "") {
     start = NR
+    changed = ""
     line = $0
     sub(/^[ \t]+/, "", line)
     if (line == "" || substr(line, 1, 1) == "#") next
@@ -106,6 +114,9 @@ function scan(s,    i, c, rest, first) {
   if (why != "") {
     bad(start, name, why)
     quote = ""
+  }
+  if (quote == "" && why == "" && changed != "") {
+    printf "WARNING: %s line %d: %s %s. Put it in single quotes.\n", file, start, name, changed
   }
   known[name] = 1
 }

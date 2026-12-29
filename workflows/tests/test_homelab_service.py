@@ -421,7 +421,9 @@ def test_an_alert_message_is_measured_as_telegram_does():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["timed out", "request failed (ReadError)"])
+@pytest.mark.parametrize(
+    "reason", ["timed out", "request failed (ReadError)", "HTTP 502", "HTTP 504"]
+)
 async def test_an_action_with_no_answer_may_have_run(monkeypatch, reason):
     """Calling it failed invites a second toggle, which undoes the first."""
 

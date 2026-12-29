@@ -560,6 +560,20 @@ def test_restart_reads_env_before_it_stops_anything(makefile):
     assert "compose down" not in host.calls
 
 
+@pytest.mark.parametrize(
+    "line",
+    ["PROXY_AUTH_TOKEN=", "OPENCLAW_GATEWAY_TOKEN=testbed-token-change-me"],
+)
+def test_restart_stops_nothing_when_start_would_refuse_a_token(makefile, line):
+    host, make = makefile
+    host.stub("docker", _docker(connector="true"))
+    (host.root / ".env").write_text(ENV + line + "\n")
+    proc = make("restart")
+    assert proc.returncode != 0
+    assert line.split("=")[0] in proc.stdout + proc.stderr
+    assert "compose down" not in host.calls and "rm -f" not in host.calls
+
+
 def test_connector_starts_on_the_old_image_when_the_build_fails(makefile):
     host, make = makefile
     host.stub("docker", _docker(build="1"))

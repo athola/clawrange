@@ -36,13 +36,12 @@ def _has_more(resp: httpx.Response, data: Any, returned: int) -> bool:
         return True
     if not isinstance(data, dict):
         return False
-    paging = data.get("paging")
-    if data.get("next") or data.get("has_more"):
-        return True
-    if isinstance(paging, dict) and paging.get("next"):
+    nested = [data.get(k) for k in ("paging", "links", "_links", "meta")]
+    blocks = [data, *(b for b in nested if isinstance(b, dict))]
+    if any(b.get(k) for b in blocks for k in ("next", "next_page", "has_more")):
         return True
     # An empty page means the filter worked, whatever the total counts.
-    totals = (data.get("total"), data.get("count"))
+    totals = [b.get(k) for b in blocks for k in ("total", "total_count", "count")]
     return returned > 0 and any(isinstance(n, int) and n > returned for n in totals)
 
 

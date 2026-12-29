@@ -178,7 +178,7 @@ sink:
 A sync that fetched rows but could store none of them (no row survived the
 transform, or none has the `upsert_key`) is an error, not "0 written". One
 connector runs once at a time: a second start while it runs is refused
-(409 from the API, an error status on the schedule).
+(409 from the API, a `skipped` status on the schedule).
 
 ## 4. CRM: storing and querying
 
@@ -212,9 +212,12 @@ so switching backends is a one-line profile change:
   skipped, so a re-sync never duplicates remote leads. An update leaves
   out `created_at`. A list response must be a list of records or
   `{"results": [...]}`; anything else is an error. So is a lookup that finds
-  no match in a reply that says it has more pages (a `next` link, `has_more`,
-  or a `total`/`count` above the records sent): the CRM must honour the
-  filter or return every record.
+  no match in a reply that says it has more pages: a `Link` header, or
+  `next`, `next_page` or `has_more`, or a `total`, `total_count` or `count`
+  above the records sent, at the top level or under `paging`, `links`,
+  `_links` or `meta`. A CRM that ignores the filter and sends one page
+  without saying so still gets duplicates: it must honour the filter or
+  return every record.
 
 To plug in a brand-new CRM, implement `CRMAdapter` in
 `workflows/crm/<your>_adapter.py` and register it in `crm/adapter.py`'s
@@ -267,7 +270,9 @@ schedules:
 The scheduler passes each generator its own row id as `schedule_id`, so
 kwargs never need to repeat it (a value given there is overridden).
 
-`cron` takes five cron fields, read in the operator timezone. Day-of-week
+`cron` takes five cron fields, read in the operator timezone. Avoid the hour
+after midnight for a daily job: in a zone with clock changes the scheduler
+skips it once, on the day after the spring change. Day-of-week
 `0` and `7` are **Sunday**, as in standard cron, and names work too:
 `"0 16 * * sun"` runs Sundays at 16:00. One difference from standard cron:
 when both day-of-month and day-of-week are set, both must match (standard
@@ -282,15 +287,17 @@ Profiles are validated at load time. A setting that could never work is a
 
 - an unknown source, sink or adapter kind, or an unknown key in `ledger`;
 - a schedule whose `kind` is not a registered generator, that names an
-  undefined connector or query template, or that needs a `crm` block the
-  profile lacks; a digest template must have a default for every parameter;
+  undefined connector, or that needs a `crm` block the profile lacks;
+- a `crm_digest` that can run none of its `queries` (a digest gives no
+  parameters, so each template needs a default for every one);
 - a query template whose SQL is empty, not read-only, malformed or uses a
   parameter it does not declare, or whose parameter default is invalid;
 - with `adapter: rest`, an endpoint that is not `METHOD /path`, or a
   connector's object without `create` and `list`.
 
 A setting that is only ignored is logged as a warning: a repeated connector,
-schedule or template name (the first is used), a mapping to a field the
+schedule or template name (the first is used), a digest query that cannot
+run while others can, a mapping to a field the
 SQLite CRM does not store, and SQL that names a table or column the bundled
 schema lacks (your database may have it).
 

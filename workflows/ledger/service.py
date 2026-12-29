@@ -34,8 +34,8 @@ NOT_CONFIGURED = "The ledger is not configured (no `ledger` block in the profile
 
 _MONTH_RE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])", re.ASCII)
 _INT_RE = re.compile(r"\d{1,9}", re.ASCII)
-# A dash or two (phone keyboards turn "--" into one long dash) before a word.
-_OPTION_RE = re.compile(r"(?:--?|[\u2013\u2014])[A-Za-z]")
+# Dashes of any kind (phone keyboards turn "--" into a long one) before a word.
+_OPTION_RE = re.compile(r"[-\u2010-\u2015\u2212]+[A-Za-z]")
 
 
 @dataclass(frozen=True)
@@ -78,7 +78,7 @@ def _pop_flags(tokens: list[str], *flags: str) -> list[str | None]:
     looks like an option is refused: as note text it would leave a permanent
     entry with the wrong date or category."""
     values = [_pop_flag(tokens, flag) for flag in flags]
-    for word in tokens:
+    for word in [*(v for v in values if v), *tokens]:
         if _OPTION_RE.match(word):
             raise LedgerError(
                 f"cannot read option '{word}'; use {' or '.join(flags)} once,"

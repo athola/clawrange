@@ -780,9 +780,10 @@ async def request_action(
 def _may_have_run(exc: UpstreamError) -> bool:
     """The request may have reached Home Assistant though no answer came back.
 
-    A refused connection never carried it, and an HTTP status is an answer.
+    A refused connection never carried it, and an HTTP status is an answer,
+    except from a proxy in front that says Home Assistant gave it none.
     """
-    return str(exc).startswith((TIMED_OUT, REQUEST_FAILED))
+    return str(exc).startswith((TIMED_OUT, REQUEST_FAILED, "HTTP 502", "HTTP 504"))
 
 
 async def confirm_action(

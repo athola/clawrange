@@ -304,6 +304,5 @@ then deactivate the user. To undo the monitoring side, restore
 scripts' `.bak-2026-11-21` copies if you want) and rerun step 4's compose
 command. The extra `router.json` and `kev-mikrotik.json` files are harmless
 if left. While `scanjson` is attached to `clawrange-homelab`, stopping clawrange
-cannot remove the network: `make stop-prod` prints "has active endpoints"
-and `make stop` hides the error. That is expected, and the next start reuses
+cannot remove the network and prints "has active endpoints". That is expected, and the next start reuses
 the network.

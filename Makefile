@@ -11,8 +11,8 @@
 
 # make does not read .env. Recipes that resolve profile ${VAR}s or call the
 # bearer-protected API source it first (values are never echoed). A line the
-# shell would run or cut short stops the target: carrying on would drop the
-# value without a word.
+# shell would run or fail on stops the target: carrying on would drop the
+# value without a word. One it only changes gets a warning.
 CHECK_ENV = if [ -f .env ]; then ./scripts/check_env.sh .env || exit 1; fi
 LOAD_ENV = $(CHECK_ENV); if [ -f .env ]; then set -a; . ./.env; set +a; fi
 
@@ -48,10 +48,10 @@ stop-clean: ## Stop all services and remove volumes
 
 # Stopping removes the Claude connector, so bring it back if it was running.
 # It needs only workflows, so a start that gave up waiting for OpenClaw does
-# not leave Claude without its endpoint. .env is checked before the stop: a
-# value `start` refuses must not leave the stack down.
+# not leave Claude without its endpoint. start's own checks run before the
+# stop: a value `start` refuses must not leave the stack down.
 restart: ## Restart the dev stack, and the Claude connector if it was running
-	@$(CHECK_ENV)
+	@./scripts/start.sh --ensure-soul
 	@connector=$$(docker inspect -f '{{.State.Running}}' msp-connector 2>/dev/null); \
 	$(MAKE) stop || exit 1; \
 	rc=0; $(MAKE) start || rc=1; \

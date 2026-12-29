@@ -24,6 +24,7 @@ from typing import Any
 
 from .findings import SOURCE_LABELS, STALE_PARTS, is_ignored
 from .models import (
+    FLOOD_MAX,
     SOURCES,
     Census,
     EntityState,
@@ -76,7 +77,7 @@ KNOWN_PORTS = {**PLAINTEXT_SERVICES, **ADMIN_SERVICES, 53: "dns"}
 THRESHOLDS: dict[str, tuple[int, int]] = {
     "unavailable_after_minutes": (5, 1440),
     "census_max_age_hours": (1, 168),
-    "flood_threshold": (2, 100),
+    "flood_threshold": (2, FLOOD_MAX),
     "battery_low": (5, 90),
     "source_down_after": (1, 20),
 }

@@ -43,16 +43,11 @@ GOOD = [
     "export PORT",
     "KEY=ab#cd",
     "KEY=#start",
-    r"KEY=a\ b",
-    r"KEY=dom\user",
     "KEY='pa$$w`rd(;&|<>\"'",
     'KEY="a;b&c|d (e)"',
     r'KEY="a\"b\$c"',
-    "KEY=pa$$word",
     "KEY=ab$",
     "KEY=100$%",
-    "KEY=ab;",
-    "KEY=ab& # note",
     "DIR=$HOME/state",
     "DIR=${HOME}/state",
     "DIR=~/state",
@@ -81,6 +76,30 @@ def test_a_file_that_works_today_still_works(tmp_path, text):
             check=False,
         )
         assert (run.returncode, run.stdout) == (0, "1\n"), run.stderr
+
+
+# Files with these start today, with another value than the one written.
+CHANGED = [
+    "KEY=ab;",
+    "KEY=ab;#1",
+    "KEY=ab& # note",
+    "KEY=pa$$word",
+    'KEY="pa$$word"',
+    r"KEY=dom\user",
+    r"KEY=a\ b",
+]
+
+
+@pytest.mark.parametrize("text", CHANGED)
+@pytest.mark.parametrize("awk", ["awk", "mawk", "gawk"])
+def test_a_value_the_shell_changes_is_named_but_not_refused(tmp_path, text, awk):
+    if not shutil.which(awk):
+        pytest.skip(f"{awk} missing")
+    proc = check(tmp_path, f"A=1\n{text}\n", awk=awk)
+    assert proc.returncode == 0
+    assert proc.stderr.count("WARNING") == 1
+    assert "line 2: KEY" in proc.stderr and "single quotes" in proc.stderr
+    assert text.split("=")[1] not in proc.stderr
 
 
 BAD = [

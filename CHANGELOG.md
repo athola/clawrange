@@ -85,10 +85,11 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 - **Restart the host Claude bridge** (`make claude-bridge`, or its systemd
   unit) to get the transcript fix.
-- **Some `.env` lines are refused.** A line the shell would run or cut
-  short stops `make start` and every target that reads `.env`, with its
-  line number and name. Put double quotes around values with spaces or
-  shell characters.
+- **Some `.env` lines are refused.** A line the shell would run or fail
+  on stops `make start` and every target that reads `.env`, with its line
+  number and name. A value the shell would cut short or change gets a
+  warning. Put single quotes around such values, or double quotes if the
+  value holds a single quote.
 - **Hand-added OpenClaw agents and providers are removed** from the live
   `openclaw.json` at the next start. Put them in the template first.
 - **Production restarts** use `make stop-prod`, `make start-prod`, then
@@ -97,7 +98,7 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   and profiles refuse a schedule that lacks a required kwarg (`pipeline`
   needs `connector`) or names a date that never comes. A page slug may not
   be blank or end in a sub-resource name (`/links`, `/tags`, `/timeline`,
-  `/versions`, `/chunks`, `/graph`). List limits above 1000 and text with
+  `/versions`, `/chunks`, `/graph`) or in `/links/<x>` or `/tags/<x>`. List limits above 1000 and text with
   half an emoji are 422.
 - **Time windows are `15m`, `24h` or `7d`.** `since` on `/scan/reddit` and
   `/research`, and the pulse `window`, take any number of `m`, `h` or `d`.
@@ -269,13 +270,15 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
     item or home action with no answer is reported as unsure, not failed.
     A snooze can be ended while its source is down. No false "unavailable",
     "no heartbeat" or "ports closed" alert after the machine slept or a
-    scan was partly unreadable. The security summary gives full counts. A
+    scan was partly unreadable. `flood_threshold` is 19 at most, so a burst
+    fits the outbox. The security summary gives full counts. A
     clock that steps back no longer blocks confirmation codes.
   - Ledger: `/ledger` refuses an option it cannot read (`--date=...`,
     `--category`) instead of saving it as a note under today's date.
   - CRM: a sync that could store no row is an error, repeated rows are
     merged, and one connector syncs once at a time (409 for a second one).
-    On the REST adapter paged lookups no longer create duplicate leads,
+    On the REST adapter a lookup that says it has more pages stops the
+    sync instead of creating duplicate leads,
     `created_at` survives an update, and `GET /crm/leads` is 502 when the
     CRM is down.
   - Paper sleeves: a run fails, instead of losing the month's decision,

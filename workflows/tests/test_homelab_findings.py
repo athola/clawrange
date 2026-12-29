@@ -915,6 +915,27 @@ def test_a_gap_in_checks_is_not_downtime():
     assert "unavailable for 30+ min" in texts(alerts)
 
 
+def test_a_device_down_at_every_check_alerts_though_it_keeps_restarting():
+    """A boot loop moves last_changed all the time; the checks saw no gap."""
+    state, _ = run(WatchState(), obs(ha=(ent("sensor.a"),), configured={"ha"}))
+    fired = []
+    for minute in range(5, 65, 5):
+        seen = _gone(at(minute - minute % 20))
+        state, alerts = run(state, obs(at(minute), ha=seen, configured={"ha"}))
+        state = WatchState.from_dict(state.to_dict())
+        fired += [minute] * len(alerts)
+    assert fired == [35]
+
+
+def test_a_failed_read_counts_as_a_gap():
+    state, _ = run(WatchState(), obs(ha=(ent("sensor.a"),), configured={"ha"}))
+    state, _ = run(state, obs(at(5), ha=_gone(at(4)), configured={"ha"}))
+    for minute in (10, 15, 20, 25, 30):
+        state, _ = run(state, obs(at(minute), configured={"ha"}))
+    state, alerts = run(state, obs(at(35), ha=_gone(at(33)), configured={"ha"}))
+    assert "unavailable for" not in texts(alerts)
+
+
 @pytest.mark.parametrize("changed", [None, at(4), at(hours=20)])
 def test_an_unhelpful_last_changed_does_not_delay_the_alert(changed):
     """Missing, from before the first check, or ahead of our clock."""

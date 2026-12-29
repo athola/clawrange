@@ -288,6 +288,11 @@ def _source_ok(st: WatchState, source: str, alerts: list[Alert]) -> None:
 # ─── Home Assistant ─────────────────────────────────────────────────
 
 
+# Longer than this between two reads of Home Assistant and nobody was looking
+# (the watch runs every 5 minutes).
+CHECK_GAP = timedelta(minutes=12)
+
+
 def _ha(
     st: WatchState,
     obs: Observation,
@@ -309,14 +314,18 @@ def _ha(
     }
     st.ha_alerted = [k for k in st.ha_alerted if k in bad]
     changed = {e.entity_id: e.last_changed for e in obs.ha}
+    last_read = parse_time(st.ha_read_at)
+    gap = last_read is None or obs.now - last_read > CHECK_GAP
+    st.ha_read_at = obs.now.isoformat()
     for entity_id in bad:
         since = parse_time(st.ha_unavailable_since.get(entity_id))
         moved = changed[entity_id]
         if since is None:
             # Also for a stored time that does not parse, or it never alerts.
             since = obs.now
-        elif moved is not None and since < moved <= obs.now:
-            # It came back and failed again while nothing was checked.
+        elif gap and moved is not None and since < moved <= obs.now:
+            # It came back and failed again while nothing was checked. Without
+            # a gap, a device that keeps restarting would never alert.
             since = moved
         st.ha_unavailable_since[entity_id] = since.isoformat()
     if first:

@@ -15,6 +15,7 @@ from app import create_app, init_profile
 from homelab import findings, security, security_service, service, sources
 from homelab.config import HomelabConfig
 from homelab.models import (
+    FLOOD_MAX,
     Census,
     Device,
     EntityState,
@@ -193,7 +194,7 @@ def test_overrides_only_add_and_stay_in_bounds():
             "kev_reviewed": ["cve-2023-30799", "junk"],
             "ignore_entities": ["sensor.a", "sensor.b", "light.*", "BAD"],
             "thresholds": {
-                "flood_threshold": 50,
+                "flood_threshold": 15,
                 "battery_low": 0,
                 "census_max_age_hours": True,
             },
@@ -201,7 +202,7 @@ def test_overrides_only_add_and_stay_in_bounds():
     )
     assert out.kev_reviewed == {"CVE-2018-14847", "CVE-2023-30799"}
     assert out.ignore_entities == ("sensor.a", "sensor.b")
-    assert out.flood_threshold == 50
+    assert out.flood_threshold == 15
     assert out.battery_low == watch.battery_low
     assert out.census_max_age_hours == watch.census_max_age_hours
 
@@ -308,12 +309,12 @@ def test_dry_run_is_the_default_and_changes_nothing(api, telegram_sink):
     r = api.post(
         "/homelab/settings/propose",
         headers=AUTH,
-        json={"kind": "threshold", "name": "flood_threshold", "value": 25},
+        json={"kind": "threshold", "name": "flood_threshold", "value": 15},
     )
     assert r.status_code == 200
     body = r.json()
     assert body["dry_run"] is True and "code_sent" not in body
-    assert body["plan"]["settings"]["after"]["thresholds"] == {"flood_threshold": 25}
+    assert body["plan"]["settings"]["after"]["thresholds"] == {"flood_threshold": 15}
     assert telegram_sink == []
     assert (
         api.get("/homelab/settings", headers=AUTH).json()["overrides"]["thresholds"]
@@ -397,7 +398,7 @@ def test_accept_ports_rebaselines_and_rolls_back(
 def test_a_stale_proposal_is_refused(api, telegram_sink):
     # Two threshold proposals both plan cleanly on their own: only the
     # summary re-check can tell the second one went stale.
-    for value in (25, 30):
+    for value in (15, 18):
         api.post(
             "/homelab/settings/propose",
             headers=AUTH,
@@ -737,7 +738,7 @@ def test_route_throttles_codes(api, telegram_sink):
 
 
 @pytest.mark.parametrize(
-    ("value", "ok"), [(1, False), (2, True), (100, True), (101, False)]
+    ("value", "ok"), [(1, False), (2, True), (19, True), (20, False)]
 )
 def test_threshold_bounds(value, ok):
     raw = {"kind": "threshold", "name": "flood_threshold", "value": value}
@@ -746,6 +747,12 @@ def test_threshold_bounds(value, ok):
     else:
         with pytest.raises(ValueError):
             security.validate_change(raw)
+
+
+def test_a_burst_below_the_flood_threshold_fits_the_outbox():
+    assert FLOOD_MAX < service.OUTBOX_CAP
+    block = {"home_assistant": {"flood_threshold": 30}}
+    assert HomelabConfig.from_block(block).watch.flood_threshold == FLOOD_MAX
 
 
 def test_bool_value_is_refused():
@@ -813,7 +820,7 @@ def test_override_lists_are_capped():
         ("source_down_after", 1, True),
         ("battery_low", 10, False),  # profile 20: looser
         ("battery_low", 40, True),
-        ("flood_threshold", 50, True),  # grouping only: either way
+        ("flood_threshold", 15, True),  # grouping only: either way
         ("flood_threshold", 3, True),
     ],
 )

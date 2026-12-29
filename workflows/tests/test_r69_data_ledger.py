@@ -146,3 +146,20 @@ def test_an_option_it_cannot_read_records_nothing(brain_db, text, word):
 def test_a_note_may_hold_dashes(brain_db, note):
     assert _say(brain_db, USD, f"add 5 income acme {note}").startswith("Recorded")
     assert store.get(brain_db, 1)["note"] == note
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "--cat --category food",
+        "--date --cat food",
+        "\u2013\u2013date 2026-11-30",
+        "-\u2014date 2026-11-30",
+        "---date 2026-11-30",
+        "\u2212\u2212date 2026-11-30",
+    ],
+)
+def test_every_shape_of_a_mistyped_option_is_refused(brain_db, words):
+    reply = _say(brain_db, USD, f"add 5 expense acme {words}")
+    assert "cannot read option" in reply
+    assert _say(brain_db, USD, "list").endswith("no entries")

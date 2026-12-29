@@ -200,8 +200,8 @@ Tailscale and Caddy gateway.
   git submodules
 - `scripts/`: Bash scripts for lifecycle and testing. `grant.sh` copies one
   file into `data/openclaw-grants`, the only host files OpenClaw can read
-  (TR-024). `check_env.sh` refuses a `.env` line the shell would run or cut
-  short, by line and name, before start and every make target that reads
+  (TR-024). `check_env.sh` refuses a `.env` line the shell would run or fail
+  on, and warns about a value it would change, by line and name, before start and every make target that reads
   `.env`
 - `tests/`: Python validation suite (`validate_stack.py`)
 - `docs/`: testbed and deployment guides, the multi-tenant, homelab
@@ -315,7 +315,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   `GET/POST .../links`, `DELETE .../links/{link_id}`, `GET/POST .../tags`,
   `DELETE .../tags/{tag_name}`, `GET .../versions`, `GET .../chunks`,
   `GET .../graph`. See `workflows/brain.py`. Slugs may contain `/`
-  (`client/acme`) but not end in a sub-resource name; search `mode` is `hybrid` (default), `keyword` or
+  (`client/acme`) but not end in a sub-resource name
+  (or `/links/<x>`, `/tags/<x>`); search `mode` is `hybrid` (default), `keyword` or
   `vector`; graph `depth` defaults to 2, capped at 5, and
   at most 500 pages come back (`truncated` says when more were left out). No embeddings route lives
   here: the backfill job writes page vectors, and `POST /v1/embeddings`
