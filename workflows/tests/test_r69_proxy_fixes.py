@@ -617,11 +617,17 @@ async def test_a_better_answer_wins_over_a_deferral(monkeypatch):
 
 
 def test_a_deferral_is_returned_when_the_other_tiers_hang(say, monkeypatch):
-    async def hang():
-        await asyncio.sleep(30)
+    real = llm_proxy._handle_non_streaming
 
-    monkeypatch.setattr(llm_proxy, "REQUEST_DEADLINE", 0.2)
-    _provider(monkeypatch, {"claude-sub": ok_reply(DEFERRAL), "openrouter": hang})
+    async def out_of_time(*args, **kwargs):
+        await real(*args, **kwargs)
+        raise TimeoutError  # as the request deadline does, without the wait
+
+    monkeypatch.setattr(llm_proxy, "_handle_non_streaming", out_of_time)
+    _provider(
+        monkeypatch,
+        {"claude-sub": ok_reply(DEFERRAL), "openrouter": httpx.Response(500)},
+    )
     assert say("wifi drops") == DEFERRAL
 
 
