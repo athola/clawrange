@@ -1055,6 +1055,26 @@ class TestNonAnswerDetection:
             "I need to research this first, then I'll give you a real answer."
         )
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "First, restart the router, then wait two minutes. Let me know if it "
+            "still drops.",
+            "Preheat the oven to 400F first, then roast for 25 minutes. Prepare "
+            "the sauce while it cooks.",
+            "Yes. First run `make start`, then check the config. Let me know how "
+            "it goes!",
+            "I'll keep that in context. First pick is the N100 box, then the Pi 5.",
+            "Load the config, read the log carefully, then start with the router.",
+        ],
+    )
+    def test_passes_short_instructions(self, text):
+        assert not llm_proxy._is_non_answer(text)
+
+    def test_detects_a_promise_with_a_curly_apostrophe(self):
+        text = "I\u2019ll gather the context and research this properly."
+        assert llm_proxy._is_non_answer(text)
+
     def test_passes_normal_response(self):
         from llm_proxy import _is_non_answer
 

@@ -375,6 +375,23 @@ class TestAlertDedup:
         assert descs.count("Investigate tier recovery: openrouter-free") == 1
 
 
+class TestTierRecoveryNote:
+    TASK = "Investigate tier recovery: claude-sub"
+
+    def test_recovered_only_after_a_success(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr(llm_proxy.time, "monotonic", lambda: now[0])
+        for _ in range(llm_proxy.CIRCUIT_FAILURE_THRESHOLD):
+            llm_proxy._fail("claude-sub", "HTTP 502")
+        assert "TRIPPED" in heartbeat._status_alert_result(self.TASK, 50.0)
+        now[0] += 600
+        note = heartbeat._status_alert_result(self.TASK, 50.0)
+        assert "recovered" not in note
+        assert "not tried again since it failed (HTTP 502)" in note
+        llm_proxy._record_success("claude-sub")
+        assert "recovered" in heartbeat._status_alert_result(self.TASK, 50.0)
+
+
 # ─── #30: unknown balance raises one alert ────────────────────────
 
 

@@ -115,6 +115,12 @@ ALLOWED_BODY_FIELDS = {
 _circuit_state: dict[str, dict] = {}
 CIRCUIT_FAILURE_THRESHOLD = 3
 CIRCUIT_COOLDOWN_SECONDS = 60
+# A rate limit keeps the tier closed until its reset, but never longer than
+# this: a reset read from an error text can be wrong.
+RATE_LIMIT_MAX_CLOSED = 3600
+# The subscription names no reset time and its limits last hours; each try
+# costs a claude start-up before the free tiers get the message.
+PREFERRED_LIMIT_CLOSED = 600
 
 
 def _circuit_open(tier_name: str, probe: bool = True) -> bool:
@@ -125,7 +131,8 @@ def _circuit_open(tier_name: str, probe: bool = True) -> bool:
     re-trips immediately (the failure count is still at threshold); a success
     closes the breaker. ``probe=False`` is a read-only status check that
     never claims the probe slot. Claim only right before the call, and give
-    the slot back with ``_release_probe`` when the call ends.
+    the slot back with ``_release_probe`` when the call ends. After a rate
+    limit the cooldown lasts until ``open_until``.
     """
     state = _circuit_state.get(tier_name)
     if not state:
@@ -135,6 +142,8 @@ def _circuit_open(tier_name: str, probe: bool = True) -> bool:
     now = time.monotonic()
     if now - state["last_failure"] < CIRCUIT_COOLDOWN_SECONDS:
         return True
+    if now < state.get("open_until", 0.0):
+        return True
     # Half-open: one probe at a time (a probe that never reports back is
     # considered lost after another cooldown).
     probe_at = state.get("probe_at")
@@ -143,6 +152,16 @@ def _circuit_open(tier_name: str, probe: bool = True) -> bool:
     if probe:
         state["probe_at"] = now
     return False
+
+
+def _awaiting_retry(tier_name: str) -> bool:
+    """True when a tripped tier may be tried again but has not answered yet."""
+    state = _circuit_state.get(tier_name)
+    return (
+        state is not None
+        and state["failures"] >= CIRCUIT_FAILURE_THRESHOLD
+        and not _circuit_open(tier_name, probe=False)
+    )
 
 
 def _release_probe(tier_name: str) -> None:
@@ -166,13 +185,24 @@ def _record_failure(tier_name: str) -> None:
 
 def _record_success(tier_name: str) -> None:
     _circuit_state.pop(tier_name, None)
+    _tier_failure_reason.pop(tier_name, None)
 
 
-def _record_rate_limit(tier_name: str) -> None:
-    """Trip circuit breaker immediately — a 429 is an explicit 'stop calling'."""
+def _record_rate_limit(tier_name: str, reset_seconds: int | None = None) -> None:
+    """Trip circuit breaker immediately — a 429 is an explicit 'stop calling'.
+
+    It stays open until the reset, when one is known.
+    """
+    if reset_seconds is None:
+        preferred = any(
+            t["name"] == tier_name and t.get("preferred") for t in CONFIG["tiers"]
+        )
+        reset_seconds = PREFERRED_LIMIT_CLOSED if preferred else 0
+    now = time.monotonic()
     _circuit_state[tier_name] = {
         "failures": CIRCUIT_FAILURE_THRESHOLD,
-        "last_failure": time.monotonic(),
+        "last_failure": now,
+        "open_until": now + min(reset_seconds, RATE_LIMIT_MAX_CLOSED),
     }
 
 
@@ -184,6 +214,8 @@ _balance_cache: dict[str, float | None] = {"remaining": None, "checked_at": None
 _BALANCE_CHECK_INTERVAL = 300  # re-check at most every 5 minutes
 _BALANCE_FAILURE_BACKOFF = 60  # after a failed lookup, wait this long to retry
 _BALANCE_CHECK_TIMEOUT = 10  # seconds for the /credits lookup
+# While lookups fail, the last good balance counts as known for this long.
+_BALANCE_MAX_AGE = 3600
 # Outcome of the most recent lookup, for describe_balance(): monotonic time of
 # the last success, and the last failure reason (cleared on success).
 _balance_status: dict[str, Any] = {"ok_at": None, "error": None}
@@ -215,6 +247,18 @@ def describe_balance() -> str:
     return f"{amount} ({age}; lookup failing: {error})"
 
 
+def _known_balance() -> float | None:
+    """The cached balance, or None once lookups have failed for too long."""
+    ok_at = _balance_status.get("ok_at")
+    if (
+        _balance_status.get("error")
+        and ok_at is not None
+        and time.monotonic() - ok_at > _BALANCE_MAX_AGE
+    ):
+        return None
+    return _balance_cache.get("remaining")
+
+
 async def _check_openrouter_balance() -> float | None:
     """Return remaining OpenRouter balance from the credits API, or None.
 
@@ -222,18 +266,19 @@ async def _check_openrouter_balance() -> float | None:
     balance is the difference, read straight from the API so it stays true
     after deposits and top-ups (no locally-configured constant to drift).
     Cached for _BALANCE_CHECK_INTERVAL; on failure falls back to the last
-    known value.
+    known value, for at most _BALANCE_MAX_AGE. None (unknown) holds paid chat
+    and paid search and raises the alert; the free tiers go on.
     """
     now = time.monotonic()
     checked_at = _balance_cache.get("checked_at")
     # None means "never checked": due now, even on a host whose monotonic
     # clock is younger than the interval.
     if checked_at is not None and now - checked_at < _BALANCE_CHECK_INTERVAL:
-        return _balance_cache.get("remaining")
+        return _known_balance()
 
     api_key = os.getenv("OPENROUTER_API_KEY", "")
     if not api_key:
-        return _balance_cache.get("remaining")
+        return _known_balance()
 
     try:
         async with httpx.AsyncClient(timeout=_BALANCE_CHECK_TIMEOUT) as client:
@@ -260,7 +305,7 @@ async def _check_openrouter_balance() -> float | None:
     _balance_cache["checked_at"] = (
         now - _BALANCE_CHECK_INTERVAL + _BALANCE_FAILURE_BACKOFF
     )
-    return _balance_cache.get("remaining")
+    return _known_balance()
 
 
 # ─── Notification Debouncing ──────────────────────────────────────
@@ -439,10 +484,10 @@ def _fail(tier_name: str, reason: str) -> None:
     _note_failure(tier_name, reason)
 
 
-def _note_breaker_open(tier_name: str) -> None:
+def _breaker_open_reason(tier_name: str) -> str:
     """A tier skipped behind its open breaker still says what tripped it."""
     cause = _tier_failure_reason.get(tier_name)
-    _failures()[tier_name] = f"{cause} (breaker open)" if cause else "breaker open"
+    return f"{cause} (breaker open)" if cause else "breaker open"
 
 
 def describe_last_failure() -> str:
@@ -510,7 +555,10 @@ def _error_meta(resp: httpx.Response) -> tuple[dict, str]:
     if not isinstance(error, dict):
         return {}, ""
     meta = error.get("metadata")
-    return (meta if isinstance(meta, dict) else {}), str(error.get("message") or "")
+    meta = dict(meta) if isinstance(meta, dict) else {}
+    if not isinstance(meta.get("raw"), str):
+        meta.pop("raw", None)  # read as text below
+    return meta, str(error.get("message") or "")
 
 
 def _message_reset(msg: str) -> tuple[int, str] | None:
@@ -715,18 +763,23 @@ def _is_garbled(text: str) -> bool:
 #
 # Detection counts how many DEFERRAL SIGNALS appear in a short response.
 # Each signal is a compiled regex that handles verb conjugation
-# (read/reading, load/loading, etc.). 3+ signals = non-answer.
+# (read/reading, load/loading, etc.). 3+ signals = non-answer, but only when
+# one of them is a promise in the first person: "first restart the router,
+# then check the config" is an answer.
 
+_PROMISE_SIGNALS = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\blet me\b(?!\s+know\b)",
+        r"\bi['’]ll\b",
+        r"\bi (?:need|have|want) to\b",
+        r"\bbefore i\b",
+    )
+]
 _DEFERRAL_SIGNALS = [
     re.compile(p, re.IGNORECASE)
     for p in (
         # Deferral structure
-        r"\blet me\b",
-        r"\bi'?ll\b",
-        r"\bi (?:need|have|want) to\b",
-        r"\bfirst\b",
-        r"\bthen\b",
-        r"\bbefore i\b",
         r"\bhold on\b",
         # Agent actions (with conjugation)
         r"\bstartup\b",
@@ -746,7 +799,7 @@ _DEFERRAL_SIGNALS = [
         r"\bidentity\b",
         # Meta qualifiers (padding without substance)
         r"\bproperly\b",
-        r"\bthoroughly?\b",
+        r"\bthorough(?:ly)?\b",
         r"\bcarefully\b",
         r"\b(?:real|right|good|proper)\s+answer\b",
     )
@@ -764,15 +817,17 @@ def _is_non_answer(text: str) -> bool:
     """Detect short responses where the model defers instead of answering.
 
     Counts deferral signal matches (compiled regexes that handle verb
-    conjugation). 3+ signals in a response under 300 chars with no
-    customer-facing action = non-answer.
+    conjugation). 3+ signals, a first-person promise among them, in a
+    response under 300 chars with no customer-facing action = non-answer.
     """
     if len(text) > 300:
         return False
     if _CUSTOMER_ACTIONS.search(text):
         return False
-    hits = sum(1 for signal in _DEFERRAL_SIGNALS if signal.search(text))
-    return hits >= 3
+    promises = sum(1 for signal in _PROMISE_SIGNALS if signal.search(text))
+    if not promises:
+        return False
+    return promises + sum(1 for s in _DEFERRAL_SIGNALS if s.search(text)) >= 3
 
 
 # One source of truth: the provider URLs come from models.json (a missing
@@ -1089,7 +1144,7 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
             # Last gate, so a claimed half-open probe is always really used.
             if _circuit_open(tier_name):
                 logger.info("background LLM: skip %s: breaker open", tier_name)
-                _note_breaker_open(tier_name)
+                _failures()[tier_name] = _breaker_open_reason(tier_name)
                 continue
             inflight[:] = [tier_name]
             text = await _background_attempt(
@@ -1180,7 +1235,7 @@ async def _background_attempt(
             _release_probe(tier_name)
             return None
         if _is_rate_limited(resp):
-            _record_rate_limit(tier_name)
+            _record_rate_limit(tier_name, _get_reset_seconds(resp))
         else:
             _record_failure(tier_name)
         logger.warning(
@@ -1233,7 +1288,6 @@ async def _background_attempt(
         _fail(tier_name, cause)
         return None
     _record_success(tier_name)
-    _tier_failure_reason.pop(tier_name, None)
     return text
 
 
@@ -1291,7 +1345,7 @@ async def _search_budget(tier_name: str = SEARCH_TIER) -> float | None:
         return None
     if _circuit_open(tier_name):
         logger.info("background search: skip: %s breaker open", tier_name)
-        _note_breaker_open(tier_name)
+        _failures()[tier_name] = _breaker_open_reason(tier_name)
         return None
     return budget
 
@@ -1472,11 +1526,17 @@ def _spawn_background(coro) -> asyncio.Task:
 # ─── Single-Tier Attempt ─────────────────────────────────────────
 
 
+# Replies held back as deferrals, with the tier each came from.
+Deferred = list[tuple[str, JSONResponse]]
+
+
 async def _try_single_tier(
     tier: dict,
     body: dict,
     status_msg_id: int | None = None,
     failures: dict[str, str] | None = None,
+    forced: bool = False,
+    deferred: Deferred | None = None,
 ) -> tuple[JSONResponse | None, tuple[str, int | None] | None]:
     """Attempt one provider tier. Returns (response, rate_limit_info).
 
@@ -1489,7 +1549,9 @@ async def _try_single_tier(
 
     The half-open breaker probe is claimed here, right before the call: a
     tier that waits behind the preferred one must not hold it, and another
-    request may have taken it in the meantime.
+    request may have taken it in the meantime. ``forced`` (the message named
+    this tier) tries it even while its breaker is open. A reply that reads as
+    a deferral counts as no answer, but is kept in ``deferred``.
     """
     tier_name = tier["name"]
     provider = tier["provider"]
@@ -1498,8 +1560,13 @@ async def _try_single_tier(
     api_key = os.getenv(provider_config["env_key"], "")
     reasons = failures if failures is not None else {}
 
-    if _circuit_open(tier_name):
-        reasons[tier_name] = "breaker open after repeated failures"
+    def fail(reason: str) -> None:
+        """Count a failure and keep why, for the background path too."""
+        _record_failure(tier_name)
+        reasons[tier_name] = _tier_failure_reason[tier_name] = reason
+
+    if not forced and _circuit_open(tier_name):
+        reasons[tier_name] = _breaker_open_reason(tier_name)
         return None, None
 
     if status_msg_id:
@@ -1522,8 +1589,7 @@ async def _try_single_tier(
                 timeout=PROVIDER_TIMEOUT,
             )
         except TimeoutError:
-            _record_failure(tier_name)
-            reasons[tier_name] = f"no reply within {PROVIDER_TIMEOUT}s"
+            fail(f"no reply within {PROVIDER_TIMEOUT}s")
             _background_notify(tier_name, f"Timeout on {tier_name}")
             return None, None
 
@@ -1564,8 +1630,7 @@ async def _try_single_tier(
                 print(
                     f"[PROXY] garbled response from {tier_name} — skipping", flush=True
                 )
-                _record_failure(tier_name)
-                reasons[tier_name] = "garbled reply"
+                fail("garbled reply")
                 return None, None
 
             if not first_content.strip():
@@ -1574,8 +1639,7 @@ async def _try_single_tier(
                     f"sanitization — skipping",
                     flush=True,
                 )
-                _record_failure(tier_name)
-                reasons[tier_name] = "empty reply"
+                fail("empty reply")
                 return None, None
 
             if _is_non_answer(first_content):
@@ -1588,6 +1652,9 @@ async def _try_single_tier(
                 # was just bad. Tripping the circuit breaker would lock out a
                 # working provider and force expensive paid-tier fallback.
                 reasons[tier_name] = "non-answer reply"
+                if deferred is not None:
+                    data["_clawrange_tier"] = tier_name
+                    deferred.append((tier_name, JSONResponse(content=data)))
                 return None, None
 
             _record_success(tier_name)
@@ -1599,7 +1666,9 @@ async def _try_single_tier(
             return JSONResponse(content=data), None
 
         if _is_rate_limited(resp):
-            _record_rate_limit(tier_name)
+            reset_seconds = _get_reset_seconds(resp)
+            _record_rate_limit(tier_name, reset_seconds)
+            _tier_failure_reason[tier_name] = "rate-limited"
             try:
                 print(
                     f"[PROXY] 429 on {tier_name} — headers: {dict(resp.headers)} "
@@ -1617,7 +1686,7 @@ async def _try_single_tier(
                 + (f"\nResets {reset}" if reset else "")
                 + (f"\n{detail}" if detail else ""),
             )
-            return None, (tier_name, _get_reset_seconds(resp))
+            return None, (tier_name, reset_seconds)
 
         if skip := _bridge_skip(resp):
             # The tier works; this one reply did not. No breaker hit.
@@ -1625,10 +1694,8 @@ async def _try_single_tier(
             reasons[tier_name] = skip
             return None, None
 
-        _record_failure(tier_name)
-        reasons[tier_name] = _BRIDGE_REASONS.get(
-            _error_code(resp), f"HTTP {resp.status_code}"
-        )
+        fail(_BRIDGE_REASONS.get(_error_code(resp), f"HTTP {resp.status_code}"))
+        _tier_failure_reason[tier_name] = _classify_failure(resp)
         _background_notify(
             tier_name,
             f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
@@ -1636,8 +1703,7 @@ async def _try_single_tier(
         return None, None
 
     except httpx.HTTPError as exc:
-        _record_failure(tier_name)
-        reasons[tier_name] = f"network error ({type(exc).__name__})"
+        fail(f"network error ({type(exc).__name__})")
         _background_notify(tier_name, f"Network error on {tier_name}: {describe(exc)}")
         return None, None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
@@ -1649,8 +1715,7 @@ async def _try_single_tier(
             type(exc).__name__,
             exc,
         )
-        _record_failure(tier_name)
-        reasons[tier_name] = "malformed reply"
+        fail("malformed reply")
         return None, None
     finally:
         # Ours to give back: a call ends (PROVIDER_TIMEOUT) well before a
@@ -2136,16 +2201,23 @@ async def chat_completions(
     # Always use non-streaming internally for full sanitization + garbled
     # detection, then re-wrap as SSE if the client requested streaming.
     # Hard deadline prevents the proxy from blocking OpenClaw indefinitely.
+    deferred: Deferred = []
     try:
         result = await asyncio.wait_for(
-            _handle_non_streaming(body, forced_tier, status_msg_id=status_msg_id),
+            _handle_non_streaming(
+                body, forced_tier, status_msg_id=status_msg_id, deferred=deferred
+            ),
             timeout=REQUEST_DEADLINE,
         )
     except TimeoutError:
         logger.warning("Request exceeded %ds deadline", REQUEST_DEADLINE)
-        result = _synthetic_response(
-            "I took too long to respond — the LLM providers might be slow. "
-            "Please try again in a moment."
+        result = (
+            deferred[0][1]
+            if deferred
+            else _synthetic_response(
+                "I took too long to respond — the LLM providers might be slow. "
+                "Please try again in a moment."
+            )
         )
     finally:
         # Remove the status message — OpenClaw delivers the real response.
@@ -2201,14 +2273,16 @@ async def _available_tiers(
             # An unknown balance (lookup never succeeded or failing) denies
             # paid: the floor exists to protect credit we cannot see.
             if remaining is None or remaining <= OPENROUTER_BALANCE_FLOOR:
+                state = "cannot be confirmed as" if remaining is None else "is not"
                 failures[tier_name] = (
-                    f"OpenRouter balance {describe_balance()} is not above "
+                    f"OpenRouter balance {describe_balance()} {state} above "
                     f"the ${OPENROUTER_BALANCE_FLOOR:.2f} paid floor"
                 )
                 continue
         # Read-only: _try_single_tier claims the half-open probe when it calls.
-        if _circuit_open(tier_name, probe=False):
-            failures[tier_name] = "breaker open after repeated failures"
+        # A tier the message names is tried whatever its breaker says.
+        if not forced_tier and _circuit_open(tier_name, probe=False):
+            failures[tier_name] = _breaker_open_reason(tier_name)
             continue
         available.append(tier)
     return available, failures
@@ -2224,13 +2298,15 @@ async def _race_tiers(
     status_msg_id: int | None,
     failures: dict[str, str],
     resets: RateLimits,
+    deferred: Deferred,
+    forced: bool = False,
 ) -> JSONResponse | None:
     """Call every tier at once; the first good reply wins, the rest are
     cancelled. None when none answered: ``failures`` and ``resets`` then hold
     each tier's reason and rate limit."""
     tasks = {
         asyncio.create_task(
-            _try_single_tier(tier, body, status_msg_id, failures),
+            _try_single_tier(tier, body, status_msg_id, failures, forced, deferred),
             name=f"tier:{tier['name']}",
         ): tier["name"]
         for tier in tiers
@@ -2300,7 +2376,8 @@ def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
     retry = (
         "Try again later."
         if forced
-        else "Send !paid or !claude to use the paid tier, or try again later."
+        else "Add !paid at the end of your message to use the paid tier, or try "
+        "again later."
     )
     if all(why.startswith("rate-limited") for why in raced.values()):
         return _synthetic_response(
@@ -2318,6 +2395,7 @@ async def _handle_non_streaming(
     forced_tier: str | None = None,
     _attempt: int = 0,
     status_msg_id: int | None = None,
+    deferred: Deferred | None = None,
 ) -> JSONResponse:
     """Handle non-streaming requests: preferred tier first, then a race.
 
@@ -2327,7 +2405,13 @@ async def _handle_non_streaming(
     are dispatched together and the first success wins, so their timeouts
     do not compound. A usage limit trips the preferred tier's breaker at
     once, so while it lasts requests go straight to the race.
+
+    ``deferred`` collects replies that read as a deferral. The first one is
+    returned when no tier gives a better answer: the filter guesses, and a
+    guess must not turn an answer into an outage message.
     """
+    deferred = [] if deferred is None else deferred
+    forced = forced_tier is not None
     available, failures = await _available_tiers(forced_tier)
     if not available:
         print(f"[PROXY] no tiers available: {failures}", flush=True)
@@ -2341,7 +2425,9 @@ async def _handle_non_streaming(
     resets: RateLimits = []
     for tier in [t for t in available if t.get("preferred")]:
         available.remove(tier)
-        response, rl_info = await _try_single_tier(tier, body, status_msg_id, failures)
+        response, rl_info = await _try_single_tier(
+            tier, body, status_msg_id, failures, forced, deferred
+        )
         if response is not None:
             await _notify_tier_change(tier["name"])
             return response
@@ -2349,9 +2435,15 @@ async def _handle_non_streaming(
             resets.append(rl_info)
         print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
 
-    winner = await _race_tiers(available, body, status_msg_id, failures, resets)
+    winner = await _race_tiers(
+        available, body, status_msg_id, failures, resets, deferred, forced
+    )
     if winner is not None:
         return winner
+    if deferred:
+        tier_name, response = deferred[0]
+        await _notify_tier_change(tier_name)
+        return response
 
     if _attempt == 0 and (wait := _retry_wait(resets)) is not None:
         await _wait_for_reset(wait, resets, status_msg_id)
@@ -2361,7 +2453,7 @@ async def _handle_non_streaming(
 
     print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
     return _no_answer_reply(
-        {name: failures.get(name, "failed") for name in called}, bool(forced_tier)
+        {name: failures.get(name, "failed") for name in called}, forced
     )
 
 

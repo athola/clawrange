@@ -866,6 +866,11 @@ def _status_alert_result(description: str, remaining: float | None) -> str:
         name = description.split(":", 1)[1].strip()
         if llm_proxy._circuit_open(name, probe=False):
             state = "TRIPPED (circuit open)"
+        elif llm_proxy._awaiting_retry(name):
+            # The cooldown passed; no call has succeeded since.
+            state = "not tried again since it failed"
+            if cause := llm_proxy._tier_failure_reason.get(name):
+                state += f" ({cause})"
         else:
             state = "recovered (circuit closed)"
         return f"Tier {name}: {state}. OpenRouter balance: {balance}."
