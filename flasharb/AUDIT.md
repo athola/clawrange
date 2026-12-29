@@ -20,7 +20,7 @@ operational risks, listed under **Before you deploy**.
 | Mainnet-fork tests at the pinned block 19,000,000 | not run: needs an archive RPC with a key |
 | Mutations of `_checkProfit` (`<` to `<=`, no `minProfit`, no fee, no check) | each failed a test |
 | Earlier mutations: single-use callback, sell and buy min-out, deadline | each failed a test |
-| Mutations of the `_checkProfit` call in `execute()` (floor passed as 0, fee passed as 0) | each failed a test |
+| Mutations of the `_checkProfit` call in `receiveFlashLoan` (floor passed as 0, fee passed as 0) | each failed a test |
 | Static analysis (Slither) | not run |
 | Manual review | below |
 
