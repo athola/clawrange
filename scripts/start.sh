@@ -62,6 +62,8 @@ if [ ! -f .env ]; then
   exit 1
 fi
 
+./scripts/check_env.sh .env || exit 1
+
 # Load .env so ports (OPENCLAW_PORT, WORKFLOWS_PORT, DEERFLOW_PORT) and keys
 # used below match what docker compose sees.
 set -a

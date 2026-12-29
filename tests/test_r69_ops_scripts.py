@@ -16,7 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 REAL_TOOLS = (
     "bash sh env cat cp mv mkdir mktemp date sed grep head tail tr cut dirname "
-    "basename sleep printf chmod rm python3 git ls sort wc openssl xargs"
+    "basename sleep printf chmod rm python3 git ls sort wc openssl xargs awk"
 ).split()
 
 
@@ -155,7 +155,7 @@ ENV = (
 
 @pytest.fixture
 def start(host):
-    host.add("scripts/start.sh", "deerflow/config.yaml")
+    host.add("scripts/start.sh", "scripts/check_env.sh", "deerflow/config.yaml")
     (host.root / ".env").write_text(ENV)
     (host.root / "openclaw").mkdir()
     (host.root / "openclaw" / "soul.md").write_text("persona\n")
@@ -193,6 +193,20 @@ def test_start_says_when_workflows_is_degraded(start):
 def test_start_reports_a_healthy_stack(start):
     proc = start.run("scripts/start.sh")
     assert proc.returncode == 0 and "Stack is healthy" in proc.stdout
+
+
+def test_start_refuses_an_unquoted_space_and_names_the_line(start):
+    (start.root / ".env").write_text(ENV + "OPERATOR_NAME=Jane Doe\n")
+    proc = start.run("scripts/start.sh")
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert "line 4: OPERATOR_NAME" in out and "quotes" in out
+    assert "Doe" not in out and "compose up" not in start.calls
+
+
+def test_start_takes_the_quoted_form(start):
+    (start.root / ".env").write_text(ENV + "OPERATOR_NAME='Jane Doe'\n")
+    assert start.run("scripts/start.sh").returncode == 0
 
 
 @pytest.fixture
@@ -367,6 +381,7 @@ def smoke(host):
         "scripts/tests/deerflow.sh",
         "scripts/workflows_auth.sh",
         "scripts/deerflow_api.sh",
+        "scripts/check_env.sh",
     )
     (host.root / ".env").write_text("PROXY_AUTH_TOKEN=a-real-token\n")
     return host

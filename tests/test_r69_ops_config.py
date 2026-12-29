@@ -31,6 +31,7 @@ def make(tmp_path):
     ):
         path.write_text(body)
         path.chmod(0o755)
+    shutil.copy(ROOT / "scripts" / "check_env.sh", work / "scripts" / "check_env.sh")
 
     def run(*args: str, **env: str):
         proc = subprocess.run(
@@ -101,6 +102,27 @@ def test_make_profile_still_renders_and_sets_env(make):
     assert "[lead-crm.v2_x]" in argv
     assert "CLAWRANGE_PROFILE=lead-crm.v2_x\n" in (work / ".env").read_text()
     assert run("persona-export")[0].returncode != 0  # no PROFILE: usage
+
+
+@pytest.mark.parametrize(
+    "target", ["persona", "profile", "persona-export", "tome-bridge", "claude-bridge"]
+)
+def test_make_stops_on_an_env_value_the_shell_would_cut(make, target):
+    """`make persona` used to render without the name and exit 0."""
+    run, work = make
+    env = "PROXY_AUTH_TOKEN=t\nCLAUDE_BRIDGE_TOKEN=t\nOPERATOR_NAME=Jane Doe\n"
+    (work / ".env").write_text(env)
+    proc, argv = run(target, "PROFILE=starter")
+    assert proc.returncode != 0 and argv == ""
+    assert "line 3: OPERATOR_NAME" in proc.stderr and "Doe" not in proc.stderr
+    assert (work / ".env").read_text() == env
+
+
+def test_env_example_quotes_the_values_that_hold_words():
+    text = (ROOT / ".env.example").read_text()
+    for name in ("OPERATOR_NAME", "OPERATOR_ORG", "OPERATOR_LOCATION"):
+        assert f'\n{name}=""\n' in text
+    assert '\nHOMELAB_CURRENT_SETUP=""\n' in text
 
 
 def test_make_persona_demo_takes_a_profile_or_the_default(make):

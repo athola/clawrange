@@ -582,7 +582,8 @@ class TestStartSoul:
         root = tmp_path / "repo"
         (root / "scripts").mkdir(parents=True)
         (root / "openclaw").mkdir()
-        shutil.copy(ROOT / "scripts" / "start.sh", root / "scripts" / "start.sh")
+        for script in ("start.sh", "check_env.sh"):
+            shutil.copy(ROOT / "scripts" / script, root / "scripts" / script)
         (root / ".env").write_text(
             "OPENROUTER_API_KEY=sk-test\nCLAWRANGE_PROFILE=starter\n"
             "PROXY_AUTH_TOKEN=a-real-token\n"

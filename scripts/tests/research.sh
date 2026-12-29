@@ -12,6 +12,7 @@ cd "$(dirname "$0")/../.."
 # Load .env first (ports, PROXY_AUTH_TOKEN, OpenRouter/Reddit/GitHub creds) so the
 # URL below honours WORKFLOWS_PORT from .env.
 if [ -f .env ]; then
+    ./scripts/check_env.sh .env || exit 1
     set -a
     # shellcheck disable=SC1091
     . ./.env

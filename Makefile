@@ -9,8 +9,11 @@
 .DEFAULT_GOAL := help
 
 # make does not read .env. Recipes that resolve profile ${VAR}s or call the
-# bearer-protected API source it first (values are never echoed).
-LOAD_ENV = if [ -f .env ]; then set -a; . ./.env; set +a; fi
+# bearer-protected API source it first (values are never echoed). A line the
+# shell would run or cut short stops the target: carrying on would drop the
+# value without a word.
+CHECK_ENV = if [ -f .env ]; then ./scripts/check_env.sh .env || exit 1; fi
+LOAD_ENV = $(CHECK_ENV); if [ -f .env ]; then set -a; . ./.env; set +a; fi
 
 # Free text goes to recipes as shell variables, never pasted into a command
 # line: "$(P)" would let the shell run $(...) or `...` found in a file name.
@@ -91,7 +94,7 @@ FORGE_TEST = export PATH="$$PATH:$$HOME/.foundry/bin"; \
 	cd flasharb || exit 1; \
 	[ -d lib/forge-std/src ] && [ -d lib/openzeppelin-contracts/contracts ] || { \
 		echo "flasharb/lib is empty: run git submodule update --init" >&2; exit 1; }; \
-	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	if [ -f .env ]; then ../scripts/check_env.sh .env || exit 1; set -a; . ./.env; set +a; fi; \
 	forge test -vv
 
 arb-test: ## All flasharb/ tests (the fork tests need MAINNET_RPC_URL, else skip)
@@ -123,7 +126,7 @@ test-todo-live: ## Live /todo + /shop round trip against HA (sentinel items only
 # Only the token leaves .env: the bridge's claude session runs on untrusted
 # queue text and inherits the bridge's environment, so the provider keys and
 # bot token must not be in it. TOME_BRIDGE_TIMEOUT etc. come from the shell.
-TOME_BRIDGE_ENV = if [ -f .env ]; then \
+TOME_BRIDGE_ENV = $(CHECK_ENV); if [ -f .env ]; then \
 		tok=$$(set -a; . ./.env >/dev/null 2>&1; printf '%s' "$${PROXY_AUTH_TOKEN:-}"); \
 		if [ -n "$$tok" ]; then PROXY_AUTH_TOKEN=$$tok; fi; \
 	fi; \
@@ -135,7 +138,7 @@ TOME_BRIDGE_ENV = if [ -f .env ]; then \
 
 # The claude-sub bridge reads only its token and DOCKER_HOST_IP from .env;
 # its claude sessions also get a fixed minimal environment (child_env).
-CLAUDE_BRIDGE_ENV = if [ -f .env ]; then \
+CLAUDE_BRIDGE_ENV = $(CHECK_ENV); if [ -f .env ]; then \
 		tok=$$(set -a; . ./.env >/dev/null 2>&1; printf '%s' "$${CLAUDE_BRIDGE_TOKEN:-}"); \
 		ip=$$(set -a; . ./.env >/dev/null 2>&1; printf '%s' "$${DOCKER_HOST_IP:-}"); \
 		if [ -n "$$tok" ]; then CLAUDE_BRIDGE_TOKEN=$$tok; fi; \
@@ -262,11 +265,11 @@ logs-workflows: ## Tail Workflows logs
 	@docker compose logs -f --tail=50 workflows
 
 health: ## Quick health check (no test logic, just curl)
-	@[ -f .env ] && set -a && . ./.env && set +a || true; \
+	@$(LOAD_ENV); \
 	printf "OpenClaw:  "; curl -sf --connect-timeout 5 http://localhost:$${OPENCLAW_PORT:-3000}/healthz && echo " OK" || echo "DOWN"
-	@[ -f .env ] && set -a && . ./.env && set +a || true; \
+	@$(LOAD_ENV); \
 	printf "Workflows: "; curl -sf --connect-timeout 5 http://localhost:$${WORKFLOWS_PORT:-5678}/healthz && echo " OK" || echo "DOWN"
-	@[ -f .env ] && set -a && . ./.env && set +a || true; \
+	@$(LOAD_ENV); \
 	printf "DeerFlow:  "; curl -sf --connect-timeout 5 http://localhost:$${DEERFLOW_PORT:-2026}/health && echo " OK" || echo "DOWN (optional)"
 
 # ─── Linting ─────────────────────────────────────────────────────
