@@ -442,7 +442,7 @@ is not built.
   nothing since Reddit was retired (TR-028), facing a scanner that cannot
   call Reddit at all, we decided that **while Reddit is retired the pulse
   asks the proxy's search tier for pages under reddit.com**
-  (`llm_proxy.search_citations`, `reddit_web.py`). There is one search per
+  (`llm.search_citations`, `reddit_web.py`). There is one search per
   project, limited to the scanned subreddits with path filters
   (`reddit.com/r/<sub>`), and the cited pages become posts. This achieves
   comment candidates again without a request to Reddit, accepting paid
@@ -529,7 +529,7 @@ is not built.
   rule, as they go into the site filter. Its findings are stored with the
   session and reach the LLM, unlike the pulse's snippets; each is capped
   at 300 characters.
-- **Evidence**: `workflows/reddit_web.py`, `llm_proxy.search_citations`,
+- **Evidence**: `workflows/reddit_web.py`, `llm.search_citations`,
   `generators.pulse._collect_web_pulse_candidates`,
   `workflows/tests/test_reddit_web.py`.
 
@@ -1231,7 +1231,7 @@ is not built.
     keeps pointing at the old one (`docker-compose.yml`).
   - `openclaw/identity.md` is a render artifact only and is not mounted;
     the agent reads `IDENTITY.md` from its workspace.
-  - Reflection prompts go through `llm_proxy._llm_call`, per the proxy
+  - Reflection prompts go through `llm._llm_call`, per the proxy
     convention.
 - **Evidence**: `workflows/persona.py`, `persona_learning.py` and
   `persona_api.py`, their tests, the `chief-of-staff` profile, and section

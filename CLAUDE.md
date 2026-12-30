@@ -49,7 +49,7 @@ Tailscale and Caddy gateway.
     tests import `app`: chat commands and the heartbeat get the brain,
     profile and scheduler from `llm_proxy` off `request.app.state`
   - `tasks_api.py`: `TaskCreate`/`TaskResult`, shared by `/task` and `!task`
-  - `auth.py`: app-wide bearer auth (`PROXY_AUTH_TOKEN`), fails closed on
+  - `auth.py`: app-wide bearer auth; owns `PROXY_AUTH_TOKEN`; fails closed on
     an empty token or the old `generate-a-token-here` placeholder; only
     `GET /healthz`, `GET /healthz/{research,crm,persona,homelab}`, `GET /tier` and
     `GET /sched[/{id}]` are public
@@ -75,13 +75,20 @@ Tailscale and Caddy gateway.
     and the no-vector fallback (overall and per query tag) against
     `baseline.json`. Real-brain mode keeps its golden set under
     `data/retrieval/` (gitignored)
-  - `llm_proxy.py`: OpenAI-compatible chat and embeddings routes, tiered
-    routing (a `preferred` tier, the `claude-sub` subscription, answers
-    alone first unless rate-limited; chat then races the free tiers,
-    background `_llm_call` tries them in order), web-search routing to the OpenRouter `:online` tier,
-    anti-hallucination guard, balance circuit breaker (a balance not read
-    for an hour counts as unknown and holds paid chat and search); dispatches chat
-    commands and heartbeats to the modules below
+  - `llm_proxy.py`: the top layer, imported only by `app.py`: OpenAI-compatible
+    chat and embeddings routes, `/commands/run`, message parsing, history
+    filtering, anti-hallucination guard and the chat race (a `preferred`
+    tier, the `claude-sub` subscription, answers alone first unless
+    rate-limited; then the free tiers race); dispatches chat commands and
+    heartbeats to the modules below
+  - `llm.py`: the provider layer: models.json tiers, circuit breaker, balance
+    guard (a balance not read for an hour counts as unknown and holds paid
+    chat and search), failure notes, background `_llm_call` (tiers in order)
+    and web search on the OpenRouter `:online` tier. Holds all tier state;
+    patch its names here. Never imports `llm_proxy`, `heartbeat` or
+    `chat_commands` (`tests/test_import_layers.py`)
+  - `provider_errors.py`, `reply_filters.py`: pure helpers: rate-limit, reset
+    and failure-cause parsing; reply sanitising, garbled and non-answer checks
   - `chat_commands.py`: `/tier`, `!help`, `!task`, `!home`, `!net`, `!persona` (alias
     `!learn`), `/ledger`, `/sched`, `/scan` and `/projects` chat commands
     handled inside the proxy
@@ -93,11 +100,11 @@ Tailscale and Caddy gateway.
     selection and settling, stale-active reaping, proactive scan, thinking
     prompts, soul.md loading) plus the heartbeat-only helpers and state
     moved out of `llm_proxy`; reads the LLM, balance and breaker helpers
-    from `llm_proxy` at call time. A task `active` longer than
+    from `llm` at call time. A task `active` longer than
     `HEARTBEAT_ACTIVE_REAP_HOURS` (default 6) is failed; a task that hits
     an LLM outage goes back to pending and is failed on its 6th outage
     cycle (`LLM_RETRY_LIMIT`), its digest line naming each tier's cause
-    from `llm_proxy.describe_last_failure()`. The `Stale queue:` nudge
+    from `llm.describe_last_failure()`. The `Stale queue:` nudge
     closes from the live queue, never the LLM
   - `digest.py`: hourly heartbeat digest buffer, message planner and the
     heartbeat stamps the watchdog reads. Heartbeat and digest log through
@@ -118,7 +125,7 @@ Tailscale and Caddy gateway.
     no request, reported as retired, never as an outage;
     `REDDIT_PUBLIC_FALLBACK=1` restores the keyless path (TR-028)
   - `reddit_web.py`: Reddit threads through the proxy's site-limited web
-    search (`llm_proxy.search_citations`, Parallel engine). The hot pulse
+    search (`llm.search_citations`, Parallel engine). The hot pulse
     uses it while Reddit is retired; freshness comes from post ids
     measured against a clock estimate of today's newest id, from a stored
     mark that only rises (TR-029)
@@ -184,7 +191,7 @@ Tailscale and Caddy gateway.
     track. Fills land at the next bar's raw open. The weekly review gets
     per-track aggregates only, and paper events never count as ledger
     activity
-  - `tests/`: pytest suite (app, brain, llm_proxy, marketing, telegram,
+  - `tests/`: pytest suite (app, brain, llm, llm_proxy, marketing, telegram,
     profile, persona, persona_api, persona_learning, connectors, crm,
     crm_api, lifespan)
 - `deerflow/`: DeerFlow research agent config (optional, OpenRouter)

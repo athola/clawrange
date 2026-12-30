@@ -220,7 +220,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 - Internal cleanup with no change in behaviour: duplicated helpers have one
   home each, command replies are turned into a stream in one place, and
-  `init_db` is split into named steps. The marketing profile no longer
+  `init_db` is split into named steps. `llm_proxy.py` is split into
+  `llm.py`, `provider_errors.py` and `reply_filters.py`, and
+  `generators.py` is now the `generators/` package. The marketing profile no longer
   lists `!remember`, `!recall` and `!page`, which had no handler; run
   `make persona PROFILE=marketing`, then `POST /persona/render`, to pick
   that up.
