@@ -404,7 +404,7 @@ class TestBackfillResilience:
         assert out["stored"] == 0 and out["failed"] == 3
         assert "rejected" not in out
         assert len(vec_db.missing_embeddings(10)) == 3
-        assert "refused every input" in caplog.text
+        assert "refuses a plain test input" in caplog.text
 
     def test_rewritten_page_is_retried(self, vec_db, monkeypatch):
         self._pages(vec_db, "POISON blob", "healthy sibling")

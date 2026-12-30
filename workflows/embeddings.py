@@ -37,12 +37,18 @@ TIMEOUT = 45.0  # backfill batches: up to BATCH inputs per request
 # A search waits on its query embedding before it can answer, and falls back
 # to keyword search when the embed fails: a slow provider must not stall it.
 QUERY_TIMEOUT = 4.0
-# Statuses that blame the input itself (too long, malformed). Only these mark
-# a chunk as rejected; anything else is an outage and is retried next run.
-REJECTED_STATUSES = frozenset({400, 413, 422})
+# Statuses that blame the input itself (too long, malformed, moderated). Only
+# these mark a chunk as rejected; anything else is an outage and is retried
+# next run.
+REJECTED_STATUSES = frozenset({400, 403, 413, 422})
 # An input every working model accepts. Sent when a batch is refused before
-# anything was stored, to tell a refused chunk from a refused model.
+# anything was stored, and again before one chunk is blamed, to tell a refused
+# chunk from a refused model or a key over its limit (a 403 too).
 CHECK_INPUT = "hello"
+# (model, dimension) pairs that answered with vectors of another size. Every
+# request is billed and none could be stored, so the backfill leaves them
+# alone until a restart.
+_wrong_size: set[tuple[str, int]] = set()
 
 
 @dataclass(frozen=True)
@@ -109,8 +115,21 @@ async def _embed_batch(
     except (ValueError, KeyError, TypeError) as exc:
         logger.warning("embeddings response unreadable: %s", exc)
         return None, False
-    if len(vectors) != len(inputs) or any(len(v) != cfg.dim for v in vectors):
-        logger.warning("embeddings: expected %d x %d-dim vectors", len(inputs), cfg.dim)
+    if len(vectors) != len(inputs):
+        logger.warning(
+            "embeddings: sent %d inputs, got %d vectors", len(inputs), len(vectors)
+        )
+        return None, False
+    if wrong := {len(v) for v in vectors} - {cfg.dim}:
+        if (cfg.model, cfg.dim) not in _wrong_size:
+            _wrong_size.add((cfg.model, cfg.dim))
+            logger.error(
+                "embeddings: %s returns %s-dim vectors but EMBED_DIM is %d; no "
+                "page is embedded until that is fixed and the service restarted",
+                cfg.model,
+                "/".join(map(str, sorted(wrong))),
+                cfg.dim,
+            )
         return None, False
     return vectors, False
 
@@ -147,8 +166,10 @@ async def backfill(brain_db, cfg: EmbedConfig | None = None, limit: int = 256) -
 
     Each batch is stored as soon as it succeeds. When the provider refuses a
     batch's input, the batch is bisected down to the chunks it refuses, and
-    those are marked so ``missing_embeddings`` stops returning them. Any
-    other failure (an outage) ends the run; the rest is retried next time.
+    those are marked so ``missing_embeddings`` stops returning them. After any
+    other failure (an outage) one more batch is tried, because the oldest
+    chunks lead every run and one bad chunk must not block the rest; a second
+    failure ends the run. What failed is retried next time.
 
     A refusal is blamed on the chunks only when the same run proved the
     provider works: a vector was stored, or CHECK_INPUT was accepted. If that
@@ -165,7 +186,10 @@ async def backfill(brain_db, cfg: EmbedConfig | None = None, limit: int = 256) -
     missing = brain_db.missing_embeddings(limit)
     if not missing:
         return {"stored": 0, "pruned": pruned}
+    if (cfg.model, cfg.dim) in _wrong_size:
+        return {"stored": 0, "failed": len(missing), "pruned": pruned}
     stored = 0
+    failures = 0
     refused: list[int] = []
     out: dict = {"pruned": pruned}
     for start in range(0, len(missing), BATCH):
@@ -175,9 +199,11 @@ async def backfill(brain_db, cfg: EmbedConfig | None = None, limit: int = 256) -
         )
         stored += s
         refused += r
-        if not ok:
-            out["failed"] = len(missing) - start - s - len(r)
+        failures += not ok
+        if failures > 1 or (cfg.model, cfg.dim) in _wrong_size:
             break
+    if failures:
+        out["failed"] = len(missing) - stored - len(refused)
     if refused:
         brain_db.mark_embedding_rejected(refused)
         logger.warning(
@@ -200,7 +226,8 @@ async def _store_or_isolate(
     Returns (stored, refused chunk ids, ok); ok is False on a non-input
     failure, which stops the caller rather than bisecting during an outage.
     ``proven`` says the provider accepted some input in this run; until then
-    a refusal is checked with CHECK_INPUT before any chunk is blamed.
+    a refusal is checked with CHECK_INPUT before anything is bisected. A single
+    chunk is always checked before it is blamed.
     """
     vectors, refused = await _embed_batch([r["content"] for r in rows], cfg)
     if vectors is not None:
@@ -208,13 +235,13 @@ async def _store_or_isolate(
         return len(rows), [], True
     if not refused:
         return 0, [], False
-    if not proven:
+    if not proven or len(rows) == 1:
         vectors, refused = await _embed_batch([CHECK_INPUT], cfg)
         if vectors is None:
             if refused:
                 logger.error(
-                    "embeddings: provider refused every input this run; "
-                    "check EMBED_URL / EMBED_MODEL. Nothing marked."
+                    "embeddings: provider refuses a plain test input too; check "
+                    "EMBED_URL, EMBED_MODEL and the key's limit. Nothing marked."
                 )
             return 0, [], False
     if len(rows) == 1:
