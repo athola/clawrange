@@ -210,7 +210,11 @@ class TestPaidFloor:
     def test_paid_denied_when_unknown_or_at_floor(self, keys, balance):
         call = AsyncMock(return_value=ok_reply())
         with patch_balance(balance), patch.object(llm, "_call_provider", call):
-            resp = asyncio.run(llm_proxy._handle_non_streaming(BODY, "openrouter-paid"))
+            resp = asyncio.run(
+                llm_proxy._handle_non_streaming(
+                    llm_proxy._ChatRun(BODY, "openrouter-paid")
+                )
+            )
         assert not call.called
         text = _text(resp)
         assert "balance" in text.lower()
@@ -220,7 +224,11 @@ class TestPaidFloor:
     def test_paid_allowed_above_floor(self, keys):
         call = AsyncMock(return_value=ok_reply())
         with patch_balance(50.0), patch.object(llm, "_call_provider", call):
-            resp = asyncio.run(llm_proxy._handle_non_streaming(BODY, "openrouter-paid"))
+            resp = asyncio.run(
+                llm_proxy._handle_non_streaming(
+                    llm_proxy._ChatRun(BODY, "openrouter-paid")
+                )
+            )
         assert call.called
         assert json.loads(bytes(resp.body))["_clawrange_tier"] == "openrouter-paid"
 
@@ -309,12 +317,10 @@ class TestBackgroundAttemptTimeout:
 
         tier = llm.CONFIG["tiers"][1]
         with patch.object(llm, "_call_provider", hang):
-            failures: dict[str, str] = {}
-            resp, rl = asyncio.run(
-                llm_proxy._try_single_tier(tier, BODY, failures=failures)
-            )
-        assert resp is None and rl is None
-        assert failures == {tier["name"]: "no reply within 0.1s"}
+            run = llm_proxy._ChatRun(BODY)
+            resp = asyncio.run(llm_proxy._try_single_tier(tier, run))
+        assert resp is None and run.resets == []
+        assert run.failures == {tier["name"]: "no reply within 0.1s"}
         assert llm._circuit_state[tier["name"]]["failures"] == 1
 
 
@@ -348,7 +354,9 @@ class TestFailureReporting:
     def test_exhausted_reply_names_the_real_failures(self, keys):
         call = AsyncMock(return_value=httpx.Response(500, text="boom"))
         with patch_balance(50.0), patch.object(llm, "_call_provider", call):
-            text = _text(asyncio.run(llm_proxy._handle_non_streaming(BODY)))
+            text = _text(
+                asyncio.run(llm_proxy._handle_non_streaming(llm_proxy._ChatRun(BODY)))
+            )
         assert "HTTP 500" in text
         assert "rate-limited" not in text
         # Still a history poison marker, so the reply is never fed back.
@@ -357,7 +365,9 @@ class TestFailureReporting:
     def test_exhausted_reply_when_rate_limited(self, keys):
         call = AsyncMock(return_value=httpx.Response(429, text="slow down"))
         with patch_balance(50.0), patch.object(llm, "_call_provider", call):
-            text = _text(asyncio.run(llm_proxy._handle_non_streaming(BODY)))
+            text = _text(
+                asyncio.run(llm_proxy._handle_non_streaming(llm_proxy._ChatRun(BODY)))
+            )
         assert "rate-limited" in text
 
     def test_chat_reply_lists_reasons_end_to_end(self, keys, monkeypatch, app):
@@ -446,7 +456,7 @@ class TestPaidFlag:
 
         with patch_balance(50.0), patch.object(llm, "_call_provider", fail):
             assert asyncio.run(llm._llm_call("q")) is None
-            asyncio.run(llm_proxy._handle_non_streaming(BODY))
+            asyncio.run(llm_proxy._handle_non_streaming(llm_proxy._ChatRun(BODY)))
         assert seen
         assert paid_models not in seen
 

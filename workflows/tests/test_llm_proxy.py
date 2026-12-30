@@ -5209,8 +5209,10 @@ class TestTrySingleTierGarbage:
     def test_garbage_records_failure(self, resp):
         tier = llm.CONFIG["tiers"][0]
         with patch("llm._call_provider", AsyncMock(return_value=resp)):
-            out = asyncio.run(llm_proxy._try_single_tier(tier, {"messages": []}))
-        assert out == (None, None)
+            out = asyncio.run(
+                llm_proxy._try_single_tier(tier, llm_proxy._ChatRun({"messages": []}))
+            )
+        assert out is None
         assert llm._circuit_state[tier["name"]]["failures"] == 1
 
 
@@ -5690,6 +5692,8 @@ def test_tier_network_notice_names_an_error_without_a_message():
         patch("llm._call_provider", AsyncMock(side_effect=httpx.ConnectError(""))),
         patch("llm._background_notify") as notify,
     ):
-        out = asyncio.run(llm_proxy._try_single_tier(tier, {"messages": []}))
-    assert out == (None, None)
+        out = asyncio.run(
+            llm_proxy._try_single_tier(tier, llm_proxy._ChatRun({"messages": []}))
+        )
+    assert out is None
     assert notify.call_args.args[1].endswith(": ConnectError")

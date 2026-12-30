@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -178,14 +178,34 @@ def _get_last_user_message(messages: list[dict]) -> str:
 # ─── Single-Tier Attempt ─────────────────────────────────────────
 
 
-# Replies held back as deferrals, with the tier each came from.
-Deferred = list[tuple[str, JSONResponse]]
+# (tier name, seconds until its rate limit resets, None when unknown)
+RateLimits = list[tuple[str, int | None]]
 
 
-def _count_failure(tier_name: str, reasons: dict[str, str], reason: str) -> None:
-    """Count a failure and keep why, for the background path too."""
+@dataclass
+class _ChatRun:
+    """One chat request on its way through the tiers, and what came of it.
+
+    ``forced_tier`` is the tier the message named. ``failures`` and
+    ``resets`` hold each tier's reason and rate limit, ``deferred`` the
+    replies held back as deferrals, with the tier each came from."""
+
+    body: dict
+    forced_tier: str | None = None
+    status_msg_id: int | None = None
+    failures: dict[str, str] = field(default_factory=dict)
+    resets: RateLimits = field(default_factory=list)
+    deferred: list[tuple[str, JSONResponse]] = field(default_factory=list)
+
+
+def _count_failure(
+    tier_name: str, reasons: dict[str, str], reason: str, kept: str = ""
+) -> None:
+    """Count a failure and say why. ``kept`` is the reason the breaker and the
+    background path show, when it can be more exact than the user's."""
     llm._record_failure(tier_name)
-    reasons[tier_name] = llm._tier_failure_reason[tier_name] = reason
+    reasons[tier_name] = reason
+    llm._tier_failure_reason[tier_name] = kept or reason
 
 
 def _clean_choices(data: dict) -> None:
@@ -204,12 +224,10 @@ def _clean_choices(data: dict) -> None:
 
 
 def _accept_reply(
-    tier_name: str,
-    resp: httpx.Response,
-    reasons: dict[str, str],
-    deferred: Deferred | None,
+    tier_name: str, resp: httpx.Response, run: _ChatRun
 ) -> JSONResponse | None:
     """The reply in a 200, or None when it is garbled, empty or a deferral."""
+    reasons = run.failures
     data = resp.json()
     _clean_choices(data)
     first_msg = data.get("choices", [{}])[0].get("message", {})
@@ -252,9 +270,8 @@ def _accept_reply(
         # was just bad. Tripping the circuit breaker would lock out a
         # working provider and force expensive paid-tier fallback.
         reasons[tier_name] = "non-answer reply"
-        if deferred is not None:
-            data["_clawrange_tier"] = tier_name
-            deferred.append((tier_name, JSONResponse(content=data)))
+        data["_clawrange_tier"] = tier_name
+        run.deferred.append((tier_name, JSONResponse(content=data)))
         return None
 
     llm._record_success(tier_name)
@@ -266,10 +283,8 @@ def _accept_reply(
     return JSONResponse(content=data)
 
 
-def _note_rate_limit(
-    tier_name: str, resp: httpx.Response, reasons: dict[str, str]
-) -> tuple[str, int | None]:
-    """Close the tier until its reset; returns (tier_name, reset_seconds)."""
+def _note_rate_limit(tier_name: str, resp: httpx.Response, run: _ChatRun) -> None:
+    """Close the tier until its reset."""
     reset_seconds = provider_errors._get_reset_seconds(resp)
     llm._record_rate_limit(tier_name, reset_seconds)
     llm._tier_failure_reason[tier_name] = "rate-limited"
@@ -283,14 +298,14 @@ def _note_rate_limit(
         pass
     reset = provider_errors._get_reset_info(resp)
     detail = provider_errors._get_rate_limit_detail(resp)
-    reasons[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
+    run.failures[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
+    run.resets.append((tier_name, reset_seconds))
     llm._background_notify(
         tier_name,
         f"Rate limited on {tier_name}"
         + (f"\nResets {reset}" if reset else "")
         + (f"\n{detail}" if detail else ""),
     )
-    return tier_name, reset_seconds
 
 
 def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -> None:
@@ -307,8 +322,8 @@ def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -
         provider_errors._BRIDGE_REASONS.get(
             provider_errors._error_code(resp), f"HTTP {resp.status_code}"
         ),
+        kept=provider_errors._classify_failure(resp),
     )
-    llm._tier_failure_reason[tier_name] = provider_errors._classify_failure(resp)
     llm._background_notify(
         tier_name,
         f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
@@ -341,61 +356,48 @@ async def _call_tier(
         return None
 
 
-async def _try_single_tier(
-    tier: dict,
-    body: dict,
-    status_msg_id: int | None = None,
-    failures: dict[str, str] | None = None,
-    forced: bool = False,
-    deferred: Deferred | None = None,
-) -> tuple[JSONResponse | None, tuple[str, int | None] | None]:
-    """Attempt one provider tier. Returns (response, rate_limit_info).
-
-    On success: (JSONResponse, None)
-    On rate limit: (None, (tier_name, reset_seconds))
-    On other failure: (None, None)
-
-    When ``failures`` is given, a failed attempt stores a short reason under
-    the tier name, so the caller can say what actually went wrong.
+async def _try_single_tier(tier: dict, run: _ChatRun) -> JSONResponse | None:
+    """The reply of one tier, or None with the reason in ``run``.
 
     The half-open breaker probe is claimed here, right before the call: a
     tier that waits behind the preferred one must not hold it, and another
-    request may have taken it in the meantime. ``forced`` (the message named
-    this tier) tries it even while its breaker is open. A reply that reads as
-    a deferral counts as no answer, but is kept in ``deferred``.
+    request may have taken it in the meantime. A tier the message named is
+    tried even while its breaker is open. A reply that reads as a deferral
+    counts as no answer, but is kept in ``run.deferred``.
     """
     tier_name = tier["name"]
     provider_config = llm.CONFIG["providers"][tier["provider"]]
     api_key = os.getenv(provider_config["env_key"], "")
-    reasons = failures if failures is not None else {}
+    reasons = run.failures
 
-    if not forced and llm._circuit_open(tier_name):
+    if not run.forced_tier and llm._circuit_open(tier_name):
         reasons[tier_name] = llm._breaker_open_reason(tier_name)
-        return None, None
+        return None
 
-    if status_msg_id:
+    if run.status_msg_id:
         llm._spawn_background(telegram.send_typing())
         llm._spawn_background(
-            telegram.edit_status(status_msg_id, f"\u23f3 {tier['description']}")
+            telegram.edit_status(run.status_msg_id, f"\u23f3 {tier['description']}")
         )
 
     try:
-        resp = await _call_tier(tier, body, api_key, reasons)
+        resp = await _call_tier(tier, run.body, api_key, reasons)
         if resp is None:
-            return None, None
+            return None
         if resp.status_code == 200:
-            return _accept_reply(tier_name, resp, reasons, deferred), None
+            return _accept_reply(tier_name, resp, run)
         if provider_errors._is_rate_limited(resp):
-            return None, _note_rate_limit(tier_name, resp, reasons)
-        _note_error(tier_name, resp, reasons)
-        return None, None
+            _note_rate_limit(tier_name, resp, run)
+        else:
+            _note_error(tier_name, resp, reasons)
+        return None
 
     except httpx.HTTPError as exc:
         _count_failure(tier_name, reasons, f"network error ({type(exc).__name__})")
         llm._background_notify(
             tier_name, f"Network error on {tier_name}: {describe(exc)}"
         )
-        return None, None
+        return None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         # A 200 with a non-JSON body, an empty/odd `choices`, or a non-dict
         # payload is a broken provider: count it against the breaker.
@@ -406,7 +408,7 @@ async def _try_single_tier(
             exc,
         )
         _count_failure(tier_name, reasons, "malformed reply")
-        return None, None
+        return None
     finally:
         # Ours to give back: a call ends (PROVIDER_TIMEOUT) well before a
         # breaker that tripped meanwhile could hand the probe to someone else.
@@ -1056,19 +1058,16 @@ async def chat_completions(
     # Always use non-streaming internally for full sanitization + garbled
     # detection, then re-wrap as SSE if the client requested streaming.
     # Hard deadline prevents the proxy from blocking OpenClaw indefinitely.
-    deferred: Deferred = []
+    run = _ChatRun(body, forced_tier, status_msg_id)
     try:
         result = await asyncio.wait_for(
-            _handle_non_streaming(
-                body, forced_tier, status_msg_id=status_msg_id, deferred=deferred
-            ),
-            timeout=REQUEST_DEADLINE,
+            _handle_non_streaming(run), timeout=REQUEST_DEADLINE
         )
     except TimeoutError:
         logger.warning("Request exceeded %ds deadline", REQUEST_DEADLINE)
         result = (
-            deferred[0][1]
-            if deferred
+            run.deferred[0][1]
+            if run.deferred
             else llm._synthetic_response(
                 "I took too long to respond — the LLM providers might be slow. "
                 "Please try again in a moment."
@@ -1121,26 +1120,12 @@ async def _available_tiers(
     return available, failures
 
 
-# (tier name, seconds until its rate limit resets, None when unknown)
-RateLimits = list[tuple[str, int | None]]
-
-
-async def _race_tiers(
-    tiers: list[dict],
-    body: dict,
-    status_msg_id: int | None,
-    failures: dict[str, str],
-    resets: RateLimits,
-    deferred: Deferred,
-    forced: bool = False,
-) -> JSONResponse | None:
+async def _race_tiers(tiers: list[dict], run: _ChatRun) -> JSONResponse | None:
     """Call every tier at once; the first good reply wins, the rest are
-    cancelled. None when none answered: ``failures`` and ``resets`` then hold
-    each tier's reason and rate limit."""
+    cancelled. None when none answered."""
     tasks = {
         asyncio.create_task(
-            _try_single_tier(tier, body, status_msg_id, failures, forced, deferred),
-            name=f"tier:{tier['name']}",
+            _try_single_tier(tier, run), name=f"tier:{tier['name']}"
         ): tier["name"]
         for tier in tiers
     }
@@ -1156,7 +1141,7 @@ async def _race_tiers(
             )
             for task in done:
                 try:
-                    response, rl_info = task.result()
+                    response = task.result()
                 except Exception:
                     logger.exception("Unexpected error in tier %s", tasks[task])
                     continue
@@ -1164,8 +1149,6 @@ async def _race_tiers(
                     winner = tasks[task]
                     await llm._notify_tier_change(winner)
                     return response
-                if rl_info is not None:
-                    resets.append(rl_info)
     finally:
         for task in tasks:
             if not task.done():
@@ -1182,24 +1165,22 @@ def _retry_wait(resets: RateLimits) -> int | None:
     return wait if wait <= MAX_AUTO_RETRY_WAIT else None
 
 
-async def _wait_for_reset(
-    wait: int, resets: RateLimits, status_msg_id: int | None
-) -> None:
+async def _wait_for_reset(wait: int, run: _ChatRun) -> None:
     """Hold the request until the soonest reset, then reopen those tiers."""
     print(f"[PROXY] auto-retrying in {wait}s", flush=True)
     llm._background_notify(
         "auto-retry", f"All tiers rate-limited — auto-retrying in {wait}s"
     )
-    if status_msg_id:
+    if run.status_msg_id:
         llm._spawn_background(
             telegram.edit_status(
-                status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
+                run.status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
             )
         )
     await asyncio.sleep(wait)
     # Only tiers whose reset window has elapsed by now; a tier with a longer
     # (or unknown) reset stays tripped.
-    for name, secs in resets:
+    for name, secs in run.resets:
         if secs is not None and secs <= wait:
             llm._circuit_state.pop(name, None)
 
@@ -1238,13 +1219,7 @@ async def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
     )
 
 
-async def _handle_non_streaming(
-    body: dict,
-    forced_tier: str | None = None,
-    _attempt: int = 0,
-    status_msg_id: int | None = None,
-    deferred: Deferred | None = None,
-) -> JSONResponse:
+async def _handle_non_streaming(run: _ChatRun, _attempt: int = 0) -> JSONResponse:
     """Handle non-streaming requests: preferred tier first, then a race.
 
     A preferred tier (the Claude subscription) that is available answers
@@ -1254,13 +1229,13 @@ async def _handle_non_streaming(
     do not compound. A usage limit trips the preferred tier's breaker at
     once, so while it lasts requests go straight to the race.
 
-    ``deferred`` collects replies that read as a deferral. The first one is
-    returned when no tier gives a better answer: the filter guesses, and a
-    guess must not turn an answer into an outage message.
+    The first reply that reads as a deferral is returned when no tier gives a
+    better answer: the filter guesses, and a guess must not turn an answer
+    into an outage message.
     """
-    deferred = [] if deferred is None else deferred
-    forced = forced_tier is not None
-    available, failures = await _available_tiers(forced_tier)
+    forced = run.forced_tier is not None
+    available, failures = await _available_tiers(run.forced_tier)
+    run.failures, run.resets = failures, []
     if not available:
         print(f"[PROXY] no tiers available: {failures}", flush=True)
         return llm._synthetic_response(
@@ -1270,38 +1245,25 @@ async def _handle_non_streaming(
         )
 
     called = [t["name"] for t in llm._preferred_first(available)]
-    resets: RateLimits = []
     for tier in [t for t in available if t.get("preferred")]:
         available.remove(tier)
-        response, rl_info = await _try_single_tier(
-            tier, body, status_msg_id, failures, forced, deferred
-        )
+        response = await _try_single_tier(tier, run)
         if response is not None:
             await llm._notify_tier_change(tier["name"])
             return response
-        if rl_info is not None:
-            resets.append(rl_info)
         print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
 
-    winner = await _race_tiers(
-        available, body, status_msg_id, failures, resets, deferred, forced
-    )
+    winner = await _race_tiers(available, run)
     if winner is not None:
         return winner
-    if deferred:
-        tier_name, response = deferred[0]
+    if run.deferred:
+        tier_name, response = run.deferred[0]
         await llm._notify_tier_change(tier_name)
         return response
 
-    if _attempt == 0 and (wait := _retry_wait(resets)) is not None:
-        await _wait_for_reset(wait, resets, status_msg_id)
-        return await _handle_non_streaming(
-            body,
-            forced_tier,
-            _attempt=1,
-            status_msg_id=status_msg_id,
-            deferred=deferred,
-        )
+    if _attempt == 0 and (wait := _retry_wait(run.resets)) is not None:
+        await _wait_for_reset(wait, run)
+        return await _handle_non_streaming(run, _attempt=1)
 
     print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
     return await _no_answer_reply(
