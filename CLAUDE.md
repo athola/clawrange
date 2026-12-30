@@ -91,7 +91,8 @@ Tailscale and Caddy gateway.
     message (metadata, recent messages, Telegram quotes, summary requests).
     `strip` leaves what the user typed, `without_private` drops private
     replies it repeats (TR-022). Its fixture is OpenClaw's real output:
-    regenerate it when the image is bumped
+    rebuild it with `tests/fixtures/openclaw/context.mjs` when the image is
+    bumped
   - `provider_errors.py`, `reply_filters.py`: pure helpers: rate-limit, reset
     and failure-cause parsing; reply sanitising, garbled and non-answer checks
   - `chat_commands.py`: `/tier`, `!help`, `!task`, `!home`, `!net`, `!persona` (alias

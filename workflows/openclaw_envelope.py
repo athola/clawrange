@@ -29,10 +29,18 @@ _LINES = (
 _QUOTE = r'^\[Replying to: ("(?:[^"\\\n]|\\.)*+")\]'
 _CURRENT = rf"^Current message:[ \t\r]*\n{_QUOTE}[ \t]*(?:\n#[^\s:]+:)?\s*+"
 
+# In a stored summary: the user's own message again, as a JSON string.
+_REPEATED = (
+    r"^((?:## )?(?:Latest (?:unresolved )?user request(?: context)?"
+    r"|Original request of the current turn):?[ \t]*\n?[ \t]*)"
+    r'("(?:[^"\\\n]|\\.)*+")'
+)
+
 _FLAGS = re.DOTALL | re.IGNORECASE | re.MULTILINE
 _JSON_RE = re.compile(_JSON, _FLAGS)
 _LINES_RE = re.compile(_LINES, _FLAGS)
 _QUOTE_RE = re.compile(_QUOTE, _FLAGS)
+_REPEATED_RE = re.compile(_REPEATED, _FLAGS)
 _LEADING_RE = re.compile(rf"\A\s*+(?:{_JSON}|{_LINES}|{_CURRENT})+", _FLAGS)
 
 # Since 2026.8 the text itself starts with "[Sun 2026-11-15 22:21 UTC] ".
@@ -51,12 +59,18 @@ _RUNTIME_LINE_RE = re.compile(r"\n\s*runtime: agent=[^\n]*\s*$", re.IGNORECASE)
 # A line of a message window: "#41 2026-12-30 02:50:01 UTC [reply target] bot: …"
 _LINE_HEAD_RE = re.compile(r"^[^\n]*?: ")
 
+# How OpenClaw opens a summary it replays, of a session and of a branch.
+_STORED_OPENINGS = (
+    "The conversation history before this point was compacted into",
+    "The following is a summary of a branch that this conversation",
+)
 _SUMMARY_OPEN, _SUMMARY_CLOSE = "<conversation>\n", "\n</conversation>"
 _ENTRY_RE = re.compile(
     r"(?:\A|\n\n)(?=\[(?:User|Assistant|Tool result)[^\]\n]*\]: )", re.IGNORECASE
 )
 
 HIDDEN = "[Replying to: a private reply, not shown]"
+HIDDEN_REQUEST = '"(a private message, not shown)"'
 # Shorter text than this proves nothing when found inside a private reply.
 _MIN_MATCH = 8
 
@@ -80,46 +94,67 @@ def fold(text: str) -> str:
     return "".join(ch for ch in text.casefold() if ch.isalnum())
 
 
+def fold_all(texts: Iterable[str]) -> str:
+    """Folded texts, one per line: folded text has no line break, so nothing
+    matches across two of them. Fold once per request, not once per turn."""
+    return "\n".join(map(fold, texts))
+
+
 def is_summary(text: str) -> bool:
-    """A session OpenClaw asks to be summarized: nothing in it is a command."""
-    return _summary_span(text) is not None
+    """A session to be summarized, or the summary of one: no command in it
+    was just sent."""
+    return _summary_span(text) is not None or text.startswith(_STORED_OPENINGS)
 
 
 def summary_entries(text: str) -> list[tuple[str, str]]:
     """The (label, text) turns of a session OpenClaw asks to be summarized."""
     if (span := _summary_span(text)) is None:
         return []
-    return [_split_entry(entry) for entry in _ENTRY_RE.split(text[slice(*span)])]
+    entries = _ENTRY_RE.split(text[slice(*span)])
+    return [_split_entry(entry) for entry in entries if entry]
 
 
-def without_private(text: str, private: Private, secrets: Iterable[str]) -> str:
+def without_private(text: str, private: Private, secrets: str) -> str:
     """``text`` without the private messages its context repeats.
 
-    ``private`` knows a private message by its own text; ``secrets`` are the
-    private messages of the same request, which give away a quoted part that
-    has no marker. A part quoted after its message has left the request
-    cannot be recognized.
+    ``private`` knows a private message by its own text; ``secrets``, from
+    ``fold_all``, are the private messages of the same request, which give
+    away a quoted part that has no marker. A part quoted after its message
+    has left the request cannot be recognized.
     """
-    folded = [fold(secret) for secret in secrets]
 
     def hidden(body: str, shortest: int = _MIN_MATCH) -> bool:
         part = fold(body)
         return any(map(private, {body, strip(body)})) or (
-            len(part) >= shortest and any(part in secret for secret in folded)
+            len(part) >= shortest and part in secrets
         )
 
-    if span := _summary_span(text):
-        start, end = span
-        kept = [
-            f"{label}{_scrub(body, hidden)}"
-            for label, body in summary_entries(text)
-            if not private(strip(body))
-        ]
-        return text[:start] + "\n\n".join(kept) + text[end:]
-    return _scrub(text, hidden)
+    if (span := _summary_span(text)) is None:
+        return _scrub(text, private, hidden)
+    cleaned = [
+        (label, _without_leftovers(body, private, hidden))
+        for label, body in summary_entries(text)
+    ]
+    start, end = span
+    return (
+        text[:start]
+        + "\n\n".join(f"{label}{body}" for label, body in cleaned if body is not None)
+        + _scrub(text[end:], private, hidden)
+    )
 
 
-def _scrub(text: str, hidden: Callable[..., bool]) -> str:
+def _without_leftovers(
+    text: str, private: Private, hidden: Callable[..., bool]
+) -> str | None:
+    """One message that is repeated whole, scrubbed; None when it is private.
+
+    Also None when it still looks private afterwards: OpenClaw cuts the middle
+    out of a long one, so its context may no longer be readable."""
+    kept = _scrub(text, private, hidden)
+    return None if private(strip(text)) or private(kept) else kept
+
+
+def _scrub(text: str, private: Private, hidden: Callable[..., bool]) -> str:
     """Wherever it stands: OpenClaw also joins queued messages into one."""
 
     def block(m: re.Match) -> str:
@@ -137,6 +172,13 @@ def _scrub(text: str, hidden: Callable[..., bool]) -> str:
     def quote(m: re.Match) -> str:
         return HIDDEN if hidden(_loads(m.group(1)), 1) else m.group()
 
+    def repeated(m: re.Match) -> str:
+        kept = _without_leftovers(_loads(m.group(2)), private, hidden)
+        if kept is None:
+            return m.group(1) + HIDDEN_REQUEST
+        return m.group(1) + json.dumps(kept, ensure_ascii=False)
+
+    text = _REPEATED_RE.sub(repeated, text)
     text = _JSON_RE.sub(block, text)
     return _QUOTE_RE.sub(quote, _LINES_RE.sub(lines, text))
 

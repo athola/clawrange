@@ -402,7 +402,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 - Quoting a ledger, homelab or to-do reply in Telegram no longer forwards
   its text to a model. The proxy now reads every form OpenClaw 2026.11.6
   uses: the quoted message, a quoted part of it, reply chains, recent
-  messages, and the conversation it sends when it shortens a session.
+  messages, and the summaries it asks for and keeps when it shortens a
+  session.
 - Monitoring-change approvals on Telegram show entity ids exactly,
   underscores included.
 - An agent or provider removed from the OpenClaw template is removed from

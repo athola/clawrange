@@ -176,8 +176,8 @@ def _user_texts(messages: list[dict]):
 def _get_last_user_message(messages: list[dict]) -> str:
     """Text of the last real user message, stripped of OpenClaw envelopes.
 
-    Empty for a summary request: an old command in the session it quotes
-    must not run again, or be answered in place of the summary."""
+    Empty for a summary, asked for or replayed: an old command in it must not
+    run again, or be answered in place of the summary."""
     for content in _user_texts(messages):
         if openclaw_envelope.is_summary(content):
             return ""
@@ -837,12 +837,14 @@ def _private_texts(messages: list[dict]) -> list[str]:
         if msg.get("role") == "assistant":
             found.append(text)
         elif msg.get("role") == "user":
-            found.append(openclaw_envelope.strip(text))
-            found += [body for _, body in openclaw_envelope.summary_entries(text)]
+            entries = [body for _, body in openclaw_envelope.summary_entries(text)]
+            if not openclaw_envelope.is_summary(text):
+                entries = [text]
+            found += map(openclaw_envelope.strip, entries)
     return [text for text in found if _is_private(text)]
 
 
-def _forwardable_turn(msg: dict, secrets: list[str]) -> dict:
+def _forwardable_turn(msg: dict, secrets: str) -> dict:
     """The message as a model may see it: a user turn loses private quotes."""
 
     def clean(text: str) -> str:
@@ -868,7 +870,7 @@ def _forwardable_history(messages: list[dict]) -> list[dict]:
     """The chat history a model may see: no turn that code answered (money,
     lists, homelab names), none of its text quoted in a later turn, and no
     poisoned assistant turn."""
-    secrets = _private_texts(messages)
+    secrets = openclaw_envelope.fold_all(_private_texts(messages))
     return [
         _forwardable_turn(m, secrets)
         for m in messages

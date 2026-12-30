@@ -793,11 +793,13 @@ is not built.
   or refused in code: it never reaches the LLM, its history or the logs.
   Everything OpenClaw adds to a user turn is checked too
   (`workflows/openclaw_envelope.py`): quotes, reply chains, recent
-  messages and summary requests lose their private messages. A quoted part
-  without a marker is matched against the private turns of the same
-  request. Once the original has left the request, such a part cannot be
-  recognized and is forwarded. The formats are OpenClaw's own, so compare
-  the fixture in `workflows/tests/fixtures/openclaw/` on every upgrade.
+  messages, summary requests and stored summaries lose their private
+  messages. A quoted part without a marker is matched against the private
+  turns of the same request, so a very short ordinary quote ("ok") can be
+  hidden too. Once the original has left the request, such a part cannot
+  be recognized and is forwarded. The formats are OpenClaw's own: rebuild
+  the fixture with `workflows/tests/fixtures/openclaw/context.mjs` on
+  every upgrade.
 - **Deferred**: paper-trading books (superseded: paper results got their
   own store, TR-023), bank adapters (bank CSV export, Plaid, SimpleFIN or
   Actual), monthly reconciliation, and accounting exports.
