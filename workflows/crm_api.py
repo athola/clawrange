@@ -34,6 +34,34 @@ class TemplateRun(BaseModel):
     params: dict = {}
 
 
+def _add_sync_route(router: APIRouter, profile, crm, http_client) -> None:
+    """The on-demand connector run, with each failure as its own status."""
+
+    @router.post("/crm/sync/{connector_id}")
+    def sync_connector(connector_id: str):
+        spec = profile.connector(connector_id)
+        if spec is None:
+            raise HTTPException(404, f"unknown connector '{connector_id}'")
+        try:
+            return run_connector(spec, crm, http_client=http_client)
+        except ConnectorBusy as exc:
+            raise HTTPException(409, str(exc))
+        except ConnectorNotConfigured as exc:
+            # The message names the missing setting, never its value.
+            raise HTTPException(
+                409, f"connector '{connector_id}' is not configured ({exc})"
+            )
+        except NothingKept as exc:
+            raise HTTPException(502, f"connector '{connector_id}' {exc}")
+        except Exception as exc:
+            # Log the detail server-side only: httpx errors embed the full
+            # URL, which can carry a credential in its query string.
+            logger.warning("crm sync %s failed: %s", connector_id, describe(exc))
+            raise HTTPException(
+                502, f"connector '{connector_id}' sync failed; see server logs"
+            )
+
+
 def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
     """Build the CRM router bound to ``profile`` + ``crm`` adapter."""
     router = APIRouter(tags=["crm"])
@@ -86,29 +114,7 @@ def create_crm_router(profile, crm, *, llm=None, http_client=None) -> APIRouter:
             raise HTTPException(501, str(exc))
         return {"rows": rows, "template": body.template, "params": body.params}
 
-    @router.post("/crm/sync/{connector_id}")
-    def sync_connector(connector_id: str):
-        spec = profile.connector(connector_id)
-        if spec is None:
-            raise HTTPException(404, f"unknown connector '{connector_id}'")
-        try:
-            return run_connector(spec, crm, http_client=http_client)
-        except ConnectorBusy as exc:
-            raise HTTPException(409, str(exc))
-        except ConnectorNotConfigured as exc:
-            # The message names the missing setting, never its value.
-            raise HTTPException(
-                409, f"connector '{connector_id}' is not configured ({exc})"
-            )
-        except NothingKept as exc:
-            raise HTTPException(502, f"connector '{connector_id}' {exc}")
-        except Exception as exc:
-            # Log the detail server-side only: httpx errors embed the full
-            # URL, which can carry a credential in its query string.
-            logger.warning("crm sync %s failed: %s", connector_id, describe(exc))
-            raise HTTPException(
-                502, f"connector '{connector_id}' sync failed; see server logs"
-            )
+    _add_sync_route(router, profile, crm, http_client)
 
     @router.get("/healthz/crm")
     def healthz_crm():
