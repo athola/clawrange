@@ -511,6 +511,27 @@ class TestSchedCommand:
             ("nightly", "0 2 * * *", "morning_scan")
         ]
 
+    def test_a_schedule_that_never_ran_says_never(self, chat, brain_db):
+        brain_db.upsert_schedule("a1", "Morning", "morning_scan", "0 9 * * *")
+        text = chat("/sched show a1")
+        assert "Last run: never" in text and "Last status: never" in text
+
+    def test_adding_the_same_name_again_says_it_replaced_the_first(
+        self, chat, brain_db
+    ):
+        chat('/sched add nightly cron "0 2 * * *" -- morning_scan')
+        text = chat('/sched add nightly cron "0 3 * * *" -- weekly_traffic')
+        assert text.startswith("Schedule replaced: nightly")
+        assert [r["cron"] for r in brain_db.list_schedules()] == ["0 3 * * *"]
+
+    def test_a_name_held_by_another_schedule_is_named(self, chat, brain_db):
+        brain_db.upsert_schedule("api-1", "nightly", "morning_scan", "0 9 * * *")
+        text = chat('/sched add nightly cron "0 2 * * *" -- morning_scan')
+        assert text == (
+            "Schedule not added: another schedule is already named 'nightly'"
+        )
+        assert [r["id"] for r in brain_db.list_schedules()] == ["api-1"]
+
     @pytest.mark.parametrize(
         ("msg", "reply"),
         [
@@ -741,6 +762,11 @@ class TestTaskCommand:
         assert text.index("NOW PROCESSING:") < text.index("index the brain")
         assert text.index("QUEUED:") < text.index("draft the post")
         assert "RECENT:" in text and "all feeds healthy" in text
+
+    @pytest.mark.parametrize("gap", ["\n", "\t", "  "])
+    def test_any_space_may_follow_the_command(self, chat, brain_db, gap):
+        assert chat(f"/task{gap}buy milk").startswith("Task queued")
+        assert [t["description"] for t in brain_db.list_tasks()] == ["buy milk"]
 
     def test_empty_queue_and_empty_tail(self, chat):
         assert chat("!tasks").startswith("Task queue is empty")

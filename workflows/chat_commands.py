@@ -305,7 +305,7 @@ def _sched_list(args: str, *, brain_db) -> str:
     lines = ["Scheduled Jobs:\n"]
     for s in scheds:
         status = "PAUSED" if s.get("paused") else "ACTIVE"
-        last = s.get("last_status", "never")
+        last = s.get("last_status") or "never"
         lines.append(
             f"  [{status}] {s['name']} ({s['id']})\n"
             f"    cron: {s['cron']} | kind: {s['kind']}\n"
@@ -325,8 +325,8 @@ def _sched_show(args: str, *, brain_db) -> str:
         f"  Cron: {sched['cron']}\n"
         f"  Kwargs: {sched.get('kwargs', '{}')}\n"
         f"  Paused: {bool(sched.get('paused'))}\n"
-        f"  Last run: {sched.get('last_run', 'never')}\n"
-        f"  Last status: {sched.get('last_status', 'never')}"
+        f"  Last run: {sched.get('last_run') or 'never'}\n"
+        f"  Last status: {sched.get('last_status') or 'never'}"
     )
 
 
@@ -704,29 +704,20 @@ async def _handle_projects_command(subcmd: str, args: str, *, brain_db) -> str:
 
 def _extract_task_command(msg: str) -> dict | None:
     """Parse task commands. Returns dict with 'type' and relevant fields, or None."""
-    stripped = msg.strip()
-    lower = stripped.lower()
-
-    # !tasks or /tasks → list
-    if lower in ("!tasks", "/tasks", "!task", "/task", "!task list", "/task list"):
+    prefix, rest = _first_token(msg.strip())
+    if prefix in ("!tasks", "/tasks"):
+        return None if rest else {"type": "list"}
+    if prefix not in ("!task", "/task"):
+        return None
+    # Whole first word only: "tailor the resume" is a new task.
+    action, args = _first_token(rest)
+    if not rest or action == "list":
         return {"type": "list"}
-
-    # !task <action> <args>
-    for prefix in ("!task ", "/task "):
-        if lower.startswith(prefix):
-            rest = stripped[len(prefix) :].strip()
-            # Whole first word only: "tailor the resume" is a new task.
-            action, args = _first_token(rest)
-            if action in ("list", "tail"):
-                return {"type": action}
-            if action in _TASK_ACTIONS:
-                return {"type": "action", "action": action, "args": args}
-            # Default: create a new task
-            if rest:
-                return {"type": "create", "description": rest}
-            return {"type": "list"}
-
-    return None
+    if action == "tail":
+        return {"type": "tail"}
+    if action in _TASK_ACTIONS:
+        return {"type": "action", "action": action, "args": args}
+    return {"type": "create", "description": rest}
 
 
 async def _dispatch_task_command(cmd: dict, *, brain_db) -> JSONResponse:
