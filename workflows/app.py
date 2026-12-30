@@ -88,6 +88,29 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # ─── Tenant Profile and Lifespan ─────────────────────────────────
 
 
+def _mount_crm(app: FastAPI, profile, http_client) -> None:
+    """Mount the CRM routes, also over a database that cannot be opened: the
+    adapter tries again on each use, and its health says what is wrong."""
+    crm = get_adapter(profile.crm)
+    try:
+        crm.init()
+    except Exception as exc:
+        logger.error("init_profile: CRM database not opened: %s", describe(exc))
+    app.state.crm = crm
+    app.include_router(create_crm_router(profile, crm, http_client=http_client))
+    logger.info("init_profile: CRM mounted (%s)", crm.health().get("adapter"))
+
+
+def _crm_health(app: FastAPI) -> dict[str, Any] | None:
+    """The CRM's status now, with the error type when it is broken; None
+    without a CRM. Never its path or URL."""
+    crm = getattr(app.state, "crm", None)
+    if crm is None:
+        return None
+    health = crm.health()
+    return {k: health[k] for k in ("status", "error") if k in health}
+
+
 def init_profile(
     app: FastAPI,
     brain_db,
@@ -106,7 +129,8 @@ def init_profile(
     ``app.state.profile_error`` (``/healthz`` then reports degraded) and leaves
     the baseline (no seeds, no CRM) untouched. A failure while seeding is
     reported the same way and the rest of the profile still loads: the API
-    that can repair the row must come up. ``http_client`` is injectable so
+    that can repair the row must come up. So does a CRM database that cannot
+    be opened. ``http_client`` is injectable so
     the connector-sync route can be tested offline.
     """
     app.state.profile_error = None
@@ -154,11 +178,7 @@ def init_profile(
         logger.error("init_profile: persona render failed: %s", exc)
 
     if profile.crm:
-        crm = get_adapter(profile.crm)
-        crm.init()
-        app.state.crm = crm
-        app.include_router(create_crm_router(profile, crm, http_client=http_client))
-        logger.info("init_profile: CRM mounted (%s)", crm.health().get("adapter"))
+        _mount_crm(app, profile, http_client)
 
     if profile.homelab is not None:
         app.include_router(create_homelab_router(profile))
@@ -185,6 +205,9 @@ async def lifespan(app: FastAPI):
         problems.append(f"profile: {app.state.profile_error}")
     if getattr(app.state, "persona_error", None):
         problems.append(f"persona render: {app.state.persona_error}")
+    crm = _crm_health(app)
+    if crm and crm["status"] == "error":
+        problems.append(f"crm: database unavailable ({crm.get('error')})")
     if problems:
         with telegram.alert_source("startup"):
             await notify("Workflows started degraded:\n- " + "\n- ".join(problems))
@@ -332,8 +355,8 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
     """Always 200 while the process serves requests: the container
     entrypoint restarts the service after repeated non-200s, which would
     not fix a bad profile or a broken table. ``status`` says ``degraded``
-    when the database, scheduler, profile or vector search is broken, or a
-    maintenance job's last run crashed.
+    when the database, scheduler, profile, CRM or vector search is broken,
+    or a maintenance job's last run crashed.
 
     The route is public, so anonymous callers get the problem names but no
     error text (it can carry paths and config values); the logs and an
@@ -360,10 +383,14 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
     profile_error = getattr(request.app.state, "profile_error", None)
     if profile_error:
         problems.append("profile")
+    crm = _crm_health(request.app)
+    if crm and crm["status"] == "error":
+        problems.append("crm")
     if not auth.is_authenticated(request):
         vec = {"enabled": vec["enabled"]}
         sched = {"status": sched["status"]}
         profile_error = bool(profile_error)
+        crm = crm and {"status": crm["status"]}
     return {
         "status": "degraded" if problems else "ok",
         "problems": problems,
@@ -380,6 +407,7 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
             "name": profile.name if profile is not None else None,
             "error": profile_error,
         },
+        "crm": crm,  # null when the profile has none
     }
 
 

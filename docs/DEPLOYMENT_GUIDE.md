@@ -116,7 +116,7 @@ curl -s http://<your-tailscale-ip>:5678/healthz
 
 The workflows `/healthz` always answers 200 while the process serves.
 Read its `status`: `degraded` means something is broken, and `problems`
-names it (`db`, `vector_search`, `scheduler`, `profile`). Without the
+names it (`db`, `vector_search`, `scheduler`, `profile`, `crm`). Without the
 bearer token you get the names only; add
 `-H "Authorization: Bearer $PROXY_AUTH_TOKEN"` for the error detail.
 

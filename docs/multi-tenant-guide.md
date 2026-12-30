@@ -316,7 +316,9 @@ All but `GET /healthz/crm` need `Authorization: Bearer $PROXY_AUTH_TOKEN`.
 `/healthz/crm` is public, so it reports only `status`, `adapter` and
 `leads` from the adapter (never the DB path, REST base URL or raw error
 text), plus connector and template names. It returns 503 when the adapter
-reports an error. A marketing-only deployment exposes none of these.
+reports an error. A database that cannot be opened does not stop the
+service: `/healthz` lists `crm` under `problems`, and it is tried again on
+each use. A marketing-only deployment exposes none of these.
 
 ## 7. Try it offline (no real portal)
 
