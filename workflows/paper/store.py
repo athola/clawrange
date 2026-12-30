@@ -8,12 +8,12 @@ append-only triggers are created by ``brain_db._create_paper_tables``.
 
 from __future__ import annotations
 
-import functools
 import json
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
+from chain_store import brain_locked, last_hash, verify
 from clock import utcnow_iso
 from paper.models import canonical_json, sha256_hex
 
@@ -29,13 +29,6 @@ def _chain(row: Mapping[str, Any], prev_hash: str) -> str:
     return sha256_hex(
         canonical_json({**{f: row[f] for f in _FIELDS}, "prev": prev_hash})
     )
-
-
-def _last_hash(conn: sqlite3.Connection) -> str:
-    row = conn.execute(
-        "SELECT hash FROM paper_events ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    return row[0] if row else ""
 
 
 def _insert_events(
@@ -72,7 +65,7 @@ def _insert_events(
                     )
                 duplicates += 1
                 continue
-            prev = _last_hash(conn)
+            prev = last_hash(conn, "paper_events")
             conn.execute(
                 f"INSERT INTO paper_events ({', '.join(_FIELDS)}, prev_hash, hash)"
                 f" VALUES ({', '.join('?' for _ in _FIELDS)}, ?, ?)",
@@ -107,42 +100,17 @@ def _tracks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Recompute every hash in id order; report the first broken row.
-
-    The chain alone cannot show that the newest rows were removed, so the
-    last id is also checked against SQLite's own counter. That catches a
-    deletion, not a restored older database or an edited counter.
-    """
-    cols = ", ".join(_FIELDS)
-    cur = conn.execute(
-        f"SELECT id, {cols}, prev_hash, hash FROM paper_events ORDER BY id"
+    """Recompute every hash in id order; report the first bad or missing row."""
+    cols = ("id", *_FIELDS, "prev_hash", "hash")
+    cur = conn.execute(f"SELECT {', '.join(cols)} FROM paper_events ORDER BY id")
+    ok, rows, bad_id = verify(
+        conn, "paper_events", (dict(zip(cols, r, strict=True)) for r in cur), _chain
     )
-    prev = ""
-    count = newest = 0
-    for record in cur.fetchall():
-        row = dict(zip(("id", *_FIELDS, "prev_hash", "hash"), record, strict=True))
-        if row["prev_hash"] != prev or _chain(row, prev) != row["hash"]:
-            return {"ok": False, "broken_id": row["id"], "rows": count}
-        prev, newest = row["hash"], row["id"]
-        count += 1
-    issued = conn.execute(
-        "SELECT seq FROM sqlite_sequence WHERE name = 'paper_events'"
-    ).fetchone()
-    if issued and issued[0] > newest:
-        return {"ok": False, "broken_id": newest + 1, "rows": count}
-    return {"ok": True, "rows": count}
+    result = {"ok": ok, "rows": rows}
+    return result if ok else {**result, "broken_id": bad_id}
 
 
-def _brain_locked(fn: Callable[..., Any]) -> Callable[..., Any]:
-    @functools.wraps(fn)
-    def wrapper(db: Any, *args: Any, **kwargs: Any) -> Any:
-        with db.lock:
-            return fn(db.conn, *args, **kwargs)
-
-    return wrapper
-
-
-insert_events = _brain_locked(_insert_events)
-events = _brain_locked(_events)
-tracks = _brain_locked(_tracks)
-verify_chain = _brain_locked(_verify_chain)
+insert_events = brain_locked(_insert_events)
+events = brain_locked(_events)
+tracks = brain_locked(_tracks)
+verify_chain = brain_locked(_verify_chain)
