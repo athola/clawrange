@@ -218,6 +218,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Changed
 
+- The guides, the persona and the help replies show the `/` commands: OpenClaw
+  keeps any message that starts with `!` for itself. `.env.example` gains
+  settings that were only in the code.
 - Internal cleanup with no change in behaviour: duplicated helpers have one
   home each, command replies are turned into a stream in one place, and
   `init_db` is split into named steps. `llm_proxy.py` is split into
