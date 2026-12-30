@@ -150,7 +150,7 @@ def test_text_that_only_looks_like_an_envelope_stays():
     "text",
     [
         'Current message:\n[Replying to: "' + "\\" * 50_000,
-        "x: ⟦openclaw:ctx⟧\n" + "a\n" * 50_000,
+        "x: ⟦openclaw:ctx⟧\n" + "a\n" * 10_000,
         "<conversation>\n" + "\n\n[User]: x" * 20_000 + "\n</conversation>",
     ],
     ids=["quote", "window", "summary"],

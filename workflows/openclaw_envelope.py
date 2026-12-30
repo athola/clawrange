@@ -104,10 +104,8 @@ def without_private(text: str, private: Private, secrets: Iterable[str]) -> str:
 
     def hidden(body: str, shortest: int = _MIN_MATCH) -> bool:
         part = fold(body)
-        return (
-            private(body)
-            or private(strip(body))
-            or (len(part) >= shortest and any(part in secret for secret in folded))
+        return any(map(private, {body, strip(body)})) or (
+            len(part) >= shortest and any(part in secret for secret in folded)
         )
 
     if span := _summary_span(text):
@@ -132,7 +130,7 @@ def _scrub(text: str, hidden: Callable[..., bool]) -> str:
         kept = [
             line
             for line in rest
-            if not (hidden(line) or hidden(_LINE_HEAD_RE.sub("", line, count=1)))
+            if not any(map(hidden, {line, _LINE_HEAD_RE.sub("", line, count=1)}))
         ]
         return label + "".join(kept) if any(map(str.strip, kept)) else ""
 
