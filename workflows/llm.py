@@ -505,6 +505,50 @@ async def _llm_call(
         _last_call_failures.update(failures)
 
 
+async def _usable_in_background(tier: dict) -> bool:
+    """Whether a background call may try this tier at all; notes why not.
+
+    The gates that do not depend on the breaker or the time left: opt-in,
+    URL, credit and key.
+    """
+    tier_name = tier["name"]
+    # The paid chat tier is never tried here: it is opt-in per chat
+    # message (!paid / !claude). web_search=True does spend paid
+    # :online credit, behind the floor in _llm_call_search.
+    if tier.get("paid"):
+        _failures()[tier_name] = "not tried (paid is opt-in)"
+        return False
+    provider = tier["provider"]
+    if provider not in PROVIDER_URLS:
+        logger.warning(
+            "background LLM: skip %s: provider %r has no URL configured",
+            tier_name,
+            provider,
+        )
+        return False
+
+    if provider == "openrouter":
+        remaining = await _check_openrouter_balance()
+        # Same rule as the racing path: a zero/negative balance
+        # 402s on every OpenRouter model — go straight to the next
+        # tier instead of burning a doomed provider attempt.
+        if remaining is not None and remaining <= 0:
+            logger.info(
+                "background LLM: skip %s: balance %s",
+                tier_name,
+                describe_balance(),
+            )
+            _failures()[tier_name] = f"out of credit (balance {describe_balance()})"
+            return False
+
+    env_key = CONFIG["providers"][provider]["env_key"]
+    if not os.getenv(env_key, ""):
+        logger.info("background LLM: skip %s: %s is not set", tier_name, env_key)
+        _failures()[tier_name] = f"{env_key} not set"
+        return False
+    return True
+
+
 async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
     """Try the free tiers one at a time, preferred first, under one deadline."""
     # The tier being tried, so the overall deadline can charge it.
@@ -514,43 +558,7 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
         deadline_at = time.monotonic() + LLM_CALL_DEADLINE
         for tier in _preferred_first(CONFIG["tiers"]):
             tier_name = tier["name"]
-            # The paid chat tier is never tried here: it is opt-in per chat
-            # message (!paid / !claude). web_search=True does spend paid
-            # :online credit, behind the floor in _llm_call_search.
-            if tier.get("paid"):
-                _failures()[tier_name] = "not tried (paid is opt-in)"
-                continue
-            provider = tier["provider"]
-            if provider not in PROVIDER_URLS:
-                logger.warning(
-                    "background LLM: skip %s: provider %r has no URL configured",
-                    tier_name,
-                    provider,
-                )
-                continue
-
-            if provider == "openrouter":
-                remaining = await _check_openrouter_balance()
-                # Same rule as the racing path: a zero/negative balance
-                # 402s on every OpenRouter model — go straight to the next
-                # tier instead of burning a doomed provider attempt.
-                if remaining is not None and remaining <= 0:
-                    logger.info(
-                        "background LLM: skip %s: balance %s",
-                        tier_name,
-                        describe_balance(),
-                    )
-                    _failures()[tier_name] = (
-                        f"out of credit (balance {describe_balance()})"
-                    )
-                    continue
-
-            env_key = CONFIG["providers"][provider]["env_key"]
-            if not os.getenv(env_key, ""):
-                logger.info(
-                    "background LLM: skip %s: %s is not set", tier_name, env_key
-                )
-                _failures()[tier_name] = f"{env_key} not set"
+            if not await _usable_in_background(tier):
                 continue
             # If the overall deadline fires first instead, the handler below
             # charges the in-flight tier, so a hang always reaches the breaker.
@@ -565,7 +573,7 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
                 continue
             inflight[:] = [tier_name]
             text = await _background_attempt(
-                tier_name, provider, tier["models"], prompt, max_tokens, budget
+                tier_name, tier["provider"], tier["models"], prompt, max_tokens, budget
             )
             inflight.clear()
             if text:
@@ -646,22 +654,38 @@ async def _background_attempt(
         return None
 
     if resp.status_code != 200:
-        _note_failure(tier_name, provider_errors._classify_failure(resp))
-        if provider_errors._bridge_skip(resp):
-            logger.warning("background LLM: %s: %s", tier_name, resp.text[:200])
-            _release_probe(tier_name)
-            return None
-        if provider_errors._is_rate_limited(resp):
-            _record_rate_limit(tier_name, provider_errors._get_reset_seconds(resp))
-        else:
-            _record_failure(tier_name)
-        logger.warning(
-            "background LLM: %s: HTTP %s: %s",
-            tier_name,
-            resp.status_code,
-            resp.text[:200],
-        )
+        _note_bad_status(tier_name, resp)
         return None
+    return _accept_background_reply(tier_name, resp, citations, annotations_out)
+
+
+def _note_bad_status(tier_name: str, resp: httpx.Response) -> None:
+    """Any status but 200: a one-off bridge skip, or a failure on the breaker."""
+    _note_failure(tier_name, provider_errors._classify_failure(resp))
+    if provider_errors._bridge_skip(resp):
+        logger.warning("background LLM: %s: %s", tier_name, resp.text[:200])
+        _release_probe(tier_name)
+        return
+    if provider_errors._is_rate_limited(resp):
+        _record_rate_limit(tier_name, provider_errors._get_reset_seconds(resp))
+    else:
+        _record_failure(tier_name)
+    logger.warning(
+        "background LLM: %s: HTTP %s: %s",
+        tier_name,
+        resp.status_code,
+        resp.text[:200],
+    )
+
+
+def _accept_background_reply(
+    tier_name: str,
+    resp: httpx.Response,
+    citations: bool,
+    annotations_out: list[dict] | None,
+) -> str | None:
+    """The text of a 200, or None when it is no usable reply (see
+    `_background_attempt`). Either way the breaker is told."""
     finish = ""
     try:
         choice = resp.json()["choices"][0]
