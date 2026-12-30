@@ -219,7 +219,7 @@ async def test_quiet_mode_drops_whatever_alert_is_left(brain_db, monkeypatch):
     from homelab import findings
     from homelab.models import Alert, WatchState
 
-    def evaluate(state, obs, cfg, muted=frozenset()):
+    def evaluate(state, obs, cfg, muted=frozenset(), offline=False):
         return WatchState(), [Alert("kuma", "k", "something")]
 
     async def observe(cfg, now, **kw):

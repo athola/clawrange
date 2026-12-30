@@ -83,6 +83,50 @@ def _ports_text(ports: list[int] | tuple[int, ...] | set[int]) -> str:
     return ", ".join(str(p) for p in sorted(ports)) or "none"
 
 
+# Sources reached over this machine's own network. The census is served on an
+# internal Docker network, so being offline never explains its failure.
+NETWORK_SOURCES = frozenset({"ha", "kuma"})
+_NO_ANSWER = ("timed out", "connection failed", "request failed")
+
+
+def unanswered(obs: Observation) -> bool:
+    """A network source failed without answering: this machine may be offline."""
+    return any(_unanswered(obs, source) for source in NETWORK_SOURCES)
+
+
+def _unanswered(obs: Observation, source: str) -> bool:
+    return (
+        source in NETWORK_SOURCES
+        and source in obs.configured
+        and getattr(obs, source) is None
+        and obs.errors.get(source, "").startswith(_NO_ANSWER)
+    )
+
+
+class Offline(NamedTuple):
+    """A stretch with no internet on this machine."""
+
+    since: datetime
+    checks: int
+    ended: datetime | None = None
+
+
+def track_offline(
+    was: Offline | None, online: bool, now: datetime, threshold: int, quiet: bool
+) -> tuple[Offline | None, Offline | None]:
+    """The stretch to remember, and one that is over and worth announcing.
+
+    One shorter than ``threshold`` checks is forgotten, like a source that
+    fails once. Quiet mode keeps a finished one until it ends.
+    """
+    if not online:
+        return Offline(was.since if was else now, (was.checks if was else 0) + 1), None
+    if was is None or was.checks < threshold:
+        return None, None
+    done = was._replace(ended=was.ended or now)
+    return (done, None) if quiet else (None, done)
+
+
 # In ``muted``: every Home Assistant entity and Kuma monitor (quiet mode).
 MUTE_ALL = "*"
 
@@ -101,6 +145,7 @@ def evaluate(
     obs: Observation,
     cfg: WatchConfig,
     muted: frozenset[str] = frozenset(),
+    offline: bool = False,
 ) -> tuple[WatchState, list[Alert]]:
     """Return the next state and the alerts this observation produces.
 
@@ -112,14 +157,23 @@ def evaluate(
     failure is counted but not announced, a recovery of an announced outage
     waits, and the census baseline is left untouched, so whatever is still
     true when quiet mode ends alerts then.
+
+    With ``offline`` (this machine has no internet) a network source that
+    did not answer is not counted as failing: nothing was learned about it.
+    Network sources that all go silent, or all return, share one alert.
     """
     new = copy.deepcopy(state)
     alerts: list[Alert] = []
     quiet = MUTE_ALL in muted
+    joint = frozenset() if quiet else _joint(new, obs, cfg, alerts, offline)
     for source in SOURCES:
         if source not in obs.configured:
             continue
+        if source in joint and getattr(obs, source) is None:
+            continue
         if getattr(obs, source) is None:
+            if offline and _unanswered(obs, source):
+                continue
             if quiet:
                 new.failures[source] = new.failures.get(source, 0) + 1
             else:
@@ -159,6 +213,52 @@ def _down_text(source: str, count: int, reason: str) -> str:
             "Check the certificate or ca_cert."
         )
     return f"{label} is unreachable ({streak}). Check the workflows logs."
+
+
+def _joint(
+    st: WatchState,
+    obs: Observation,
+    cfg: WatchConfig,
+    alerts: list[Alert],
+    offline: bool,
+) -> frozenset[str]:
+    """Handle every network source failing, or returning, in the same pass.
+
+    Separate outages at the same moment are unlikely: the host they share is
+    down, or this machine left the home network. The two look alike from
+    here, so the alert names both. Returns the sources it took care of.
+    """
+    group = [s for s in SOURCES if s in NETWORK_SOURCES and s in obs.configured]
+    if len(group) < 2 or offline:
+        return frozenset()
+    names = " and ".join(SOURCE_LABELS[s] for s in group)
+    if all(s in st.down_alerted for s in group):
+        if all(getattr(obs, s) is not None for s in group):
+            for source in group:
+                st.failures.pop(source, None)
+                st.down_alerted.remove(source)
+            alerts.append(Alert(group[0], "network:recovered", f"{names} are back."))
+            return frozenset(group)
+        return frozenset()
+    if any(s in st.down_alerted for s in group) or not all(
+        _unanswered(obs, s) for s in group
+    ):
+        return frozenset()
+    for source in group:
+        st.failures[source] = st.failures.get(source, 0) + 1
+    count = max(st.failures[s] for s in group)
+    if count >= cfg.source_down_after:
+        st.down_alerted.extend(group)
+        alerts.append(
+            Alert(
+                group[0],
+                "network:down",
+                f"{names} both stopped answering ({count} failed checks in a "
+                "row), but this machine's internet works. It is probably on "
+                "another network, or the host or network they run on is down.",
+            )
+        )
+    return frozenset(group)
 
 
 def _source_failed(

@@ -429,7 +429,8 @@ class BrainDB:
                 source     TEXT NOT NULL,
                 text       TEXT NOT NULL,
                 delivered  INTEGER NOT NULL,
-                attempts   INTEGER NOT NULL DEFAULT 1
+                attempts   INTEGER NOT NULL DEFAULT 1,
+                caught_up_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_alerts_updated ON alerts(updated_at);
 
@@ -573,6 +574,10 @@ class BrainDB:
         task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
         if "claimed_at" not in task_cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
+        # Likewise for alerts and the catch-up summary (TR-033).
+        alert_cols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)")}
+        if "caught_up_at" not in alert_cols:
+            conn.execute("ALTER TABLE alerts ADD COLUMN caught_up_at TEXT")
 
         conn.commit()
 
@@ -1724,7 +1729,8 @@ class BrainDB:
         """Alerts sent (or last retried) in the past ``hours``, newest first."""
         where, params = self._alert_window(hours, source)
         rows = self._conn.execute(
-            "SELECT id, created_at, updated_at, source, text, delivered, attempts "
+            "SELECT id, created_at, updated_at, source, text, delivered, attempts, "
+            "caught_up_at "
             f"FROM alerts WHERE {where} ORDER BY updated_at DESC, id DESC LIMIT ?",
             [*params, limit],
         ).fetchall()
@@ -1737,9 +1743,54 @@ class BrainDB:
                 "text": r[4],
                 "delivered": bool(r[5]),
                 "attempts": r[6],
+                "caught_up_at": r[7],
             }
             for r in rows
         ]
+
+    def missed_alerts(
+        self, since: datetime, before: datetime, exclude: tuple[str, ...] = ()
+    ) -> list[dict[str, Any]]:
+        """Undelivered alerts last tried between the two times, oldest first,
+        leaving out the ``exclude`` sources."""
+        marks = ",".join("?" * len(exclude))
+        rows = self._conn.execute(
+            "SELECT id, created_at, source, text FROM alerts WHERE delivered=0 "
+            f"AND updated_at >= ? AND updated_at <= ? AND source NOT IN ({marks}) "
+            "ORDER BY created_at, id",
+            (since.isoformat(), before.isoformat(), *exclude),
+        ).fetchall()
+        return [
+            {"id": r[0], "created_at": r[1], "source": r[2], "text": r[3]} for r in rows
+        ]
+
+    def mark_caught_up(self, ids: list[int]) -> None:
+        """These alerts reached the owner another way: count them delivered.
+
+        ``caught_up_at`` keeps the difference from a first-hand delivery."""
+        now = utcnow_iso()
+        self._conn.executemany(
+            "UPDATE alerts SET delivered=1, caught_up_at=? WHERE id=? AND delivered=0",
+            [(now, i) for i in ids],
+        )
+        self._conn.commit()
+
+    def settle_superseded_alerts(self, sources: tuple[str, ...]) -> int:
+        """Settle failed rows of senders that retry with a changed text.
+
+        Their next message that got through carried the news, as its own row."""
+        marks = ",".join("?" * len(sources))
+        cursor = self._conn.execute(
+            f"""UPDATE alerts SET delivered=1, caught_up_at=?
+                WHERE delivered=0 AND source IN ({marks}) AND EXISTS (
+                    SELECT 1 FROM alerts AS later
+                    WHERE later.source = alerts.source AND later.delivered=1
+                      AND later.caught_up_at IS NULL
+                      AND later.updated_at > alerts.updated_at)""",
+            (utcnow_iso(), *sources),
+        )
+        self._conn.commit()
+        return cursor.rowcount
 
     def count_alerts(
         self,

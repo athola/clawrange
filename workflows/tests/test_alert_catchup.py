@@ -1,0 +1,225 @@
+"""Catch-up (TR-033): one-off messages Telegram never took are summed up in
+one message once it is reachable again."""
+
+import asyncio
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+import alert_catchup
+import telegram
+from brain_db import BrainDB
+
+NOW = datetime(2026, 1, 4, 18, 0, tzinfo=UTC)
+
+
+class Wire:
+    """Telegram's Bot API, faked: up or down, keeping each payload."""
+
+    def __init__(self, monkeypatch, up=True):
+        self.up = up
+        self.payloads: list[dict] = []
+        monkeypatch.setattr(telegram, "BOT_TOKEN", "t")
+        monkeypatch.setattr(telegram, "CHAT_ID", "c")
+        monkeypatch.setattr(telegram, "_call", self.call)
+
+    async def call(self, method, payload, timeout=0):
+        import httpx
+
+        self.payloads.append(payload)
+        return httpx.Response(200, json={"ok": True}) if self.up else None
+
+
+@pytest.fixture()
+def wire(monkeypatch):
+    return Wire(monkeypatch)
+
+
+def add(db, source, text, *, delivered=False, ago=timedelta(hours=1)):
+    """One alert row, last tried ``ago`` before NOW."""
+    row = db.record_alert(source, text, delivered)
+    when = (NOW - ago).isoformat()
+    db._conn.execute(
+        "UPDATE alerts SET created_at=?, updated_at=? WHERE id=?", (when, when, row)
+    )
+    db._conn.commit()
+    return row
+
+
+def run(db):
+    return asyncio.run(alert_catchup.catch_up(db, now=NOW))
+
+
+def undelivered(db):
+    rows = db._conn.execute("SELECT text FROM alerts WHERE delivered=0 ORDER BY id")
+    return [r[0] for r in rows]
+
+
+def test_missed_messages_arrive_as_one_summary(brain_db, wire):
+    add(brain_db, "weekly-income-review", "Review queued.\nClaim it.")
+    add(brain_db, "paper_sleeves", "Paper sleeves failed", ago=timedelta(hours=2))
+    assert run(brain_db) == 2
+    assert len(wire.payloads) == 1
+    text = wire.payloads[0]["text"]
+    assert "2 message(s)" in text
+    # Oldest first, one line each.
+    assert text.index("Paper sleeves failed") < text.index("Review queued. Claim it.")
+    assert undelivered(brain_db) == []
+    assert run(brain_db) == 0 and len(wire.payloads) == 1
+
+
+def test_summary_is_plain_text(brain_db, wire):
+    """Schedule ids and cut texts hold underscores Markdown would eat."""
+    add(brain_db, "homelab_deals", "a_b_c")
+    run(brain_db)
+    assert "parse_mode" not in wire.payloads[0]
+    assert "homelab_deals" in wire.payloads[0]["text"]
+
+
+def test_each_line_is_dated_and_free_of_markdown_escapes(brain_db, wire, monkeypatch):
+    """A week-long window holds two of the same weekday."""
+    monkeypatch.setattr("tenant_profile.operator_timezone", lambda *a, **k: "UTC")
+    add(brain_db, "tier", r"\[LG] TV (media\_player) C:\dir")
+    run(brain_db)
+    line = wire.payloads[0]["text"].splitlines()[1]
+    assert line == r"- Sun Jan 4, 5:00 PM, tier: [LG] TV (media_player) C:\dir"
+
+
+def test_still_offline_changes_and_records_nothing(brain_db, wire, monkeypatch):
+    monkeypatch.setattr(telegram, "_alert_sink", brain_db.record_alert)
+    wire.up = False
+    add(brain_db, "tier", "status")
+    assert run(brain_db) == 0
+    assert undelivered(brain_db) == ["status"]
+    assert brain_db._conn.execute("SELECT count(*) FROM alerts").fetchone()[0] == 1
+
+
+def test_delivered_summary_is_in_the_alert_log(brain_db, wire, monkeypatch):
+    monkeypatch.setattr(telegram, "_alert_sink", brain_db.record_alert)
+    add(brain_db, "tier", "status")
+    run(brain_db)
+    row = brain_db._conn.execute(
+        "SELECT source, delivered FROM alerts ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert tuple(row) == ("catch-up", 1)
+
+
+def test_nothing_missed_sends_nothing(brain_db, wire):
+    add(brain_db, "tier", "status", delivered=True)
+    assert run(brain_db) == 0 and wire.payloads == []
+
+
+def test_fresh_and_old_failures_are_left_alone(brain_db, wire):
+    """A sender may still be retrying; week-old news is not worth sending."""
+    add(brain_db, "tier", "fresh", ago=timedelta(minutes=2))
+    add(brain_db, "tier", "ancient", ago=timedelta(days=8))
+    assert run(brain_db) == 0 and wire.payloads == []
+
+
+@pytest.mark.parametrize("source", ["homelab_watch", "heartbeat"])
+def test_senders_that_retry_themselves_are_not_repeated(brain_db, wire, source):
+    add(brain_db, source, "HA is unreachable")
+    assert run(brain_db) == 0 and wire.payloads == []
+    assert undelivered(brain_db) == ["HA is unreachable"]
+
+
+def test_a_retry_whose_text_changed_settles_the_failed_row(brain_db, wire):
+    """The outbox adds lines, so the copy that got through is another row."""
+    add(brain_db, "homelab_watch", "HA is unreachable")
+    add(
+        brain_db,
+        "homelab_watch",
+        "HA is unreachable; HA is back",
+        delivered=True,
+        ago=timedelta(minutes=30),
+    )
+    run(brain_db)
+    assert undelivered(brain_db) == [] and wire.payloads == []
+
+
+def test_one_digest_message_does_not_settle_another(brain_db, wire):
+    add(brain_db, "heartbeat", "item A")
+    add(brain_db, "heartbeat", "item B", delivered=True, ago=timedelta(minutes=30))
+    run(brain_db)
+    assert undelivered(brain_db) == ["item A"] and wire.payloads == []
+
+
+def test_an_earlier_delivery_settles_nothing(brain_db, wire):
+    add(brain_db, "homelab_watch", "ok", delivered=True, ago=timedelta(hours=3))
+    add(brain_db, "homelab_watch", "HA is unreachable")
+    run(brain_db)
+    assert undelivered(brain_db) == ["HA is unreachable"]
+
+
+def test_watchdog_passes_collapse_to_the_last(brain_db, wire):
+    for minutes in (45, 40, 35):
+        add(
+            brain_db,
+            "watchdog",
+            f"no heartbeat for {60 - minutes}m",
+            ago=timedelta(minutes=minutes),
+        )
+    assert run(brain_db) == 3
+    text = wire.payloads[0]["text"]
+    assert "25m" in text and "15m" not in text and "1 message(s)" in text
+    assert undelivered(brain_db) == []
+
+
+def test_a_long_backlog_goes_out_in_parts(brain_db, wire):
+    for i in range(14):
+        add(brain_db, "tier", f"item-{i:02}", ago=timedelta(minutes=100 - i))
+    assert run(brain_db) == alert_catchup.MAX_ITEMS
+    first = wire.payloads[0]["text"]
+    assert "item-00" in first and "item-13" not in first and "4 more" in first
+    assert run(brain_db) == 4
+    assert "item-13" in wire.payloads[1]["text"]
+
+
+def test_long_messages_are_cut_and_the_summary_fits(brain_db, wire):
+    for i in range(10):
+        add(brain_db, "tier", f"{i} " + "x" * 9000)
+    run(brain_db)
+    assert len(wire.payloads[0]["text"]) <= telegram.MAX_CHARS
+
+
+def test_a_new_failure_after_catch_up_is_its_own_row(brain_db, wire):
+    """Merged into the settled row, the new failure would be hidden."""
+    old = add(brain_db, "tier", "status")
+    run(brain_db)
+    assert brain_db.record_alert("tier", "status", False) != old
+    assert undelivered(brain_db) == ["status"]
+
+
+def test_api_shows_what_was_caught_up(brain_db, client, monkeypatch):
+    row = brain_db.record_alert("tier", "status", False)
+    brain_db.mark_caught_up([row])
+    out = client.get("/alerts").json()
+    assert out["undelivered"] == 0
+    assert out["alerts"][0]["delivered"] is True
+    assert out["alerts"][0]["caught_up_at"]
+
+
+def test_an_older_brain_gains_the_column(tmp_path):
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as c:
+        c.execute(
+            """CREATE TABLE alerts (id INTEGER PRIMARY KEY AUTOINCREMENT,
+               created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+               source TEXT NOT NULL, text TEXT NOT NULL,
+               delivered INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 1)"""
+        )
+    db = BrainDB(str(path))
+    db.init_db()
+    cols = {r[1] for r in db._conn.execute("PRAGMA table_info(alerts)")}
+    assert "caught_up_at" in cols
+
+
+def test_maintenance_registers_the_job(brain_db):
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    import scheduler
+
+    s = AsyncIOScheduler()
+    scheduler.register_maintenance(s, brain_db)
+    assert s.get_job("maintenance_alert_catch_up") is not None

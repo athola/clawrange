@@ -70,6 +70,7 @@ def test_security_alerts_go_through_alerts_recent():
     text = " ".join(found["alerts_recent"].description.split())
     assert "monitors down) pass source=homelab_watch;" in text
     assert "cancelled by wrong codes pass source=homelab." in text
+    assert "source=catch-up" in text and "caught_up_at" in text
 
 
 def test_security_status_passes_the_window(monkeypatch):

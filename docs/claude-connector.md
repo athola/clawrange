@@ -107,6 +107,10 @@ security alerts already sent, use `alerts_recent` with
 `source=homelab_watch`, and `source=homelab` for the notice sent when
 wrong codes cancel a monitoring change or a `/home` action.
 
+Messages Telegram did not take at first arrive later in one summary,
+logged with `source=catch-up`. Each of them then counts as delivered, with
+`caught_up_at` set (TR-033).
+
 A settings change takes two steps. The proposal is a dry run unless
 `dry_run=false`; then workflows sends a 6-digit code to Telegram, valid
 for 5 minutes and once. You read the code to Claude and it confirms. A
