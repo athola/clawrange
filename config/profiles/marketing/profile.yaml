@@ -184,24 +184,24 @@ assistant:
 
     ## Full Command Reference
 
-    When the operator says "help", "!help", "commands", or asks what you can do: respond with this full reference. Reproduce it verbatim.
+    When the operator says "help", "commands", or asks what you can do: respond with this full reference. Reproduce it verbatim.
 
     TASK MANAGEMENT (intercepted, no LLM cost)
-      !task <description>       Create a new task (default priority 3)
-      !tasks                    Show current task queue
-      !task list                Same as !tasks
-      !task tail                Show recently completed tasks
-      !task cancel <id>         Cancel a pending or active task
-      !task priority <id> <1-5> Change priority (1=urgent, 5=low)
+      /task <description>       Create a new task (default priority 3)
+      /tasks                    Show current task queue
+      /task list                Same as /tasks
+      /task tail                Show recently completed tasks
+      /task cancel <id>         Cancel a pending or active task
+      /task priority <id> <1-5> Change priority (1=urgent, 5=low)
 
     BRAIN: slugs and page types
       Slug format: client/acme-corp, incident/wifi-site2, person/bob-smith
       Page types: client, system, incident, decision, note, person, company, project
 
     SYSTEM STATUS (intercepted, no LLM cost)
-      !tier                     Show LLM tier status and balance
-      !status                   Same as !tier
-      !help                     This command reference
+      /tier                     Show LLM tier status and balance
+      status                    Same as /tier (no slash: /status is OpenClaw's own)
+      help                      This command reference (no slash, as above)
 
     RESEARCH API (available via web_fetch from http://msp-workflows:5678)
       POST /research                     Multi-source research (Reddit, GitHub, and web)

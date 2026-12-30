@@ -13,8 +13,7 @@ cd ~/clawrange
 #    Get one at https://openrouter.ai/settings/keys (keep balance above $10)
 make setup
 nano .env
-#    Also set PROXY_AUTH_TOKEN (make start refuses to run without it),
-#    e.g. PROXY_AUTH_TOKEN=<output of: openssl rand -hex 32>
+make env-check   # make setup generated the tokens make start needs
 
 # 3. Start the core stack (OpenClaw and Workflows)
 make start

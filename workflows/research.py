@@ -37,7 +37,7 @@ from typing import Any, Literal
 
 import httpx
 
-import llm_proxy
+import llm
 import reddit_search
 import reddit_web
 import tenant_profile
@@ -90,14 +90,19 @@ class Finding:
 def deduplicate(findings: list[Finding]) -> list[Finding]:
     """Remove duplicates by URL, keeping the higher-relevance one.
 
-    Findings with empty URLs are kept as-is (no dedup key).
+    Findings with empty URLs are kept as-is (no dedup key). The kept copy
+    names the other channels that returned the page in
+    ``metadata["also_in"]``: that is corroboration, and dropping it would
+    make a page two channels found read as single-source.
     """
     best: dict[str, Finding] = {}
+    channels: dict[str, set[str]] = {}
     no_url: list[Finding] = []
     for f in findings:
         if not f.url:
             no_url.append(f)
             continue
+        channels.setdefault(f.url, set()).add(f.channel)
         if f.url not in best or f.relevance > best[f.url].relevance:
             best[f.url] = f
     seen: dict[str, bool] = {}
@@ -107,6 +112,8 @@ def deduplicate(findings: list[Finding]) -> list[Finding]:
             continue
         if f.url not in seen and best[f.url] is f:
             seen[f.url] = True
+            if others := channels[f.url] - {f.channel}:
+                f.metadata["also_in"] = sorted(others)
             out.append(f)
     out.extend(no_url)
     return out
@@ -174,15 +181,18 @@ def compute_triangulation_bonus(finding: Finding, all_findings: list[Finding]) -
     """Bonus for findings corroborated across other channels.
 
     Each additional corroborating channel adds 0.05, capped at 0.15.
-    Corroboration is Jaccard overlap >= 0.6 on normalized titles.
+    Corroboration is the same page from another channel, or Jaccard overlap
+    >= 0.6 on normalized titles. A finding without a URL neither gets nor
+    gives any: it is an LLM summary titled after the topic, so two of them
+    would always agree while neither has a source.
     """
     target = set(_PUNCTUATION_RE.sub("", finding.title.lower()).split())
-    if not target:
+    if not target or not finding.url:
         return 0.0
 
-    corroborating: set[str] = set()
+    corroborating: set[str] = set(finding.metadata.get("also_in") or [])
     for other in all_findings:
-        if other is finding:
+        if other is finding or not other.url:
             continue
         if other.channel == finding.channel:
             continue
@@ -204,7 +214,10 @@ def rank_findings(findings: list[Finding]) -> list[Finding]:
 
 
 def flag_confidence(findings: list[Finding]) -> list[dict[str, Any]]:
-    """Annotate findings with a confidence flag.
+    """Annotate findings with a confidence flag, as dicts.
+
+    ``relevance`` in the result is the composite score the findings were
+    ranked by, so a reader that sorts by it gets the same order.
 
     - high: corroborated by 2+ other channels
     - medium: corroborated by 1 other channel
@@ -222,6 +235,7 @@ def flag_confidence(findings: list[Finding]) -> list[dict[str, Any]]:
             confidence = "low"
         d = f.to_dict()
         d["confidence"] = confidence
+        d["relevance"] = round(compute_relevance_score(f), 3)
         out.append(d)
     return out
 
@@ -350,12 +364,12 @@ async def _fetch_reddit_web(topic: str, **kwargs: Any) -> list[Finding]:
     """
     now = reddit_web.utcnow()
     mark = reddit_web.load_mark(kwargs.get("reddit_mark"))
-    limit = max(1, min(int(kwargs.get("limit", 10)), llm_proxy.MAX_SITE_RESULTS))
+    limit = max(1, min(int(kwargs.get("limit", 10)), llm.MAX_SITE_RESULTS))
     result = await reddit_web.search(
         topic,
         kwargs.get("subreddits") or [],
         limit,
-        tier_name=llm_proxy.RESEARCH_SEARCH_TIER,
+        tier_name=llm.RESEARCH_SEARCH_TIER,
     )
     top = reddit_web.ceiling(mark, now)
     findings = []
@@ -431,7 +445,9 @@ async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
                         "search_query": f"all:{topic}",
                         "start": 0,
                         "max_results": limit,
-                        "sortBy": "submittedDate",
+                        # arXiv ORs the words of a topic, so the newest
+                        # matches are papers that share any one of them.
+                        "sortBy": "relevance",
                         "sortOrder": "descending",
                     },
                 )
@@ -530,6 +546,42 @@ async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
     return flat
 
 
+# Prose kept of a web-search answer; the links it cites come on top.
+_SUMMARY_CHARS = 1500
+
+
+_LINK = re.compile(r"https?://[^\s<>\"\[\]`]+")
+
+
+def links_in(text: str) -> list[str]:
+    """The distinct http(s) links in plain or Markdown text, in order."""
+    links: dict[str, None] = {}
+    for url in _LINK.findall(text):
+        url = url.rstrip(".,;:!?*_'")
+        # The ")" of a Markdown link, not one that belongs to the URL.
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1].rstrip(".,;:!?*_'")
+        links[url] = None
+    return list(links)
+
+
+def _summary(text: str) -> str:
+    """A web-search answer cut to size without losing a source.
+
+    The proxy appends the cited pages after the prose, so a plain cut drops
+    exactly those: every link past the cut is listed at the end instead.
+    """
+    if len(text) <= _SUMMARY_CHARS:
+        return text
+    # At a space, so no link is cut in half.
+    head = text[: text.rfind(" ", 0, _SUMMARY_CHARS) + 1 or _SUMMARY_CHARS].rstrip()
+    kept = set(links_in(head))
+    lost = [url for url in links_in(text) if url not in kept]
+    if not lost:
+        return f"{head}..."
+    return f"{head}...\n\nSources:\n" + "\n".join(f"- {url}" for url in lost)
+
+
 async def _fetch_triz(topic: str, **kwargs: Any) -> list[Finding]:
     """Cross-domain analogical reasoning channel.
 
@@ -548,7 +600,7 @@ async def _fetch_triz(topic: str, **kwargs: Any) -> list[Finding]:
         "analogy in one sentence, and explain the bridge mapping in "
         "one sentence. Be specific."
     )
-    text = await llm_proxy._llm_call(prompt, max_tokens=600, web_search=True)
+    text = await llm._llm_call(prompt, max_tokens=600, web_search=True)
     if not text:
         raise UpstreamError("triz: web search tier returned nothing")
     return [
@@ -558,7 +610,7 @@ async def _fetch_triz(topic: str, **kwargs: Any) -> list[Finding]:
             title=f"TRIZ analogies: {topic}"[:200],
             url="",
             relevance=0.45,
-            summary=text[:1500],
+            summary=_summary(text),
             metadata={"raw_response_chars": len(text)},
         )
     ]
@@ -578,7 +630,7 @@ async def _fetch_web(topic: str, **kwargs: Any) -> list[Finding]:
         "Return a tight summary with the top 3 sources. For each, "
         "include the URL."
     )
-    text = await llm_proxy._llm_call(prompt, max_tokens=800, web_search=True)
+    text = await llm._llm_call(prompt, max_tokens=800, web_search=True)
     if not text:
         raise UpstreamError("web: web search tier returned nothing")
     return [
@@ -588,7 +640,7 @@ async def _fetch_web(topic: str, **kwargs: Any) -> list[Finding]:
             title=f"Web summary: {topic}"[:200],
             url="",
             relevance=0.4,
-            summary=text[:1500],
+            summary=_summary(text),
             metadata={"raw_response_chars": len(text)},
         )
     ]

@@ -25,6 +25,10 @@ os.environ.setdefault(
 # Reddit tests exercise the keyless path, so they run with it opted in;
 # test_reddit_retired.py drops the flag to test the retired default.
 os.environ.setdefault("REDDIT_PUBLIC_FALLBACK", "1")
+# App startup renders a missing persona to openclaw/soul.md in the checkout,
+# and start.sh then keeps that file instead of rendering the real profile.
+# _isolate_soul_path moves it per test; this covers wider-scoped fixtures.
+os.environ["SOUL_PATH"] = os.path.join(_tmpdir, "soul.md")
 
 
 import pytest  # noqa: E402
@@ -135,24 +139,22 @@ def _ticking_clock(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _reset_proxy_globals(monkeypatch):
-    """Fresh llm_proxy module state for every test (circuit breaker,
+    """Fresh llm module state for every test (circuit breaker,
     balance cache, debounce) and heartbeat state (proactive timers, focus
     rotation). The breaker's 60s cooldown otherwise leaked across tests,
     depending on how fast the suite ran."""
-    import llm_proxy
+    import llm
 
-    monkeypatch.setattr(llm_proxy, "_circuit_state", {})
-    monkeypatch.setattr(llm_proxy, "_tier_failure_reason", {})
-    monkeypatch.setattr(llm_proxy, "_last_call_failures", {})
-    monkeypatch.setattr(llm_proxy, "_notification_last_sent", {})
+    monkeypatch.setattr(llm, "_circuit_state", {})
+    monkeypatch.setattr(llm, "_tier_failure_reason", {})
+    monkeypatch.setattr(llm, "_last_call_failures", {})
+    monkeypatch.setattr(llm, "_notification_last_sent", {})
     # String targets: conftest imports no app modules at module level, so
     # the env above is in place before anything reads it.
     monkeypatch.setattr("heartbeat._proactive_state", {})
-    monkeypatch.setattr(
-        llm_proxy, "_balance_cache", {"remaining": None, "checked_at": None}
-    )
-    monkeypatch.setattr(llm_proxy, "_balance_status", {"ok_at": None, "error": None})
-    monkeypatch.setattr(llm_proxy, "_last_tier_used", None)
+    monkeypatch.setattr(llm, "_balance_cache", {"remaining": None, "checked_at": None})
+    monkeypatch.setattr(llm, "_balance_status", {"ok_at": None, "error": None})
+    monkeypatch.setattr(llm, "_last_tier_used", None)
     monkeypatch.setattr("heartbeat._thinking_focus_index", 0)
     # Set on the first failed balance lookup. A test that ran a heartbeat
     # while time.monotonic was patched small left it far in the past, and
@@ -174,6 +176,21 @@ def _reset_proxy_globals(monkeypatch):
         return True
 
     monkeypatch.setattr("connectivity.online", online)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_soul_path(tmp_path_factory, monkeypatch):
+    """App startup never writes a persona into the checkout."""
+    monkeypatch.setenv("SOUL_PATH", str(tmp_path_factory.mktemp("soul") / "soul.md"))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_homelab_codes(monkeypatch):
+    """No pending Home Assistant code or send history from another test."""
+    from homelab import actions, service
+
+    monkeypatch.setattr(service, "_pending", actions.new_codes())
+    monkeypatch.setattr(service, "_issued", {})
 
 
 @pytest.fixture(autouse=True)

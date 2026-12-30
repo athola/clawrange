@@ -250,7 +250,7 @@ class TestDealPolicyFromProfile:
 
     @pytest.mark.asyncio
     async def test_no_advisor_means_generic_prompt(self, monkeypatch):
-        import llm_proxy
+        import llm
 
         seen = {}
 
@@ -258,7 +258,7 @@ class TestDealPolicyFromProfile:
             seen["p"] = prompt
             return "ok"
 
-        monkeypatch.setattr(llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(llm, "_llm_call", fake_call)
         (t,) = deals.load_targets(self.BLOCK)
         d = deals.classify(deals.Listing("x", "1", "Widget", "", 50.0), t, None)
         assert d is not None
@@ -300,7 +300,7 @@ class TestOutreachPolicyFromProfile:
             seen["p"] = prompt
             return "ok"
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         project = {
             "slug": "p",
             "owner": "o",
@@ -355,7 +355,7 @@ class TestMarketAndAudienceFromProfile:
             prompts.append(prompt)
             return "- A | https://forum.test/a | fits"
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         project = {
             "slug": "p",
             "owner": "o",
@@ -373,22 +373,22 @@ class TestMarketAndAudienceFromProfile:
 
 class TestIncomeReviewChecklist:
     def test_default_is_generic(self, monkeypatch):
-        import generators
+        from generators import money
 
         monkeypatch.setattr(
             tenant_profile,
             "load_profile",
             lambda name=None: tenant_profile.Profile("x", {}),
         )
-        text = generators._income_review_checklist()
+        text = money._income_review_checklist()
         assert "P&L" in text and "$" not in text
 
     def test_profile_block_overrides(self, monkeypatch):
-        import generators
+        from generators import money
 
         prof = tenant_profile.Profile("x", {"income_review": {"checklist": "Mine."}})
         monkeypatch.setattr(tenant_profile, "load_profile", lambda name=None: prof)
-        assert generators._income_review_checklist() == "Mine."
+        assert money._income_review_checklist() == "Mine."
 
 
 def test_report_header_survives_unknown_scheduler_tz(monkeypatch):

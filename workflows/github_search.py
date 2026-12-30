@@ -144,7 +144,8 @@ async def search_issues(
                 title=item.title,
                 url=item.html_url,
                 state=item.state,
-                repository=item.repository_url.split("/")[-1],
+                # ".../repos/<owner>/<name>"
+                repository="/".join(item.repository_url.split("/")[-2:]),
                 labels=[lb.name for lb in (item.labels or [])],
             )
             for item in resp.parsed_data.items
@@ -211,7 +212,12 @@ async def check_awesome_list(
             owner=list_owner, repo=list_repo
         )
 
-        content = base64.b64decode(resp.parsed_data.content).decode()
+        readme = resp.parsed_data
+        if not readme.content:
+            # GitHub leaves the content empty for files over 1 MB.
+            logger.warning("%s/%s README came without content", list_owner, list_repo)
+            return None
+        content = base64.b64decode(readme.content).decode()
         return {url: _lists_repo(content, url) for url in target_urls}
     except Exception as exc:
         logger.warning(

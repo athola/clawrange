@@ -62,9 +62,9 @@ cp .env.example .env
 #   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID=<for tier alerts and task delivery>
 ```
 
-`PROXY_AUTH_TOKEN` ships empty in `.env.example`. `make start-prod`
-(through `scripts/start.sh --ensure-soul`) exits with an error until it
-is set, and renders `openclaw/soul.md` from the active profile if it is
+`PROXY_AUTH_TOKEN` ships empty in `.env.example`; `make setup` fills it in
+when it creates `.env`. `make start-prod` (through
+`scripts/start.sh --ensure-soul`) exits with an error while it is empty, and renders `openclaw/soul.md` from the active profile if it is
 missing.
 
 The `claude-sub` tier needs `scripts/claude_bridge.py` running on the

@@ -119,7 +119,7 @@ class TestFeedFallback:
 
 class TestUnknownEngagementRendering:
     def test_facts_and_angle_say_engagement_is_unknown(self):
-        import generators
+        from generators import post_picks
 
         post = reddit_search.RedditPost(
             id="a1",
@@ -131,9 +131,9 @@ class TestUnknownEngagementRendering:
             created_utc=datetime.now(UTC).isoformat(),
             engagement_known=False,
         )
-        facts = generators._pick_facts(post, ["plugin"], [], False)
+        facts = post_picks._pick_facts(post, ["plugin"], [], False)
         assert "0 pts" not in facts and "engagement unknown" in facts
-        assert "no replies" not in generators._comment_angle(post)
+        assert "no replies" not in post_picks._comment_angle(post)
 
 
 class TestFeedRetry:

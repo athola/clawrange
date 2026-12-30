@@ -54,5 +54,5 @@ def test_priority_that_int_rejects_gets_the_usage_line(brain_db, value):
     reply = chat_commands._handle_task_action(
         "priority", f"{task['id']} {value}", brain_db
     )
-    assert reply == f"Usage: !task priority {task['id']} <1-5>"
+    assert reply == f"Usage: /task priority {task['id']} <1-5>"
     assert brain_db.get_task(task["id"])["priority"] == 3

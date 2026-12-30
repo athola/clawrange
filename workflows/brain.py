@@ -10,9 +10,9 @@ Starlette's path converter will greedily consume the sub-path segment.
 
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Path, Query
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 import brain_db
 import embeddings
@@ -21,11 +21,29 @@ from brain_db import BrainDB, LinkType, PageType, clamp_limit
 # ─── Request/Response Models ──────────────────────────────────────
 
 
+# What may follow a slug in a page's URL (the routes below).
+SUB_RESOURCES = frozenset({"timeline", "links", "tags", "versions", "chunks", "graph"})
+
+
 class PageCreate(BaseModel):
     slug: str
     title: str
     page_type: str
     compiled: str = ""
+
+    @field_validator("slug")
+    @classmethod
+    def _reachable(cls, v: str) -> str:
+        """Refuse a slug whose URL would reach another page's links or tags."""
+        if not v.strip():
+            raise ValueError("slug must not be blank")
+        parts = v.split("/")
+        if len(parts) > 1 and parts[-1] in SUB_RESOURCES:
+            raise ValueError(f"slug must not end in /{parts[-1]}")
+        # DELETE .../links/{id} and .../tags/{name}
+        if len(parts) > 2 and parts[-2] in ("links", "tags"):
+            raise ValueError(f"slug must not end in /{parts[-2]}/<name>")
+        return v
 
 
 class TimelineCreate(BaseModel):
@@ -42,8 +60,10 @@ class TagsUpdate(BaseModel):
     tags: list[str]
 
 
-# SQLite reads a negative LIMIT as "no limit".
-Limit = Annotated[int, Query(ge=1)]
+# SQLite reads a negative LIMIT as "no limit", and a number past 64 bits is an
+# error there.
+Limit = Annotated[int, Query(ge=1, le=1000)]
+LinkId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 
 
 # ─── Router Factory ───────────────────────────────────────────────
@@ -162,8 +182,8 @@ def create_brain_router(db: BrainDB) -> APIRouter:
         return {"links": links, "total": len(links)}
 
     @router.delete("/pages/{slug:path}/links/{link_id}")
-    def delete_link(slug: str, link_id: int):
-        if not db.delete_link(link_id):
+    def delete_link(slug: str, link_id: LinkId):
+        if not db.delete_link(slug, link_id):
             raise HTTPException(404, "Link not found")
         return {"deleted": True}
 

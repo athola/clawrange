@@ -4,7 +4,8 @@
 // a changed SCHEDULER_TZ takes effect on restart. Keys OpenClaw adds at
 // runtime (commands, controlUi, meta, ...) survive, because the rendered
 // template is deep-merged over the existing file instead of replacing it.
-// Arrays are replaced, not merged.
+// Arrays are replaced, not merged. Agents and providers follow the template
+// (see OWNED); elsewhere a key deleted from it stays in the live file.
 //
 // The proxy token is never written: the template's apiKey is an env
 // SecretRef that OpenClaw resolves from PROXY_AUTH_TOKEN in its own process
@@ -46,6 +47,43 @@ function merge(base, over) {
   return base;
 }
 
+// An agent or provider the template no longer has must go from the live file
+// too, or a retired agent keeps its tools. In one it still has, each key it
+// sets (tools, sandbox, ...) is replaced whole, so a dropped permission goes;
+// a key it never set stays, because OpenClaw wrote that.
+const OWNED = [
+  ["agents", "entries"],
+  ["models", "providers"],
+];
+
+// The path of every key in `before` that `after` lacks. Names only.
+function lost(before, after, path) {
+  if (!isObject(before) || !isObject(after)) return [];
+  return Object.keys(before).flatMap((key) =>
+    Object.hasOwn(after, key)
+      ? lost(before[key], after[key], `${path}.${key}`)
+      : [`${path}.${key}`]
+  );
+}
+
+function replaceOwned(current, rendered) {
+  const removed = [];
+  for (const [section, group] of OWNED) {
+    const before = (current[section] || {})[group];
+    const template = (rendered[section] || {})[group];
+    if (!isObject(before) || !isObject(template)) continue;
+    const after = {};
+    for (const id of Object.keys(template)) {
+      after[id] = isObject(before[id])
+        ? { ...before[id], ...template[id] }
+        : template[id];
+    }
+    removed.push(...lost(before, after, `${section}.${group}`));
+    current[section][group] = after;
+  }
+  return removed;
+}
+
 function main(templatePath, targetPath, env) {
   if (!env.PROXY_AUTH_TOKEN) {
     // Rendered anyway so the gateway still starts, but the apiKey SecretRef
@@ -70,12 +108,11 @@ function main(templatePath, targetPath, env) {
       );
     }
   }
-  const merged = merge(current, rendered);
   // OpenClaw 2026.11.5 retired heartbeat config for automation jobs and
-  // rejects a config that still has the keys. The merge keeps them from an
-  // older install, and only doctor can turn them into the job, so stop
-  // rather than delete them and hide a skipped migration.
-  const agents = merged.agents || {};
+  // rejects a config that still has the keys. An older install has them, and
+  // only doctor can turn them into the job, so stop rather than delete them
+  // and hide a skipped migration.
+  const agents = current.agents || {};
   const stale = Object.entries(agents.entries || {})
     .filter(([, a]) => isObject(a) && "heartbeat" in a)
     .map(([id]) => `agents.entries.${id}.heartbeat`);
@@ -89,6 +126,11 @@ function main(templatePath, targetPath, env) {
         "them into an automation job (docs/DEPLOYMENT_GUIDE.md, Upgrading OpenClaw)"
     );
   }
+  const removed = replaceOwned(current, rendered);
+  if (removed.length) {
+    console.log(`render-config: removed, not in the template: ${removed.join(", ")}`);
+  }
+  const merged = merge(current, rendered);
   const tmp = `${targetPath}.tmp`;
   // Root writes into a directory the agents' user owns, so never write through
   // a link left at this name: drop it, then insist on creating the file.

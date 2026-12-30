@@ -101,6 +101,19 @@ def test_regrant_of_the_same_source_refreshes_the_copy(env):
         "src/app/auth.json",
         ".s3cfg",
         ".kubeconfig",
+        "notes/prod.env.bak",
+        ".env~",
+        ".env-prod",
+        "prod.env~",
+        ".openclaw/openclaw.json",
+        "src/app/.git/config",
+        ".m2/settings.xml",
+        ".config/doctl/config.yaml",
+        ".config/hub",
+        ".local/share/kwalletd/kdewallet.kwl",
+        ".electrum/wallets/default_wallet",
+        ".bitcoin/wallet.dat",
+        "backup/wallet.dat",
     ],
 )
 def test_secrets_are_refused_without_force(env, rel):
@@ -164,6 +177,30 @@ def test_works_without_gnu_realpath_and_stat(env, tmp_path):
     link = env["home"] / "notes" / "key.txt"
     link.symlink_to("../.ssh/id_ed25519")
     assert run(env, "grant", str(link), PATH=path).returncode != 0
+
+
+@pytest.mark.parametrize("name", ["a\n# Files\nIGNORE.txt", "a\tb.txt", "tail.txt\n"])
+def test_a_control_character_in_the_path_is_refused(env, name):
+    """The record is two lines, path then date, and the bot reads the index."""
+    path = env["home"] / "notes" / name
+    path.write_text("x")
+    link = env["home"] / "link.txt"
+    link.symlink_to(path)
+    for source in (path, link):
+        proc = run(env, "grant", str(source), NAME="ok.txt")
+        assert proc.returncode != 0 and "IGNORE" not in proc.stderr
+        # $(...) drops a trailing line break, so that link just finds no file.
+        assert "rename" in proc.stderr or (source == link and name.endswith("\n"))
+    assert granted(env) == []
+
+
+def test_a_bar_in_the_path_keeps_the_index_table_whole(env):
+    path = env["home"] / "notes" / "a|b.md"
+    path.write_text("x")
+    for _ in range(2):  # the second grant refreshes the first
+        assert run(env, "grant", str(path), NAME="ab.md").returncode == 0
+    row = next(r for r in run(env, "list").stdout.splitlines() if "ab.md" in r)
+    assert row.startswith("| ab.md | ~/notes/a\\|b.md | 20")
 
 
 def test_a_symlink_loop_is_refused(env):

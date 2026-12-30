@@ -5,8 +5,9 @@ import asyncio
 import pytest
 from apscheduler.triggers.cron import CronTrigger
 
-import generators
+import llm
 import scheduler as sch
+from generators import common
 
 # ─── Durations ────────────────────────────────────────────────────
 
@@ -85,7 +86,7 @@ def test_a_good_run_clears_an_earlier_error(db, monkeypatch, kind, status):
     async def no_llm(*a, **k):
         return "none"
 
-    monkeypatch.setattr(generators.llm_proxy, "_llm_call", no_llm)
+    monkeypatch.setattr(llm, "_llm_call", no_llm)
     db.upsert_schedule("s", "S", kind, "0 9 * * *")
     db.update_schedule_status("s", "2026-01-01T00:00:00+00:00", "error: boom")
     row = _fire(db, "s")
@@ -100,7 +101,7 @@ def _generator(monkeypatch, fn):
 
 def test_a_status_the_generator_wrote_is_kept(db, monkeypatch):
     async def fake(brain_db, schedule_id=None, **kwargs):
-        generators._record_status(brain_db, schedule_id, "FAILED telegram 0/1 msgs")
+        common._record_status(brain_db, schedule_id, "FAILED telegram 0/1 msgs")
 
     _generator(monkeypatch, fake)
     db.upsert_schedule("s", "S", "fake", "0 9 * * *")

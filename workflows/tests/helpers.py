@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 import heartbeat
-import llm_proxy
+import llm
+import reddit_search
 from ledger import store as ledger_store
 from tenant_profile import Profile
 
@@ -33,9 +34,7 @@ def ticking(read: Callable[[], datetime]) -> Callable[[], datetime]:
 
 def patch_balance(value):
     """Patch the OpenRouter balance lookup to return ``value``."""
-    return patch.object(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=value)
-    )
+    return patch.object(llm, "_check_openrouter_balance", AsyncMock(return_value=value))
 
 
 def ok_reply(text: str = "Here is a proper answer to the question.") -> httpx.Response:
@@ -61,31 +60,34 @@ LEADS_CSV = (
 )
 
 
+def lead_spec() -> dict:
+    """A fresh connector spec for ``LEADS_CSV``: CSV export to CRM leads."""
+    return {
+        "id": "portal-leads",
+        "source": {
+            "kind": "http_csv",
+            "url": "https://p/e",
+            "auth": {"kind": "none"},
+        },
+        "transform": {
+            "kind": "leads_clean",
+            "mapping": {
+                "Full Name": "name",
+                "Email Address": "email",
+                "Lead Source": "source",
+                "Created": "created_at",
+            },
+            "required": ["email"],
+            "dedup_key": "email",
+        },
+        "sink": {"kind": "crm", "object": "leads", "upsert_key": "email"},
+    }
+
+
 def crm_profile() -> Profile:
     raw = {
         "profile": "t",
-        "connectors": [
-            {
-                "id": "portal-leads",
-                "source": {
-                    "kind": "http_csv",
-                    "url": "https://p/e",
-                    "auth": {"kind": "none"},
-                },
-                "transform": {
-                    "kind": "leads_clean",
-                    "mapping": {
-                        "Full Name": "name",
-                        "Email Address": "email",
-                        "Lead Source": "source",
-                        "Created": "created_at",
-                    },
-                    "required": ["email"],
-                    "dedup_key": "email",
-                },
-                "sink": {"kind": "crm", "object": "leads", "upsert_key": "email"},
-            }
-        ],
+        "connectors": [lead_spec()],
         "crm": {
             "adapter": "sqlite",
             "query_templates": [
@@ -121,6 +123,19 @@ DEAL_ATOM = """<?xml version="1.0" encoding="UTF-8"?>
 
 def mock_client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def patch_reddit_transport(monkeypatch, handler) -> None:
+    """Answer the keyless Reddit scanner's requests with ``handler``."""
+    real_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(reddit_search.httpx, "AsyncClient", factory)
+    for var in ("REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"):
+        monkeypatch.delenv(var, raising=False)
 
 
 def ebay_env(monkeypatch):

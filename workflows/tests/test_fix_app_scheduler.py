@@ -29,10 +29,9 @@ from fastapi.testclient import TestClient
 import app as app_module
 import auth
 import digest
-import generators
-import llm_proxy
 import scheduler as sch
 from errors import UpstreamError
+from generators import GENERATORS, common, pulse
 from tenant_profile import load_profile
 
 APP_SRC = Path(app_module.__file__).read_text()
@@ -393,9 +392,7 @@ class TestRunScheduleNow:
 
     async def test_keeps_recorded_delivery_failure(self, db, monkeypatch, brain_db):
         async def gen(brain_db, schedule_id=None, **kw):
-            generators._record_status(
-                brain_db, schedule_id, "FAILED telegram 0/1 msgs (x)"
-            )
+            common._record_status(brain_db, schedule_id, "FAILED telegram 0/1 msgs (x)")
 
         out = await self._run(db, monkeypatch, gen)
         assert db.get_schedule("k4-run")["last_status"].startswith("FAILED")
@@ -422,7 +419,7 @@ class TestRunScheduleNow:
 
 @pytest.mark.parametrize("name", ["morning_digest", "hot_pulse", "homelab_deals"])
 def test_generators_take_schedule_id(name):
-    gen = generators.GENERATORS[name]
+    gen = GENERATORS[name]
     assert "schedule_id" in inspect.signature(gen).parameters
     src = inspect.getsource(gen)
     assert not re.search(r"_record_status\(\s*brain_db,\s*\"", src), (
@@ -433,11 +430,9 @@ def test_generators_take_schedule_id(name):
 @pytest.mark.asyncio
 async def test_hot_pulse_records_under_given_id(db, monkeypatch):
     db.upsert_schedule("pulse-b", "P", "hot_pulse", "every 15m")
-    monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: True)
-    monkeypatch.setattr(generators, "_HOT_PULSE_IN_QUIET_HOURS", False)
-    await generators.hot_pulse_generator(
-        db, schedule_id="pulse-b", quiet_hours_tz="UTC"
-    )
+    monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: True)
+    monkeypatch.setattr(pulse, "_HOT_PULSE_IN_QUIET_HOURS", False)
+    await pulse.hot_pulse_generator(db, schedule_id="pulse-b", quiet_hours_tz="UTC")
     assert db.get_schedule("pulse-b")["last_status"].startswith("quiet hours")
 
 
@@ -476,7 +471,7 @@ class TestJobLookupOnly:
 
 @pytest.fixture()
 def real_auth(monkeypatch, app):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", "s3cret")
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", "s3cret")
     saved = app.dependency_overrides.pop(auth.require_token, None)
     yield TestClient(app, raise_server_exceptions=False)
     if saved is not None:
@@ -569,7 +564,7 @@ class TestHealthz:
         )
         # Error detail is for authenticated callers (test_auth covers the
         # anonymous view).
-        monkeypatch.setattr(app_module.llm_proxy, "PROXY_AUTH_TOKEN", "t")
+        monkeypatch.setattr(app_module.auth, "PROXY_AUTH_TOKEN", "t")
         data = client.get("/healthz", headers={"Authorization": "Bearer t"}).json()
         assert data["brain"]["vector_search"] == {
             "enabled": False,
@@ -591,7 +586,7 @@ class TestHealthz:
         monkeypatch.setattr(
             app.state, "profile_error", "profile not found: x", raising=False
         )
-        monkeypatch.setattr(app_module.llm_proxy, "PROXY_AUTH_TOKEN", "t")
+        monkeypatch.setattr(app_module.auth, "PROXY_AUTH_TOKEN", "t")
         data = client.get("/healthz", headers={"Authorization": "Bearer t"}).json()
         assert data["profile"]["error"] == "profile not found: x"
         assert data["status"] == "degraded"
@@ -690,9 +685,7 @@ class TestUpstream502:
         assert r.status_code == 502
 
     def test_web_none_is_502(self, monkeypatch, client):
-        monkeypatch.setattr(
-            app_module.llm_proxy, "_llm_call", AsyncMock(return_value=None)
-        )
+        monkeypatch.setattr(app_module.llm, "_llm_call", AsyncMock(return_value=None))
         r = client.post("/scan/web", json={"prompt": "p"})
         assert r.status_code == 502
 
@@ -717,12 +710,12 @@ def test_github_repos_and_issues_share_response(monkeypatch, client):
 class TestBalanceDisplay:
     def test_tier_uses_describe_balance(self, monkeypatch, client):
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "_check_openrouter_balance",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "describe_balance",
             lambda: "unknown (lookup failed: HTTP 500)",
         )
@@ -731,12 +724,12 @@ class TestBalanceDisplay:
 
     def test_notify_uses_describe_balance_and_bang_paid(self, monkeypatch, client):
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "_check_openrouter_balance",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "describe_balance",
             lambda: "unknown (not checked yet)",
         )

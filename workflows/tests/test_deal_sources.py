@@ -197,6 +197,8 @@ class TestEbay:
         assert (
             deal_sources._price_from("RTX 3090 $649.99 + Free Shipping", "") == 649.99
         )
+        assert deal_sources._price_from("M2 Max $1.2k, M2 Ultra $1.5k", "") is None
+        assert deal_sources._price_from("RTX A6000", "$1.5k shipped") == 1500.0
 
 
 class TestGather:

@@ -54,6 +54,12 @@ class TestParsePrice:
             ("Minisforum MS-01 i9 for $1,049.99 at Amazon", 1049.99),
             ("RTX 3090 24GB (no price)", None),
             ("USD 499 Mac mini M4 Pro", 499.0),
+            ("RTX 3090 24GB $1.2k shipped", 1200.0),
+            ("RTX A6000 $1.5K", 1500.0),
+            ("Mac Studio $2k/obo", 2000.0),
+            ("Mac Studio USD 2.499k", 2499.0),
+            ("Tesla $500 K80 24GB", 500.0),
+            ("Rail $20kit", 20.0),
         ],
     )
     def test_first_dollar_amount(self, text, expected):
@@ -316,7 +322,7 @@ class TestHomelabDealsGenerator:
 
     @pytest.mark.asyncio
     async def test_quiet_day_still_delivers(self, db, monkeypatch):
-        from generators import homelab_deals_generator
+        from generators.homelab_jobs import homelab_deals_generator
 
         self._gather(monkeypatch, [])
         await homelab_deals_generator(db)
@@ -325,7 +331,7 @@ class TestHomelabDealsGenerator:
 
     @pytest.mark.asyncio
     async def test_deal_reported_once_and_history_recorded(self, db, monkeypatch):
-        from generators import homelab_deals_generator
+        from generators.homelab_jobs import homelab_deals_generator
 
         deal = _listing(
             "RTX 3090 24GB", price=600.0, url="https://s.test/d", listing_id="d1"
@@ -352,7 +358,7 @@ class TestHomelabDealsGenerator:
     ):
         from unittest.mock import AsyncMock
 
-        from generators import homelab_deals_generator
+        from generators.homelab_jobs import homelab_deals_generator
 
         self._gather(monkeypatch, [_listing("RTX 3090", price=600.0, listing_id="f1")])
         monkeypatch.setattr("telegram.notify", AsyncMock(return_value=False))
@@ -487,7 +493,7 @@ class TestPartsBenchmark:
 
     @pytest.mark.asyncio
     async def test_synthesis_prompt_weighs_parts_cost(self, monkeypatch):
-        import llm_proxy
+        import llm
 
         seen = {}
 
@@ -495,7 +501,7 @@ class TestPartsBenchmark:
             seen["prompt"] = prompt
             return "ok"
 
-        monkeypatch.setattr(llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(llm, "_llm_call", fake_call)
         system = self._deal(
             "Corsair AI Workstation 300 AI Max+ 395 128GB", 1899.0, target=self.STRIX
         )
@@ -509,7 +515,7 @@ class TestPartsBenchmark:
         # 2026-10-08 rundown: the buy read said STRONG BUY for D1 even though
         # the deal line carried "Title: Sony Alpha A6000 ... Digital Camera".
         # The model must be told the title outranks the target name.
-        import llm_proxy
+        import llm
 
         seen = {}
 
@@ -517,7 +523,7 @@ class TestPartsBenchmark:
             seen["prompt"] = prompt
             return "ok"
 
-        monkeypatch.setattr(llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(llm, "_llm_call", fake_call)
         deal = self._deal("RTX 3090 FE", 600.0)
         deals.order_and_number([deal])
         await deals.synthesize([deal], "")
@@ -718,7 +724,7 @@ class TestDesirabilityTags:
 
     @pytest.mark.asyncio
     async def test_synthesis_prompt_carries_tags_and_gaps(self, monkeypatch):
-        import llm_proxy
+        import llm
 
         seen = {}
 
@@ -726,7 +732,7 @@ class TestDesirabilityTags:
             seen["prompt"] = prompt
             return "ok"
 
-        monkeypatch.setattr(llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(llm, "_llm_call", fake_call)
         d = self._deal("RTX 3090 FE", 640.0, self.NEED)
         deals.order_and_number([d])
         await deals.synthesize([d], "", stack_gaps={"vram": "more VRAM for 70B"})
@@ -823,7 +829,7 @@ class TestNovember14DealRundown:
 
     @pytest.mark.asyncio
     async def test_prompt_requires_a_pcie_host_for_gpus(self, monkeypatch):
-        import llm_proxy
+        import llm
 
         seen = {}
 
@@ -831,7 +837,7 @@ class TestNovember14DealRundown:
             seen["prompt"] = prompt
             return "ok"
 
-        monkeypatch.setattr(llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(llm, "_llm_call", fake_call)
         deal = deals.classify(_listing("RTX 3090 FE", price=600.0), RTX3090, None)
         deals.order_and_number([deal])
         import tenant_profile
@@ -876,7 +882,7 @@ class TestOneVerdictPerDeal:
 
     @pytest.mark.asyncio
     async def test_prompt_asks_for_verdict_heads(self, monkeypatch):
-        import llm_proxy
+        import llm
 
         seen = {}
 
@@ -884,7 +890,7 @@ class TestOneVerdictPerDeal:
             seen["prompt"] = prompt
             return "ok"
 
-        monkeypatch.setattr(llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(llm, "_llm_call", fake_call)
         deal = deals.classify(_listing("RTX 3090 FE", price=600.0), RTX3090, None)
         deals.order_and_number([deal])
         await deals.synthesize([deal], "")
@@ -963,10 +969,10 @@ class TestSynthesizeFailureIsLogged:
     async def test_exception_is_logged_not_swallowed(self, monkeypatch, caplog):
         from unittest.mock import AsyncMock
 
-        import llm_proxy
+        import llm
 
         monkeypatch.setattr(
-            llm_proxy, "_llm_call", AsyncMock(side_effect=RuntimeError("quota"))
+            llm, "_llm_call", AsyncMock(side_effect=RuntimeError("quota"))
         )
         deal = deals.classify(_listing("RTX 3090 24GB", price=500.0), RTX3090, None)
         deals.order_and_number([deal])

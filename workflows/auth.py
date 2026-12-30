@@ -5,15 +5,19 @@ short read-only allowlist: health checks, plus the tier and schedule GETs
 that a monitoring dashboard polls. An unset token fails closed. It never
 means "open", because the service can be reachable from a tailnet.
 
-The expected token is read from ``llm_proxy.PROXY_AUTH_TOKEN`` so the chat
-proxy and the rest of the API share one source of truth.
+The expected token is ``PROXY_AUTH_TOKEN`` here, read at call time, so the
+chat proxy and the rest of the API share one source of truth. This module
+imports nothing from the service.
 """
 
 import hmac
 import logging
+import os
 import re
 
 from fastapi import HTTPException, Request
+
+PROXY_AUTH_TOKEN = os.getenv("PROXY_AUTH_TOKEN", "")
 
 # (method, path regex) pairs reachable without a token. Keep this list
 # read-only and free of anything that reveals brain, task or CRM contents.
@@ -79,9 +83,7 @@ def is_authenticated(request: Request) -> bool:
 
     Public routes use this to return a reduced view to anonymous callers.
     """
-    import llm_proxy  # local: llm_proxy imports auth at module scope (cycle)
-
-    return bearer_ok(request.headers.get("authorization"), llm_proxy.PROXY_AUTH_TOKEN)
+    return bearer_ok(request.headers.get("authorization"), PROXY_AUTH_TOKEN)
 
 
 async def require_token(request: Request) -> None:

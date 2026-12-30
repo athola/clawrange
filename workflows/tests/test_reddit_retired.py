@@ -12,11 +12,11 @@ import pytest
 
 import chat_commands
 import deal_sources
-import generators
 import reddit_search
 import research
 import research_router
 import rundown
+from generators import pulse, scans
 
 CREDS = (
     "REDDIT_CLIENT_ID",
@@ -106,7 +106,7 @@ class TestGenerators:
         brain_db.upsert_project(
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
-        await generators.morning_scan_generator(brain_db)
+        await scans.morning_scan_generator(brain_db)
         descs = [t["description"] for t in brain_db.list_tasks(status="pending")]
         assert len(descs) == 1
         assert descs[0].startswith("Scan github for p")
@@ -119,11 +119,12 @@ class TestGenerators:
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
-        monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: False)
+        monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: False)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
         notify = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify)
 
-        await generators.hot_pulse_generator(brain_db)
+        await pulse.hot_pulse_generator(brain_db)
 
         status = brain_db.get_schedule("hot_pulse")["last_status"]
         assert status.startswith("ok")

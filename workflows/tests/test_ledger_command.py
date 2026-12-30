@@ -7,8 +7,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import auth
 import chat_commands
-import llm_proxy
+import llm
 from app import create_app
 from ledger import LEDGER_REPLY_MARKER, store
 from tenant_profile import Profile
@@ -20,13 +21,13 @@ BLOCK = {"books": ["business"], "currency": "USD", "max_amount": 5000}
 
 @pytest.fixture()
 def rig(brain_db, monkeypatch):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
 
     async def no_llm(*a, **k):
         raise AssertionError("/ledger must not call an LLM")
 
-    monkeypatch.setattr(llm_proxy, "_call_provider", no_llm)
-    monkeypatch.setattr(llm_proxy, "_llm_call", no_llm)
+    monkeypatch.setattr(llm, "_call_provider", no_llm)
+    monkeypatch.setattr(llm, "_llm_call", no_llm)
     app = create_app(brain_db=brain_db)
     app.state.profile = Profile(name="t", raw={"ledger": BLOCK})
     client = TestClient(app, raise_server_exceptions=False)
@@ -195,8 +196,8 @@ def test_ledger_turns_never_go_upstream(rig, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("ZAI_API_KEY", "test-key")
     cmd = "/ledger add 450 income secretclient"
@@ -305,8 +306,8 @@ def test_a_ledger_line_in_history_never_goes_upstream(rig, msg, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     messages = [
         {"role": "user", "content": msg},

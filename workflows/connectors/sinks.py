@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 
-from .base import Record
+from .base import NothingKept, Record
 
 logger = logging.getLogger("clawrange.connectors.sinks")
 
@@ -20,4 +20,10 @@ def crm_sink(records: list[Record], spec: dict, crm) -> int:
     upsert_key = spec.get("upsert_key", "email")
     if not records:
         return 0
+    # Not "0 written": a CRM that already has every lead may write none.
+    if all(rec.get(upsert_key) in (None, "") for rec in records):
+        raise NothingKept(
+            f"stored none of {len(records)} rows: none has the upsert key "
+            f"'{upsert_key}'; check the column mapping"
+        )
     return crm.upsert(object_name, records, upsert_key)

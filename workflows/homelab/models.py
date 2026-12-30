@@ -107,6 +107,11 @@ class Observation:
     errors: Mapping[str, str] = field(default_factory=dict)
 
 
+# Highest flood_threshold. It stays below the watch outbox (20 lines), or a
+# burst that is still named one by one would overflow it.
+FLOOD_MAX = 19
+
+
 @dataclass(frozen=True)
 class WatchConfig:
     battery_low: int = 20
@@ -180,6 +185,7 @@ class WatchState:
     # ha
     ha_unavailable_since: dict[str, str] = field(default_factory=dict)
     ha_alerted: list[str] = field(default_factory=list)
+    ha_read_at: str | None = None  # last pass that read Home Assistant
     # source health
     failures: dict[str, int] = field(default_factory=dict)
     down_alerted: list[str] = field(default_factory=list)
@@ -203,6 +209,7 @@ class WatchState:
             "kuma_status": dict(self.kuma_status),
             "ha_unavailable_since": dict(self.ha_unavailable_since),
             "ha_alerted": list(self.ha_alerted),
+            "ha_read_at": self.ha_read_at,
             "failures": dict(self.failures),
             "down_alerted": list(self.down_alerted),
         }
@@ -231,6 +238,7 @@ class WatchState:
                 str(k): str(v) for k, v in _dict(d.get("ha_unavailable_since")).items()
             },
             ha_alerted=[str(x) for x in _list(d.get("ha_alerted"))],
+            ha_read_at=_opt_str(d.get("ha_read_at")),
             failures={
                 str(k): v for k, v in _dict(d.get("failures")).items() if is_int(v)
             },

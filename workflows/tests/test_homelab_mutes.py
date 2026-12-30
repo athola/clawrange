@@ -70,7 +70,7 @@ async def test_snooze_while_ha_is_down_takes_only_entities_the_watch_holds(
     brain_db, live
 ):
     live["ha"] = False
-    with pytest.raises(ValueError, match="no entity"):
+    with pytest.raises(ValueError, match="Could not read Home Assistant"):
         await snooze(brain_db, "media_player.lg_tv")
     brain_db.homelab_put(
         "watch", {"ha_unavailable_since": {"media_player.lg_tv": T0.isoformat()}}
@@ -231,3 +231,48 @@ async def test_quiet_mode_drops_whatever_alert_is_left(brain_db, monkeypatch):
     sink = Sink()
     out = await service.run_watch(brain_db, KUMA_ONLY, now=T0, notify=sink)
     assert out["suppressed"] == 1 and sink.sent == []
+
+
+# ─── ending a snooze without its source ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_snooze_ends_while_its_source_is_down(brain_db, live):
+    for target in ("media_player.lg_tv", "Router", "nas.local"):
+        await snooze(brain_db, target)
+    live["ha"] = live["kuma"] = False
+    assert (await snooze(brain_db, "media_player.LG_TV", 0))["until"] is None
+    await snooze(brain_db, "kuma:router", 0)
+    await snooze(brain_db, "kuma:2", 0)
+    assert service.mutes_view(brain_db, T0)["snoozed"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_snooze_ends_after_its_monitor_was_removed(brain_db, live):
+    live["monitors"] = (Monitor("7", "back_up", 1), *MONITORS)
+    await snooze(brain_db, "back_up")
+    live["monitors"] = MONITORS
+    shown = service.mutes_view(brain_db, T0)["snoozed"][0]["target"]
+    assert (await snooze(brain_db, shown, 0))["key"] == "kuma:7"
+    assert service.mutes_view(brain_db, T0)["snoozed"] == []
+
+
+@pytest.mark.asyncio
+async def test_ending_one_of_two_snoozes_with_a_shared_name_asks_the_source(
+    brain_db, live
+):
+    live["monitors"] = (Monitor("1", "nas", 1), Monitor("2", "NAS", 1))
+    await snooze(brain_db, "kuma:1")
+    await snooze(brain_db, "kuma:2")
+    with pytest.raises(ValueError, match="More than one"):
+        await snooze(brain_db, "nas", 0)
+    assert len(service.mutes_view(brain_db, T0)["snoozed"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_ending_a_snooze_that_is_not_there_does_not_blame_the_target(
+    brain_db, live
+):
+    live["ha"] = False
+    with pytest.raises(ValueError, match="Could not read Home Assistant"):
+        await snooze(brain_db, "ha:sensor.a", 0)

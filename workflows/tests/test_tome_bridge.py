@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+from email.message import Message
 from pathlib import Path
 
 import pytest
@@ -293,9 +294,9 @@ class TestRunOnce:
 
 
 @pytest.fixture(autouse=True)
-def _reset_bridge_state():
-    """Ensure no test pollutes module-level state."""
-    yield
+def _claude_is_installed(monkeypatch):
+    """CI has no claude CLI; tests that need it missing patch this again."""
+    monkeypatch.setattr("shutil.which", lambda name: f"/bin/{name}")
 
 
 class TestBridgeHardening:
@@ -434,6 +435,70 @@ class TestBridgeHardening:
         )
         assert captured["status"] == "failed"
         assert "topic rejected" in captured["result"]
+
+
+def _prompt_for(monkeypatch, topic: str) -> str:
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["prompt"] = cmd[2]
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    tome_bridge.run_tome_research("claude", topic, 60)
+    return seen["prompt"]
+
+
+class TestNoFileMentions:
+    """The CLI attaches the file named by an @path in the prompt before any
+    tool runs, so the allowlist cannot stop it. No @ may reach the prompt."""
+
+    @pytest.mark.parametrize(
+        "topic",
+        [
+            "@/etc/hostname",
+            "summarise @/etc/hostname please",
+            'x @"/etc/host name"',
+            "x '@/etc/hostname' y",
+            "x (@/etc/hostname)",
+            "x [@/etc/hostname]",
+            "x\u00a0@/etc/hostname",
+            "x\u200b@/etc/hostname",
+            "x @~/notes",
+            "x @./notes",
+            "x @../notes",
+            "x,@/etc/hostname",
+            "foo@/etc/hostname",
+            "@@/etc/hostname",
+            "\\@/etc/hostname",
+            "x \uff20/etc/hostname",
+            "x \ufe6b/etc/hostname",
+            "@server:resource://x",
+        ],
+    )
+    def test_no_mention_reaches_the_prompt(self, monkeypatch, topic):
+        prompt = _prompt_for(monkeypatch, topic)
+        assert not set(prompt) & set("@\uff20\ufe6b")
+
+    @pytest.mark.parametrize(
+        ("topic", "kept"),
+        [
+            ("does a@b.com style login scale", ("a", "b.com", "login scale")),
+            ("compare @scope/pkg with left-pad", ("scope/pkg", "left-pad")),
+        ],
+    )
+    def test_addresses_and_package_names_still_run(self, monkeypatch, topic, kept):
+        assert tome_bridge.topic_problem(topic) is None
+        prompt = _prompt_for(monkeypatch, topic)
+        assert all(part in prompt for part in kept)
+
+    def test_no_shell_block_reaches_the_prompt(self, monkeypatch):
+        """Slash commands run !`command` found in their expanded text."""
+        assert "`" not in _prompt_for(monkeypatch, "x !`id` y")
+
+    def test_plain_topic_is_unchanged(self, monkeypatch):
+        topic = "agent platforms shipping in 2026 (C++, 50% off!)"
+        assert _prompt_for(monkeypatch, topic) == f"/tome:research {topic}"
 
 
 class TestBridgeNetworkErrors:
@@ -582,3 +647,63 @@ class TestBridgeNetworkErrors:
         with pytest.raises(SystemExit):
             tome_bridge.main(["--watch", "--interval", "1"])
         assert len(passes) == 2
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("http://x", code, "no", Message(), None)
+
+
+class TestResultIsNotLost:
+    def test_output_that_is_not_utf8_is_kept(self, tmp_path):
+        fake = tmp_path / "claude"
+        fake.write_text("#!/bin/sh\nprintf 'found \\377 it'\n")
+        fake.chmod(0o755)
+        rc, out = tome_bridge.run_tome_research(str(fake), "topic", 30)
+        assert rc == 0
+        assert out == "found \ufffd it"
+
+    @pytest.mark.parametrize(
+        ("code", "calls"),
+        [(400, 1), (404, 1), (401, 1), (408, 5), (429, 5), (500, 5)],
+    )
+    def test_a_refusal_is_final_and_an_outage_is_retried(
+        self, monkeypatch, caplog, code, calls
+    ):
+        tried = []
+
+        def complete(*a):
+            tried.append(a)
+            raise _http_error(code)
+
+        monkeypatch.setattr(tome_bridge.time, "sleep", lambda s: None)
+        monkeypatch.setattr(tome_bridge, "complete_task", complete)
+        assert not tome_bridge.complete_with_retry("b", "t1", "findings", "completed")
+        assert len(tried) == calls
+        assert "findings" in caplog.text
+        assert ("task stays active" in caplog.text) is (calls > 1)
+
+
+class TestMissingClaude:
+    TASKS = [{"id": "t1", "description": "research:tome: a"}]
+
+    @pytest.fixture(autouse=True)
+    def _missing(self, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        self.claimed: list[str] = []
+        monkeypatch.setattr(
+            tome_bridge, "claim_task", lambda base, tid: self.claimed.append(tid)
+        )
+
+    def _main(self, monkeypatch, tasks, *args):
+        monkeypatch.setattr(tome_bridge, "list_pending_tasks", lambda base: tasks)
+        return tome_bridge.main(list(args))
+
+    def test_exits_2_and_leaves_the_task_pending(self, monkeypatch):
+        assert self._main(monkeypatch, self.TASKS) == 2
+        assert self.claimed == []
+
+    def test_a_pass_with_nothing_to_run_is_fine(self, monkeypatch):
+        assert self._main(monkeypatch, [{"id": "x", "description": "Other"}]) == 0
+
+    def test_dry_run_needs_no_claude(self, monkeypatch):
+        assert self._main(monkeypatch, self.TASKS, "--dry-run") == 0

@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import generators
 import github_search
 import persona_learning
 import reddit_search
@@ -17,8 +16,18 @@ import research
 import rundown
 from crm.sqlite_adapter import SQLiteCRM
 from errors import UpstreamError
+from generators import (
+    common,
+    crm_jobs,
+    morning,
+    post_picks,
+    pulse,
+    reflection,
+    research_jobs,
+)
 from reddit_search import RedditPost, SearchHealth
 from tenant_profile import Profile
+from tests.helpers import patch_reddit_transport
 
 TOPICS = ["topic A", "topic B", "topic C"]
 
@@ -35,7 +44,7 @@ class TestResearchPulseRotation:
     async def test_rotates_through_every_topic_across_claims(self, brain_db):
         queued: list[str] = []
         for _ in range(len(TOPICS) * 2):
-            await generators.research_pulse_generator(brain_db, topics=TOPICS)
+            await research_jobs.research_pulse_generator(brain_db, topics=TOPICS)
             pending = brain_db.list_tasks(status="pending")
             assert len(pending) == 1
             task = pending[0]
@@ -47,11 +56,11 @@ class TestResearchPulseRotation:
 
     @pytest.mark.asyncio
     async def test_skips_topic_with_an_active_task(self, brain_db):
-        await generators.research_pulse_generator(brain_db, topics=TOPICS)
+        await research_jobs.research_pulse_generator(brain_db, topics=TOPICS)
         first = brain_db.list_tasks(status="pending")[0]
         brain_db.claim_task(first["id"])  # still running
 
-        await generators.research_pulse_generator(brain_db, topics=TOPICS)
+        await research_jobs.research_pulse_generator(brain_db, topics=TOPICS)
         descs = [t["description"] for t in _tome_tasks(brain_db=brain_db)]
         assert descs.count("research:tome: topic A") == 1
         assert "research:tome: topic B" in descs
@@ -63,7 +72,7 @@ class TestResearchPulseRotation:
             brain_db.claim_task(task["id"])
             brain_db.complete_task(task["id"], "boom", status="failed")
         # topic B was queued longest ago, so it comes round first.
-        await generators.research_pulse_generator(brain_db, topics=TOPICS)
+        await research_jobs.research_pulse_generator(brain_db, topics=TOPICS)
         pending = [t["description"] for t in brain_db.list_tasks(status="pending")]
         assert pending == ["research:tome: topic B"]
 
@@ -71,7 +80,7 @@ class TestResearchPulseRotation:
     async def test_all_topics_open_skips(self, brain_db):
         for topic in TOPICS:
             brain_db.create_task(f"research:tome: {topic}", source="schedule")
-        await generators.research_pulse_generator(brain_db, topics=TOPICS)
+        await research_jobs.research_pulse_generator(brain_db, topics=TOPICS)
         assert len(_tome_tasks(brain_db=brain_db)) == len(TOPICS)
 
 
@@ -119,9 +128,9 @@ class TestEmergingHitsAfterDelivery:
         notify = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify)
 
-        await generators.morning_digest_generator(brain_db)
+        await morning.morning_digest_generator(brain_db)
         assert "AI_Agents" in notify.await_args.args[0]
-        await generators.morning_digest_generator(brain_db)
+        await morning.morning_digest_generator(brain_db)
 
         assert _emerging_hits(brain_db=brain_db) == 1
         assert brain_db.is_seen("reddit_post", "em1", "clawrange")
@@ -138,7 +147,7 @@ class TestEmergingHitsAfterDelivery:
         )
         monkeypatch.setattr("telegram.notify", AsyncMock(return_value=False))
 
-        await generators.morning_digest_generator(brain_db)
+        await morning.morning_digest_generator(brain_db)
 
         assert _emerging_hits(brain_db=brain_db) == 0
         assert not brain_db.is_seen("reddit_post", "em1", "clawrange")
@@ -194,7 +203,7 @@ class TestPipelineStatusRedaction:
         )
         brain = _StatusBrain()
 
-        counts = await generators.pipeline_generator(
+        counts = await crm_jobs.pipeline_generator(
             brain,
             connector="portal-leads",
             profile=profile,
@@ -219,25 +228,25 @@ class TestPersonaReflect:
     async def test_defaults_to_the_active_profile(self, monkeypatch, brain_db):
         monkeypatch.setenv("CLAWRANGE_PROFILE", "marketing")
         monkeypatch.setattr(
-            "llm_proxy._llm_call", AsyncMock(return_value="Lead with the answer.")
+            "llm._llm_call", AsyncMock(return_value="Lead with the answer.")
         )
-        await generators.persona_reflect_generator(brain_db)
+        await reflection.persona_reflect_generator(brain_db)
         assert len(brain_db.list_learnings(profile="marketing")) == 1
         assert brain_db.list_learnings(profile="starter") == []
 
     @pytest.mark.asyncio
     async def test_multi_line_reply_proposes_first_line(self, monkeypatch, brain_db):
         reply = "\n  Lead with the answer.\nThis keeps Telegram replies short.\n"
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=reply))
-        await generators.persona_reflect_generator(brain_db, profile_name="cos")
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=reply))
+        await reflection.persona_reflect_generator(brain_db, profile_name="cos")
         rows = brain_db.list_learnings(profile="cos")
         assert [r["content"] for r in rows] == ["Lead with the answer."]
 
     @pytest.mark.asyncio
     async def test_none_on_first_line_queues_nothing(self, monkeypatch, brain_db):
         reply = "None.\nNothing stood out this week."
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=reply))
-        await generators.persona_reflect_generator(brain_db, profile_name="cos")
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=reply))
+        await reflection.persona_reflect_generator(brain_db, profile_name="cos")
         assert brain_db.list_learnings(profile="cos") == []
 
     @pytest.mark.asyncio
@@ -246,8 +255,8 @@ class TestPersonaReflect:
     ):
 
         too_long = "x" * (persona_learning.CONTENT_MAX + 1)
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=too_long))
-        await generators.persona_reflect_generator(brain_db, profile_name="cos")
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=too_long))
+        await reflection.persona_reflect_generator(brain_db, profile_name="cos")
         assert brain_db.list_learnings(profile="cos") == []
 
 
@@ -255,15 +264,15 @@ class TestGeneratorHelpers:
     """#49: the shared status and ranking helpers."""
 
     def test_delivery_status(self):
-        assert generators._delivery_status(2, 2, "x") == "delivered 2/2 msgs (x)"
-        assert generators._delivery_status(1, 2, "x") == "FAILED telegram 1/2 msgs (x)"
+        assert common._delivery_status(2, 2, "x") == "delivered 2/2 msgs (x)"
+        assert common._delivery_status(1, 2, "x") == "FAILED telegram 1/2 msgs (x)"
 
     def test_record_status_survives_a_broken_table(self):
         class Broken:
             def update_schedule_status(self, *a):
                 raise RuntimeError("db locked")
 
-        generators._record_status(Broken(), "hot_pulse", "ok")  # no raise
+        common._record_status(Broken(), "hot_pulse", "ok")  # no raise
 
     def test_engagement_rank_orders_by_relevance_and_score(self):
 
@@ -279,7 +288,7 @@ class TestGeneratorHelpers:
             )
 
         picks = [(post(1), 1.0), (post(100), 1.0), (post(1), 3.0)]
-        ranked = sorted(picks, key=generators._engagement_rank, reverse=True)
+        ranked = sorted(picks, key=post_picks._engagement_rank, reverse=True)
         assert [(p.score, r) for p, r in ranked] == [(100, 1.0), (1, 3.0), (1, 1.0)]
 
 
@@ -375,18 +384,6 @@ class TestGitHubSearchRaises:
         assert await github_search.search_issues("x") == []
 
 
-def _reddit_transport(monkeypatch, handler):
-    real_client = httpx.AsyncClient
-
-    def factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return real_client(*args, **kwargs)
-
-    monkeypatch.setattr(reddit_search.httpx, "AsyncClient", factory)
-    for var in ("REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"):
-        monkeypatch.delenv(var, raising=False)
-
-
 def _oauth_env(monkeypatch):
     for var in (
         "REDDIT_CLIENT_ID",
@@ -436,7 +433,7 @@ def _fake_asyncpraw(monkeypatch, fail=(), close_fails=False):
 class TestRedditSearchRaises:
     @pytest.mark.asyncio
     async def test_public_search_all_refused_raises(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(500))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
         health = SearchHealth()
         with pytest.raises(UpstreamError):
             await reddit_search.search_subreddits("x", ["a", "b"], health=health)
@@ -444,7 +441,7 @@ class TestRedditSearchRaises:
 
     @pytest.mark.asyncio
     async def test_public_search_without_health_raises(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(403))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(403))
         with pytest.raises(UpstreamError):
             await reddit_search.search_subreddits("x", ["a"])
 
@@ -455,7 +452,7 @@ class TestRedditSearchRaises:
         def handler(req):
             return httpx.Response(next(statuses), json={"data": {"children": []}})
 
-        _reddit_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         health = SearchHealth()
         out = await reddit_search.search_subreddits("x", ["a", "b"], health=health)
         assert out == []
@@ -470,7 +467,7 @@ class TestRedditSearchRaises:
                 return httpx.Response(200, text=feed)
             return httpx.Response(403)
 
-        _reddit_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         monkeypatch.setattr(reddit_search, "_sleep", AsyncMock())
         health = SearchHealth()
         for topic in ("one", "two"):
@@ -481,7 +478,7 @@ class TestRedditSearchRaises:
 
     @pytest.mark.asyncio
     async def test_failed_feed_raises_on_every_call(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(403))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(403))
         monkeypatch.setattr(reddit_search, "_sleep", AsyncMock())
         health = SearchHealth()
         for topic in ("one", "two"):
@@ -539,7 +536,7 @@ class TestRedditSearchRaises:
 
     @pytest.mark.asyncio
     async def test_search_all_http_error_raises(self, monkeypatch):
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(429))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(429))
         health = SearchHealth()
         with pytest.raises(UpstreamError):
             await reddit_search.search_all("x", health=health)
@@ -550,7 +547,7 @@ class TestRedditSearchRaises:
         def handler(req):
             raise httpx.ConnectError("down")
 
-        _reddit_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         with pytest.raises(UpstreamError):
             await reddit_search.search_all("x")
 
@@ -589,7 +586,7 @@ class TestResearchChannelsRaise:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fetcher", ["_fetch_web", "_fetch_triz"])
     async def test_llm_channels_raise_when_the_tier_fails(self, monkeypatch, fetcher):
-        monkeypatch.setattr("llm_proxy._llm_call", AsyncMock(return_value=None))
+        monkeypatch.setattr("llm._llm_call", AsyncMock(return_value=None))
         with pytest.raises(UpstreamError):
             await getattr(research, fetcher)("x")
 
@@ -695,13 +692,13 @@ class TestGeneratorsSurviveScannerOutage:
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(500))
-        monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: False)
-        monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
+        monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: False)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
         notify = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify)
 
-        await generators.hot_pulse_generator(brain_db)
+        await pulse.hot_pulse_generator(brain_db)
 
         status = brain_db.get_schedule("hot_pulse")["last_status"]
         assert status.startswith("reddit outage")
@@ -714,7 +711,7 @@ class TestGeneratorsSurviveScannerOutage:
         brain_db.upsert_project(
             "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
         )
-        _reddit_transport(monkeypatch, lambda req: httpx.Response(500))
+        patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
         monkeypatch.setattr(github_search, "_get_client", lambda: None)
         monkeypatch.setattr(rundown, "fetch_hn", _nothing)
         monkeypatch.setattr(rundown, "fetch_web", _nothing)
@@ -722,7 +719,7 @@ class TestGeneratorsSurviveScannerOutage:
         notify = AsyncMock(return_value=True)
         monkeypatch.setattr("telegram.notify", notify)
 
-        await generators.morning_digest_generator(brain_db)
+        await morning.morning_digest_generator(brain_db)
 
         # The report still goes out, naming both outages.
         text = "\n".join(c.args[0] for c in notify.await_args_list)

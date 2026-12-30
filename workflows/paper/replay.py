@@ -30,7 +30,7 @@ from paper.models import (
     PaperConfig,
     SleeveSpec,
 )
-from paper.rules import Frame, signal_for
+from paper.rules import Frame, needs_older_bars, signal_for
 
 PLACES = {"kraken": 8, "tiingo": 6}
 
@@ -92,7 +92,9 @@ def _rebuild(
     return state, _target(p["filled"]), pending, last["bar_date"]
 
 
-def _register(sleeve: SleeveSpec, cfg: PaperConfig, benchmark: bool) -> dict:
+def _register(
+    sleeve: SleeveSpec, cfg: PaperConfig, benchmark: bool, history_from: str
+) -> dict:
     stable = sorted(a for a in sleeve.universe if a in cfg.stable_assets)
     return {
         "spec": sleeve.spec,
@@ -102,6 +104,7 @@ def _register(sleeve: SleeveSpec, cfg: PaperConfig, benchmark: bool) -> dict:
         "slippage_bps": cfg.slippage_bps,
         "fill_model": FILL_MODEL_VERSION,
         "rule_engine": RULE_ENGINE_VERSION,
+        "history_from": history_from,
         "assumptions": [f"{a} priced at 1.00" for a in stable],
     }
 
@@ -119,6 +122,18 @@ def _keep_stored_label(frame: Frame, last: str) -> Frame:
         if all(bs[i].first_day <= last < day for bs in frame.bars.values()):
             return Frame([*frame.dates[:i], last, *frame.dates[i + 1 :]], frame.bars)
     return frame
+
+
+def _history_cut(frame: Frame, prior: list[dict[str, Any]]) -> bool:
+    """Whether a stored track once had older bars than ``frame`` holds.
+
+    A track in warm-up has not: its asset is that new. Tracks registered
+    before ``history_from`` was stored show it by an earlier signal, or by
+    starting before the frame does.
+    """
+    first = prior[0]
+    known = first["payload"].get("history_from", first["bar_date"])
+    return frame.dates[0] > known or any(e["event"] == "signal" for e in prior)
 
 
 def _split_actions(
@@ -148,6 +163,7 @@ def plan(
     places = PLACES[sleeve.source]
     out: list[dict[str, Any]] = []
     late: dict[str, tuple[Action, ...]] = {}
+    history_cut = False
 
     def emit(bar_date: str, event: str, payload: dict[str, Any]) -> None:
         out.append(
@@ -167,7 +183,7 @@ def plan(
         state = State(cash=Decimal(cfg.start_cash_cents).scaleb(-2))
         filled: Target | None = None
         pending: Target | None = None
-        emit(start, "register", _register(sleeve, cfg, benchmark))
+        emit(start, "register", _register(sleeve, cfg, benchmark, frame.dates[0]))
     else:
         state, filled, pending, last = _rebuild(prior)
         frame = _keep_stored_label(frame, last)
@@ -177,6 +193,7 @@ def plan(
             # Without the last processed bar we cannot prove no week is skipped.
             raise UpstreamError(f"price history no longer reaches {last}")
         first = frame.dates.index(last) + 1
+        history_cut = not benchmark and _history_cut(frame, prior)
         # Distributions and splits of that week which were not out yet.
         late = {
             a: tuple(act for act in bs[first - 1].actions if act.date > last)
@@ -191,6 +208,11 @@ def plan(
 
     for i in range(first, len(frame.dates)):
         day = frame.dates[i]
+        if history_cut and needs_older_bars(sleeve, frame, i):
+            # Stored as a plain week, the decision would never be made.
+            raise UpstreamError(
+                f"price history starts {frame.dates[0]}, too late to decide on {day}"
+            )
         pre, post = _split_actions(frame, i)
         if i == first:
             pre = {a: late.get(a, ()) + acts for a, acts in pre.items()}

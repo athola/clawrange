@@ -5,19 +5,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import generators
 import reddit_search
+from generators import pulse
 from reddit_search import RedditPost
 
 # The fixture below swaps it out per test; this is the real one.
-REAL_IS_QUIET_HOURS = generators._is_quiet_hours
+REAL_IS_QUIET_HOURS = pulse._is_quiet_hours
 
 
 @pytest.fixture(autouse=True)
 def _pulse_state(monkeypatch, brain_db):
-    monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a, **kw: False)
-    monkeypatch.setattr(generators, "_HOT_PULSE_IN_QUIET_HOURS", False)
-    monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+    monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a, **kw: False)
+    monkeypatch.setattr(pulse, "_HOT_PULSE_IN_QUIET_HOURS", False)
+    monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
     brain_db.upsert_project(
         "p1",
         "o",
@@ -58,7 +58,7 @@ async def test_title_cannot_break_or_inject_markdown_link(monkeypatch, brain_db)
     sent: list[str] = []
     evil = "claude code plugin](http://evil.test) *bold* _x_ [y"
     _wire(monkeypatch, [_post(1, evil)], sent)
-    await generators.hot_pulse_generator(brain_db)
+    await pulse.hot_pulse_generator(brain_db)
     msg = "\n".join(sent)
     assert msg.count("](") == 1
     assert "evil.test)](" not in msg and "*bold*" not in msg
@@ -68,7 +68,7 @@ async def test_title_cannot_break_or_inject_markdown_link(monkeypatch, brain_db)
 async def test_long_pulse_is_split_and_nothing_over_limit(monkeypatch, brain_db):
     sent: list[str] = []
     _wire(monkeypatch, [_post(i) for i in range(25)], sent)
-    await generators.hot_pulse_generator(brain_db)
+    await pulse.hot_pulse_generator(brain_db)
     assert len(sent) > 1
     assert all(len(m) <= 4096 for m in sent)
     assert all(brain_db.is_seen("reddit_pulse", f"id{i}", "p1") for i in range(25))
@@ -78,7 +78,7 @@ async def test_long_pulse_is_split_and_nothing_over_limit(monkeypatch, brain_db)
 async def test_only_rendered_picks_are_marked_seen(monkeypatch, brain_db):
     sent: list[str] = []
     _wire(monkeypatch, [_post(i) for i in range(5)], sent)
-    await generators.hot_pulse_generator(brain_db, max_per_project=2)
+    await pulse.hot_pulse_generator(brain_db, max_per_project=2)
     msg = "\n".join(sent)
     rendered = [i for i in range(5) if f"/id{i}/" in msg]
     assert len(rendered) == 2
@@ -98,7 +98,7 @@ async def test_partial_delivery_marks_nothing_and_records_failure(
         return [_post(1)]
 
     monkeypatch.setattr("reddit_search.search_subreddits", fake_search)
-    await generators.hot_pulse_generator(brain_db)
+    await pulse.hot_pulse_generator(brain_db)
     assert not brain_db.is_seen("reddit_pulse", "id1", "p1")
     assert brain_db.get_schedule("hot_pulse")["last_status"].startswith(
         "FAILED telegram 1/2"
@@ -117,7 +117,7 @@ async def test_reddit_outage_is_visible_in_status(monkeypatch, brain_db):
 
     monkeypatch.setattr("reddit_search.search_subreddits", blocked)
     monkeypatch.setattr("telegram.notify", AsyncMock(return_value=True))
-    await generators.hot_pulse_generator(brain_db)
+    await pulse.hot_pulse_generator(brain_db)
     assert isinstance(seen_kwargs["health"], reddit_search.SearchHealth)
     assert seen_kwargs["feed_fallback"] is True
     status = brain_db.get_schedule("hot_pulse")["last_status"]
@@ -128,9 +128,9 @@ async def test_reddit_outage_is_visible_in_status(monkeypatch, brain_db):
 async def test_a_delivery_starts_the_throttle(monkeypatch, brain_db):
     sent: list[str] = []
     _wire(monkeypatch, [_post(1)], sent)
-    await generators.hot_pulse_generator(brain_db)
+    await pulse.hot_pulse_generator(brain_db)
     _wire(monkeypatch, [_post(2)], sent)
-    await generators.hot_pulse_generator(brain_db)
+    await pulse.hot_pulse_generator(brain_db)
     assert len(sent) == 1
 
 
@@ -139,11 +139,11 @@ def test_quiet_hours_follow_the_configured_window_and_zone(
     monkeypatch, brain_db, override
 ):
     """00:00 to 05:00 in Chicago is 06:00 to 11:00 UTC in January."""
-    monkeypatch.setattr(generators, "_is_quiet_hours", REAL_IS_QUIET_HOURS)
+    monkeypatch.setattr(pulse, "_is_quiet_hours", REAL_IS_QUIET_HOURS)
     zone = "Asia/Tokyo" if override else "America/Chicago"
     monkeypatch.setattr("tenant_profile.operator_timezone", lambda *a, **k: zone)
     gated = [
-        generators._pulse_gated(
+        pulse._pulse_gated(
             brain_db,
             datetime(2026, 1, 15, hour, 30, tzinfo=UTC),
             "hot_pulse",

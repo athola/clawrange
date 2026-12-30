@@ -23,8 +23,17 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .findings import SOURCE_LABELS, STALE_PARTS, is_ignored
-from .models import SOURCES, Census, Observation, WatchConfig, WatchState
-from .parse import aware, parse_time, plain_label, safe_label
+from .models import (
+    FLOOD_MAX,
+    SOURCES,
+    Census,
+    EntityState,
+    Monitor,
+    Observation,
+    WatchConfig,
+    WatchState,
+)
+from .parse import aware, parse_time, plain_label
 
 DEVICE_CAP = 25
 KEV_CAP = 20
@@ -68,7 +77,7 @@ KNOWN_PORTS = {**PLAINTEXT_SERVICES, **ADMIN_SERVICES, 53: "dns"}
 THRESHOLDS: dict[str, tuple[int, int]] = {
     "unavailable_after_minutes": (5, 1440),
     "census_max_age_hours": (1, 168),
-    "flood_threshold": (2, 100),
+    "flood_threshold": (2, FLOOD_MAX),
     "battery_low": (5, 90),
     "source_down_after": (1, 20),
 }
@@ -303,7 +312,7 @@ def plan_change(
         after = clean_settings(last.get("settings"))
         # Which change it undoes: two summaries can read the same once cut.
         plan["undoes"] = last.get("at")
-        plan["summary"] = f"Roll back: {safe_label(str(last.get('summary', '')), 160)}"
+        plan["summary"] = f"Roll back: {plain_label(str(last.get('summary', '')), 160)}"
         if "baseline_ports" in last:
             restored = last["baseline_ports"]
             plan["baseline_ports"] = {"before": state.baseline_ports, "after": restored}
@@ -454,21 +463,7 @@ def _part_findings(
     return out
 
 
-def security_summary(
-    obs: Observation,
-    state: WatchState,
-    watch: WatchConfig,
-    *,
-    new_days: int = DEFAULT_NEW_DAYS,
-) -> dict[str, Any]:
-    """Security health from one observation and the watch's learned state.
-
-    ``overall`` is ``ok`` only when the router census was read whole and
-    nothing warns; ``partial`` when there is no router data to judge, or a
-    part of it (ports, version, KEV) was never published; ``unknown`` when
-    nothing is configured.
-    """
-    now = aware(obs.now)
+def _source_health(obs: Observation) -> tuple[dict[str, str], list[dict[str, str]]]:
     findings: list[dict[str, str]] = []
     sources: dict[str, str] = {}
     for source in SOURCES:
@@ -486,162 +481,233 @@ def security_summary(
             )
         else:
             sources[source] = "ok"
-    out: dict[str, Any] = {"when": now.isoformat(), "sources": sources}
+    return sources, findings
 
-    cen = obs.census
-    if cen is not None:
-        age_h = (now - aware(cen.when)).total_seconds() / 3600
-        network: dict[str, Any] = {
-            "census_age_hours": round(age_h, 1),
-            "devices": len(cen.devices),
-            "randomized_devices": sum(1 for d in cen.devices if d.randomized),
-            "no_hostname": sum(1 for d in cen.devices if not d.hostname.strip()),
-            "not_in_dhcp_leases": sum(1 for d in cen.devices if not d.in_lease),
-            "new_devices": _new_devices(obs, state, now, new_days),
-        }
-        if age_h > watch.census_max_age_hours:
-            findings.append(
-                _finding(
-                    "warn",
-                    "census:stale",
-                    f"The network census is {age_h:.0f}h old (limit "
-                    f"{watch.census_max_age_hours}h): is the scanner running?",
-                )
+
+def _ports_section(
+    obs: Observation, cen: Census, state: WatchState
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    if cen.mgmt_ports is None:
+        return None, []
+    findings: list[dict[str, str]] = []
+    ports = sorted(set(cen.mgmt_ports))
+    base = state.baseline_ports
+    opened = sorted(set(ports) - set(base)) if base is not None else []
+    closed = sorted(set(base) - set(ports)) if base is not None else []
+    if "census.ports" in obs.errors:
+        # Partly read: a port missing from it may still be open.
+        closed = []
+    block = {
+        "open": ports,
+        "baseline": base,
+        "opened": opened,
+        "closed": closed,
+    }
+    if opened or closed:
+        findings.append(
+            _finding(
+                "warn",
+                "ports:changed",
+                "Router management ports differ from the baseline: open "
+                f"{_ports_text(ports)}, baseline {_ports_text(base)}.",
             )
-        new = network["new_devices"]
-        if new.get("in_window_universal"):
-            findings.append(
-                _finding(
-                    "info",
-                    "devices:new",
-                    f"{len(new['in_window_universal'])} new device(s) with a "
-                    f"fixed MAC in the last {new_days} days. Check you know them.",
-                )
-            )
-        if cen.mgmt_ports is None:
-            network["mgmt_ports"] = None
-        else:
-            ports = sorted(set(cen.mgmt_ports))
-            base = state.baseline_ports
-            network["mgmt_ports"] = {
-                "open": ports,
-                "baseline": base,
-                "opened": sorted(set(ports) - set(base)) if base is not None else [],
-                "closed": sorted(set(base) - set(ports)) if base is not None else [],
-            }
-            if base is not None and ports != base:
-                findings.append(
-                    _finding(
-                        "warn",
-                        "ports:changed",
-                        "Router management ports differ from the baseline: open "
-                        f"{_ports_text(ports)}, baseline {_ports_text(base)}.",
-                    )
-                )
-            findings.extend(_port_findings(ports))
-        network["router_version"] = plain_label(cen.router_version or "") or None
-        if cen.kev is None:
-            network["kev"] = None
-        else:
-            todo = sorted(
-                (e for e in cen.kev if e.cve_id not in watch.kev_reviewed),
-                key=lambda e: e.date_added,
-                reverse=True,
-            )
-            network["kev"] = {
-                "what": "CISA Known Exploited Vulnerabilities listed for MikroTik "
-                "products.",
-                "entries": len(cen.kev),
-                "reviewed": len(cen.kev) - len(todo),
-                "to_check": [
-                    {
-                        "cve": plain_label(e.cve_id),
-                        "added": plain_label(e.date_added),
-                        "name": plain_label(e.name, 80),
-                    }
-                    for e in todo[:KEV_CAP]
-                ],
-                "note": KEV_CHECK,
-            }
-            if todo:
-                # info, not warn: KEV has no affected versions, so a router
-                # on a fixed release would otherwise read "attention" forever.
-                findings.append(
-                    _finding(
-                        "info",
-                        "kev:unreviewed",
-                        f"{len(todo)} MikroTik KEV "
-                        f"entr{'y' if len(todo) == 1 else 'ies'} not yet checked: "
-                        "compare each advisory's fixed release with RouterOS "
-                        f"{network['router_version'] or '(version unknown)'}.",
-                    )
-                )
-        parts = sorted(
-            k.removeprefix("census.") for k in obs.errors if k.startswith("census.")
         )
-        findings.extend(_part_findings(cen, parts, now, watch.census_max_age_hours))
-        if parts:
-            network["unreadable_parts"] = parts
-        out["network"] = network
+    findings.extend(_port_findings(ports))
+    return block, findings
 
-    if obs.ha is not None:
-        pending = sorted(
-            (
-                e
-                for e in obs.ha
-                if e.domain == "update"
-                and e.state == "on"
-                and not is_ignored(e.entity_id, watch.ignore_entities)
-            ),
-            key=lambda e: e.entity_id,
+
+def _kev_section(
+    cen: Census, watch: WatchConfig, version: str | None
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    if cen.kev is None:
+        return None, []
+    findings: list[dict[str, str]] = []
+    todo = sorted(
+        (e for e in cen.kev if e.cve_id not in watch.kev_reviewed),
+        key=lambda e: e.date_added,
+        reverse=True,
+    )
+    block = {
+        "what": "CISA Known Exploited Vulnerabilities listed for MikroTik products.",
+        "entries": len(cen.kev),
+        "reviewed": len(cen.kev) - len(todo),
+        "to_check": [
+            {
+                "cve": plain_label(e.cve_id),
+                "added": plain_label(e.date_added),
+                "name": plain_label(e.name, 80),
+            }
+            for e in todo[:KEV_CAP]
+        ],
+        "note": KEV_CHECK,
+    }
+    if todo:
+        # info, not warn: KEV has no affected versions, so a router
+        # on a fixed release would otherwise read "attention" forever.
+        findings.append(
+            _finding(
+                "info",
+                "kev:unreviewed",
+                f"{len(todo)} MikroTik KEV "
+                f"entr{'y' if len(todo) == 1 else 'ies'} not yet checked: "
+                "compare each advisory's fixed release with RouterOS "
+                f"{version or '(version unknown)'}.",
+            )
         )
-        out["updates"] = {
-            "pending": len(pending),
-            "items": [
-                {"entity_id": e.entity_id, "name": plain_label(e.name, 60)}
-                for e in pending[:LIST_CAP]
-            ],
-        }
-        if pending:
-            findings.append(
-                _finding(
-                    "info",
-                    "updates:pending",
-                    f"{len(pending)} firmware or software update(s) pending in "
-                    "Home Assistant.",
-                )
-            )
+    return block, findings
 
-    if obs.kuma is not None:
-        down = [m for m in obs.kuma if m.status == 0]
-        maint = [m for m in obs.kuma if m.status == 3]
-        out["monitors"] = {
-            "total": len(obs.kuma),
-            "down": [plain_label(m.name) for m in down[:LIST_CAP]],
-            "maintenance": [plain_label(m.name) for m in maint[:LIST_CAP]],
-        }
-        if down:
-            findings.append(
-                _finding(
-                    "warn",
-                    "monitors:down",
-                    f"{len(down)} Uptime Kuma monitor(s) down.",
-                )
-            )
 
-    order = {"warn": 0, "info": 1}
-    findings.sort(key=lambda f: (order.get(f["level"], 2), f["key"]))
+def _network_section(
+    obs: Observation,
+    cen: Census,
+    state: WatchState,
+    watch: WatchConfig,
+    now: datetime,
+    new_days: int,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    findings: list[dict[str, str]] = []
+    age_h = (now - aware(cen.when)).total_seconds() / 3600
+    network: dict[str, Any] = {
+        "census_age_hours": round(age_h, 1),
+        "devices": len(cen.devices),
+        "randomized_devices": sum(1 for d in cen.devices if d.randomized),
+        "no_hostname": sum(1 for d in cen.devices if not d.hostname.strip()),
+        "not_in_dhcp_leases": sum(1 for d in cen.devices if not d.in_lease),
+        "new_devices": _new_devices(obs, state, now, new_days),
+    }
+    if age_h > watch.census_max_age_hours:
+        findings.append(
+            _finding(
+                "warn",
+                "census:stale",
+                f"The network census is {age_h:.0f}h old (limit "
+                f"{watch.census_max_age_hours}h): is the scanner running?",
+            )
+        )
+    new = network["new_devices"]
+    if new.get("in_window_universal"):
+        # The list is capped for display; the count is not.
+        fixed = len(new["in_window_universal"]) + new["more"]
+        findings.append(
+            _finding(
+                "info",
+                "devices:new",
+                f"{fixed} new device(s) with a "
+                f"fixed MAC in the last {new_days} days. Check you know them.",
+            )
+        )
+    network["mgmt_ports"], found = _ports_section(obs, cen, state)
+    findings.extend(found)
+    network["router_version"] = plain_label(cen.router_version or "") or None
+    network["kev"], found = _kev_section(cen, watch, network["router_version"])
+    findings.extend(found)
+    parts = sorted(
+        k.removeprefix("census.") for k in obs.errors if k.startswith("census.")
+    )
+    findings.extend(_part_findings(cen, parts, now, watch.census_max_age_hours))
+    if parts:
+        network["unreadable_parts"] = parts
+    return network, findings
+
+
+def _updates_section(
+    entities: tuple[EntityState, ...], watch: WatchConfig
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    findings: list[dict[str, str]] = []
+    pending = sorted(
+        (
+            e
+            for e in entities
+            if e.domain == "update"
+            and e.state == "on"
+            and not is_ignored(e.entity_id, watch.ignore_entities)
+        ),
+        key=lambda e: e.entity_id,
+    )
+    block = {
+        "pending": len(pending),
+        "items": [
+            {"entity_id": e.entity_id, "name": plain_label(e.name, 60)}
+            for e in pending[:LIST_CAP]
+        ],
+    }
+    if pending:
+        findings.append(
+            _finding(
+                "info",
+                "updates:pending",
+                f"{len(pending)} firmware or software update(s) pending in "
+                "Home Assistant.",
+            )
+        )
+    return block, findings
+
+
+def _monitors_section(
+    monitors: tuple[Monitor, ...],
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    findings: list[dict[str, str]] = []
+    down = [m for m in monitors if m.status == 0]
+    maint = [m for m in monitors if m.status == 3]
+    block = {
+        "total": len(monitors),
+        "down": [plain_label(m.name) for m in down[:LIST_CAP]],
+        "maintenance": [plain_label(m.name) for m in maint[:LIST_CAP]],
+    }
+    if down:
+        findings.append(
+            _finding(
+                "warn",
+                "monitors:down",
+                f"{len(down)} Uptime Kuma monitor(s) down.",
+            )
+        )
+    return block, findings
+
+
+def _overall(obs: Observation, findings: list[dict[str, str]]) -> str:
     if not obs.configured:
-        overall = "unknown"
-    elif any(f["level"] == "warn" for f in findings):
-        overall = "attention"
-    elif "census" not in obs.configured or any(
+        return "unknown"
+    if any(f["level"] == "warn" for f in findings):
+        return "attention"
+    if "census" not in obs.configured or any(
         f["key"].startswith("census:missing:") for f in findings
     ):
-        overall = "partial"
-    else:
-        overall = "ok"
-    out["overall"] = overall
+        return "partial"
+    return "ok"
+
+
+def security_summary(
+    obs: Observation,
+    state: WatchState,
+    watch: WatchConfig,
+    *,
+    new_days: int = DEFAULT_NEW_DAYS,
+) -> dict[str, Any]:
+    """Security health from one observation and the watch's learned state.
+
+    ``overall`` is ``ok`` only when the router census was read whole and
+    nothing warns; ``partial`` when there is no router data to judge, or a
+    part of it (ports, version, KEV) was never published; ``unknown`` when
+    nothing is configured.
+    """
+    now = aware(obs.now)
+    sources, findings = _source_health(obs)
+    out: dict[str, Any] = {"when": now.isoformat(), "sources": sources}
+    if obs.census is not None:
+        out["network"], found = _network_section(
+            obs, obs.census, state, watch, now, new_days
+        )
+        findings.extend(found)
+    if obs.ha is not None:
+        out["updates"], found = _updates_section(obs.ha, watch)
+        findings.extend(found)
+    if obs.kuma is not None:
+        out["monitors"], found = _monitors_section(obs.kuma)
+        findings.extend(found)
+    order = {"warn": 0, "info": 1}
+    findings.sort(key=lambda f: (order.get(f["level"], 2), f["key"]))
+    out["overall"] = _overall(obs, findings)
     out["findings"] = findings
     out["not_collected"] = list(NOT_COLLECTED)
     out["note"] = DATA_NOTE
@@ -649,6 +715,126 @@ def security_summary(
 
 
 # ─── Hardening plan ─────────────────────────────────────────────────
+
+
+def _plaintext_step(ports: set[int]) -> dict[str, Any] | None:
+    plain = sorted(p for p in ports if p in PLAINTEXT_SERVICES)
+    if not plain:
+        return None
+    names = [PLAINTEXT_SERVICES[p] for p in plain]
+    return {
+        "id": "disable-plaintext-services",
+        "why": "These management services send passwords in the clear: "
+        + ", ".join(f"{n} (port {p})" for n, p in zip(names, plain, strict=True)),
+        "commands": [f"/ip service disable {n}" for n in names],
+        "rollback": [f"/ip service enable {n}" for n in names],
+        "check_first": "/ip service print",
+        "caution": f"{SAFE_MODE} Make sure you manage the router another "
+        "way (Winbox or SSH) before turning these off.",
+    }
+
+
+def _admin_step(ports: set[int]) -> dict[str, Any] | None:
+    admin = sorted(p for p in ports if p in ADMIN_SERVICES)
+    if not admin:
+        return None
+    names = [ADMIN_SERVICES[p] for p in admin]
+    return {
+        "id": "limit-admin-services",
+        "why": "Limit admin services to your admin network so other "
+        "devices (IoT, guests) cannot reach the login: "
+        + ", ".join(f"{n} (port {p})" for n, p in zip(names, admin, strict=True)),
+        "commands": [
+            f"/ip service set {n} address=<your-admin-subnets>" for n in names
+        ],
+        "rollback": [f'/ip service set {n} address=""' for n in names],
+        "check_first": "/ip service print detail",
+        "example": "address=192.168.88.0/24,100.64.0.0/10 (your LAN plus "
+        "a Tailscale or WireGuard range if you manage the router over a VPN)",
+        "caution": f"{SAFE_MODE} List every network you manage from, VPN "
+        "included, or you lock yourself out. The rollback clears the "
+        "limit; if an address was set before, note it from check_first.",
+    }
+
+
+def _dns_step(ports: set[int]) -> dict[str, Any] | None:
+    if 53 not in ports:
+        return None
+    return {
+        "id": "dns-not-open-resolver",
+        "why": "Port 53 answers on the router. That is normal for LAN DNS, "
+        "but the WAN side must drop it so the router is no open resolver.",
+        "commands": [
+            "/ip firewall filter add chain=input in-interface-list=WAN "
+            "protocol=udp dst-port=53 action=drop place-before=0 "
+            'comment="clawrange: no WAN DNS"',
+            "/ip firewall filter add chain=input in-interface-list=WAN "
+            "protocol=tcp dst-port=53 action=drop place-before=0 "
+            'comment="clawrange: no WAN DNS"',
+        ],
+        "rollback": [
+            '/ip firewall filter remove [find comment="clawrange: no WAN DNS"]'
+        ],
+        "check_first": "/ip firewall filter print where chain=input; /ip dns print",
+        "caution": f"{SAFE_MODE} Skip this if your input chain already "
+        "drops everything from WAN (the RouterOS default config does). If "
+        "no device uses the router for DNS, /ip dns set "
+        "allow-remote-requests=no closes it instead.",
+    }
+
+
+def _update_step(network: dict[str, Any]) -> dict[str, Any] | None:
+    kev = network.get("kev") or {}
+    if not kev.get("to_check"):
+        return None
+    # to_check is capped for display; the count is not.
+    n = kev["entries"] - kev["reviewed"]
+    version = network.get("router_version") or "(unknown)"
+    return {
+        "id": "update-routeros",
+        "why": f"{n} MikroTik KEV entr{'y' if n == 1 else 'ies'} not yet "
+        f"checked against RouterOS {version}. If an advisory's fixed "
+        "release is newer, update; the stable channel carries the fixes.",
+        "commands": [
+            "/system backup save name=pre-update",
+            "/system package update set channel=stable",
+            "/system package update check-for-updates",
+            "/system package update install",
+            "/system routerboard upgrade",
+            "/system reboot",
+        ],
+        "rollback": ["/system package downgrade"],
+        "check_first": "/system package update print; /system routerboard print",
+        "caution": "install reboots the router: the network drops for a "
+        "minute or two. Run the routerboard upgrade and second reboot after "
+        "it comes back, so the firmware matches RouterOS. To roll back, "
+        "first upload the older version's .npk files to Files.",
+    }
+
+
+def _mac_access_step() -> dict[str, Any]:
+    return {
+        "id": "mac-access-admin-only",
+        "why": "MAC-Winbox, MAC-Telnet and neighbor discovery answer on every "
+        "interface by default, IoT and guest ones included.",
+        "commands": [
+            "/tool mac-server set allowed-interface-list=LAN",
+            "/tool mac-server mac-winbox set allowed-interface-list=LAN",
+            "/ip neighbor discovery-settings set discover-interface-list=LAN",
+        ],
+        "rollback": [
+            "/tool mac-server set allowed-interface-list=all",
+            "/tool mac-server mac-winbox set allowed-interface-list=all",
+            "/ip neighbor discovery-settings set discover-interface-list=all",
+        ],
+        "check_first": "/interface list member print where list=LAN; "
+        "/tool mac-server print; /ip neighbor discovery-settings print",
+        "caution": f"{SAFE_MODE} Not seen by the census; this is a general "
+        "RouterOS hardening step. MAC-Winbox is the usual way back in after "
+        "a mistake, so do it last and only if the LAN list (default config) "
+        "holds your admin ports. The rollback restores the factory value "
+        "'all'; note your current values from check_first first.",
+    }
 
 
 def hardening_plan(summary: dict[str, Any]) -> dict[str, Any]:
@@ -659,131 +845,20 @@ def hardening_plan(summary: dict[str, Any]) -> dict[str, Any]:
     fill in.
     """
     network = summary.get("network") or {}
-    ports_block = network.get("mgmt_ports") or {}
-    ports = set(ports_block.get("open") or [])
-    steps: list[dict[str, Any]] = []
-    plain = sorted(p for p in ports if p in PLAINTEXT_SERVICES)
-    if plain:
-        names = [PLAINTEXT_SERVICES[p] for p in plain]
-        steps.append(
-            {
-                "id": "disable-plaintext-services",
-                "why": "These management services send passwords in the clear: "
-                + ", ".join(
-                    f"{n} (port {p})" for n, p in zip(names, plain, strict=True)
-                ),
-                "commands": [f"/ip service disable {n}" for n in names],
-                "rollback": [f"/ip service enable {n}" for n in names],
-                "check_first": "/ip service print",
-                "caution": f"{SAFE_MODE} Make sure you manage the router another "
-                "way (Winbox or SSH) before turning these off.",
-            }
-        )
-    admin = sorted(p for p in ports if p in ADMIN_SERVICES)
-    if admin:
-        names = [ADMIN_SERVICES[p] for p in admin]
-        steps.append(
-            {
-                "id": "limit-admin-services",
-                "why": "Limit admin services to your admin network so other "
-                "devices (IoT, guests) cannot reach the login: "
-                + ", ".join(
-                    f"{n} (port {p})" for n, p in zip(names, admin, strict=True)
-                ),
-                "commands": [
-                    f"/ip service set {n} address=<your-admin-subnets>" for n in names
-                ],
-                "rollback": [f'/ip service set {n} address=""' for n in names],
-                "check_first": "/ip service print detail",
-                "example": "address=192.168.88.0/24,100.64.0.0/10 (your LAN plus "
-                "a Tailscale or WireGuard range if you manage the router over a VPN)",
-                "caution": f"{SAFE_MODE} List every network you manage from, VPN "
-                "included, or you lock yourself out. The rollback clears the "
-                "limit; if an address was set before, note it from check_first.",
-            }
-        )
-    if 53 in ports:
-        steps.append(
-            {
-                "id": "dns-not-open-resolver",
-                "why": "Port 53 answers on the router. That is normal for LAN DNS, "
-                "but the WAN side must drop it so the router is no open resolver.",
-                "commands": [
-                    "/ip firewall filter add chain=input in-interface-list=WAN "
-                    "protocol=udp dst-port=53 action=drop place-before=0 "
-                    'comment="clawrange: no WAN DNS"',
-                    "/ip firewall filter add chain=input in-interface-list=WAN "
-                    "protocol=tcp dst-port=53 action=drop place-before=0 "
-                    'comment="clawrange: no WAN DNS"',
-                ],
-                "rollback": [
-                    '/ip firewall filter remove [find comment="clawrange: no WAN DNS"]'
-                ],
-                "check_first": "/ip firewall filter print where chain=input; "
-                "/ip dns print",
-                "caution": f"{SAFE_MODE} Skip this if your input chain already "
-                "drops everything from WAN (the RouterOS default config does). If "
-                "no device uses the router for DNS, /ip dns set "
-                "allow-remote-requests=no closes it instead.",
-            }
-        )
-    kev = network.get("kev") or {}
-    if kev.get("to_check"):
-        n = len(kev["to_check"])
-        version = network.get("router_version") or "(unknown)"
-        steps.append(
-            {
-                "id": "update-routeros",
-                "why": f"{n} MikroTik KEV entr{'y' if n == 1 else 'ies'} not yet "
-                f"checked against RouterOS {version}. If an advisory's fixed "
-                "release is newer, update; the stable channel carries the fixes.",
-                "commands": [
-                    "/system backup save name=pre-update",
-                    "/system package update set channel=stable",
-                    "/system package update check-for-updates",
-                    "/system package update install",
-                    "/system routerboard upgrade",
-                    "/system reboot",
-                ],
-                "rollback": ["/system package downgrade"],
-                "check_first": "/system package update print; "
-                "/system routerboard print",
-                "caution": "install reboots the router: the network drops for a "
-                "minute or two. Run the routerboard upgrade and second reboot after "
-                "it comes back, so the firmware matches RouterOS. To roll back, "
-                "first upload the older version's .npk files to Files.",
-            }
-        )
-    steps.append(
-        {
-            "id": "mac-access-admin-only",
-            "why": "MAC-Winbox, MAC-Telnet and neighbor discovery answer on every "
-            "interface by default, IoT and guest ones included.",
-            "commands": [
-                "/tool mac-server set allowed-interface-list=LAN",
-                "/tool mac-server mac-winbox set allowed-interface-list=LAN",
-                "/ip neighbor discovery-settings set discover-interface-list=LAN",
-            ],
-            "rollback": [
-                "/tool mac-server set allowed-interface-list=all",
-                "/tool mac-server mac-winbox set allowed-interface-list=all",
-                "/ip neighbor discovery-settings set discover-interface-list=all",
-            ],
-            "check_first": "/interface list member print where list=LAN; "
-            "/tool mac-server print; /ip neighbor discovery-settings print",
-            "caution": f"{SAFE_MODE} Not seen by the census; this is a general "
-            "RouterOS hardening step. MAC-Winbox is the usual way back in after "
-            "a mistake, so do it last and only if the LAN list (default config) "
-            "holds your admin ports. The rollback restores the factory value "
-            "'all'; note your current values from check_first first.",
-        }
-    )
+    ports = set((network.get("mgmt_ports") or {}).get("open") or [])
+    steps = [
+        _plaintext_step(ports),
+        _admin_step(ports),
+        _dns_step(ports),
+        _update_step(network),
+        _mac_access_step(),
+    ]
     return {
         "applies_itself": False,
         "how": f"{SAFE_MODE} ClawRange never logs in to the router. Read each "
         "step, run check_first, then paste the commands in a RouterOS terminal "
         "(Winbox > New Terminal, or SSH). Fill in the <placeholders>.",
-        "steps": steps,
+        "steps": [step for step in steps if step],
         "after": "The next census (within its scan interval) shows the new ports. "
         "If they changed on purpose, accept them as the baseline with "
         "monitoring_change_propose kind=accept_ports.",

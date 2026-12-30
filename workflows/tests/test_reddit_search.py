@@ -6,18 +6,7 @@ import pytest
 import reddit_search
 from errors import UpstreamError
 from reddit_search import SearchHealth
-
-
-def _patch_transport(monkeypatch, handler):
-    real_client = httpx.AsyncClient
-
-    def factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return real_client(*args, **kwargs)
-
-    monkeypatch.setattr(reddit_search.httpx, "AsyncClient", factory)
-    for var in ("REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"):
-        monkeypatch.delenv(var, raising=False)
+from tests.helpers import patch_reddit_transport
 
 
 class TestSearchHealth:
@@ -33,7 +22,7 @@ class TestSearchHealth:
             calls.append(str(request.url))
             return httpx.Response(403)
 
-        _patch_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         health = SearchHealth()
         subs = [f"sub{i}" for i in range(10)]
         # No subreddit could be read: an outage, not an empty result (#26).
@@ -56,7 +45,7 @@ class TestSearchHealth:
             calls.append(str(request.url))
             return httpx.Response(403)
 
-        _patch_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
 
         async def no_sleep(_s):
             return None
@@ -84,7 +73,7 @@ class TestSearchHealth:
         def handler(request):
             return httpx.Response(next(statuses), json={"data": {"children": []}})
 
-        _patch_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         health = SearchHealth()
         await reddit_search.search_subreddits(
             "claude", ["a", "b", "c", "d"], since="24h", health=health
@@ -98,7 +87,7 @@ class TestSearchHealth:
         def handler(request):  # pragma: no cover - must not be called
             raise AssertionError("tripped health must skip the request")
 
-        _patch_transport(monkeypatch, handler)
+        patch_reddit_transport(monkeypatch, handler)
         health = SearchHealth()
         for _ in range(SearchHealth.BLOCK_LIMIT):
             health.record(403)

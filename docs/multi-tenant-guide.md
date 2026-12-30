@@ -140,8 +140,8 @@ auth:
 ### Transforms (`transform.kind`)
 
 `leads_clean` renames source columns to CRM fields, trims whitespace, drops
-rows missing any `required` field, and dedupes on `dedup_key` (last row
-wins):
+rows missing any `required` field, and merges rows with the same
+`dedup_key` (the last value of each field wins):
 
 ```yaml
 transform:
@@ -153,8 +153,8 @@ transform:
   dedup_key: email
 ```
 
-- A blank cell is left out of the record, so a sync never overwrites a
-  stored value with nothing.
+- A blank cell is left out of the record, so neither a sync nor a repeated
+  row replaces a value with nothing.
 - `created_at` is stored as ISO UTC and defaults to the time of the sync.
   It accepts ISO or `MM/DD/YYYY` (month first), with an optional time. A
   row with any other date is dropped, and the log says how many were.
@@ -174,6 +174,11 @@ sink:
   object: leads
   upsert_key: email        # insert new / update existing on this key
 ```
+
+A sync that fetched rows but could store none of them (no row survived the
+transform, or none has the `upsert_key`) is an error, not "0 written". One
+connector runs once at a time: a second start while it runs is refused
+(409 from the API, a `skipped` status on the schedule).
 
 ## 4. CRM: storing and querying
 
@@ -204,9 +209,15 @@ so switching backends is a one-line profile change:
   with `?<upsert_key>=<value>` (matched again client-side, case-insensitive)
   and creates only the new ones. Add an `update` endpoint such as
   `"PATCH /leads/{id}"` to update existing records; without it they are
-  skipped, so a re-sync never duplicates remote leads. A list response
-  must be a list of records or `{"results": [...]}`; anything else is an
-  error.
+  skipped, so a re-sync never duplicates remote leads. An update leaves
+  out `created_at`. A list response must be a list of records or
+  `{"results": [...]}`; anything else is an error. So is a lookup that finds
+  no match in a reply that says it has more pages: a `Link` header, or
+  `next`, `next_page` or `has_more`, or a `total`, `total_count` or `count`
+  above the records sent, at the top level or under `paging`, `links`,
+  `_links` or `meta`. A CRM that ignores the filter and sends one page
+  without saying so still gets duplicates: it must honour the filter or
+  return every record.
 
 To plug in a brand-new CRM, implement `CRMAdapter` in
 `workflows/crm/<your>_adapter.py` and register it in `crm/adapter.py`'s
@@ -259,7 +270,9 @@ schedules:
 The scheduler passes each generator its own row id as `schedule_id`, so
 kwargs never need to repeat it (a value given there is overridden).
 
-`cron` takes five cron fields, read in the operator timezone. Day-of-week
+`cron` takes five cron fields, read in the operator timezone. Avoid the hour
+after midnight for a daily job: in a zone with clock changes the scheduler
+skips it once, on the day after the spring change. Day-of-week
 `0` and `7` are **Sunday**, as in standard cron, and names work too:
 `"0 16 * * sun"` runs Sundays at 16:00. One difference from standard cron:
 when both day-of-month and day-of-week are set, both must match (standard
@@ -268,9 +281,25 @@ work; units may be spelled out (minutes, hours, days), and `every 24h` is
 the same as `every 1d`. This applies to `seeds.schedules` and to
 `POST /sched` alike.
 
-Profiles are validated at load time: an unknown source/sink/adapter kind, a
-schedule whose `kind` is not a registered generator, or a schedule
-referencing an undefined connector all raise a `ProfileError` immediately.
+Profiles are validated at load time. A setting that could never work is a
+`ProfileError`, and the service then runs with no profile until it is fixed
+(`/healthz` reports `profile`):
+
+- an unknown source, sink or adapter kind, or an unknown key in `ledger`;
+- a schedule whose `kind` is not a registered generator, that names an
+  undefined connector, or that needs a `crm` block the profile lacks;
+- a `crm_digest` that can run none of its `queries` (a digest gives no
+  parameters, so each template needs a default for every one);
+- a query template whose SQL is empty, not read-only, malformed or uses a
+  parameter it does not declare, or whose parameter default is invalid;
+- with `adapter: rest`, an endpoint that is not `METHOD /path`, or a
+  connector's object without `create` and `list`.
+
+A setting that is only ignored is logged as a warning: a repeated connector,
+schedule or template name (the first is used), a digest query that cannot
+run while others can, a mapping to a field the
+SQLite CRM does not store, and SQL that names a table or column the bundled
+schema lacks (your database may have it).
 
 ## 6. HTTP API (mounted only when the profile defines `crm`)
 
@@ -279,7 +308,7 @@ referencing an undefined connector all raise a `ProfileError` immediately.
 | `POST /crm/query` `{prompt}` | NL question → `{answer, template, params, rows}` |
 | `POST /crm/query/run` `{template, params}` | run a template directly |
 | `GET  /crm/templates` | list available templates |
-| `GET  /crm/leads?status=&limit=` | list leads |
+| `GET  /crm/leads?status=&limit=` | list leads (502 when a REST CRM fails) |
 | `POST /crm/sync/{connector_id}` | run a connector now |
 | `GET  /healthz/crm` | adapter health and configured connectors |
 
@@ -451,8 +480,8 @@ run it. Nothing here places an order: there is no broker key anywhere.
   transforms,sinks}.py` and register it in `connectors/__init__.py`. Mirror
   the kind in `tenant_profile.KNOWN_*_KINDS` so profiles fail fast.
 - **New CRM backend**: implement `CRMAdapter`, register in `get_adapter`.
-- **New generator**: add it to `workflows/generators.py` and the `GENERATORS`
-  registry. Reference it by `kind` in a schedule.
+- **New generator**: add it to a topic module in `workflows/generators/` and to the
+  `GENERATORS` registry in its `__init__.py`. Reference it by `kind` in a schedule.
 - **Browser scraping** (JS-rendered portals): out of scope for the bundled
   sources. Add a `headless` source kind backed by the chrome tooling.
 
@@ -488,9 +517,9 @@ enhancements are appended to the rendered persona under a `## Learned`
 region and persisted. Nothing is applied without approval, the same posture
 as outward-facing actions.
 
-- **Give feedback:** `!persona lead with the recommendation` (or the
-  `!learn` alias) queues the feedback as a `[DRAFT]` proposal.
-- **Reflect on demand:** `!persona reflect` asks the LLM for one suggestion and
+- **Give feedback:** `/persona lead with the recommendation` queues the
+  feedback as a `[DRAFT]` proposal.
+- **Reflect on demand:** `/persona reflect` asks the LLM for one suggestion and
   queues it. It is given no conversations. A `persona_reflect` schedule can
   run the same pass on a cadence (see the `chief-of-staff` profile's
   `seeds.schedules`).

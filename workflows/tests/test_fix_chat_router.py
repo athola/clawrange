@@ -12,16 +12,18 @@ import pytest_asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi.responses import JSONResponse
 
+import auth
 import chat_commands
-import generators
 import github_search
 import heartbeat
+import llm
 import llm_proxy
 import reddit_search
 import research
 import research_router
 import tenant_profile
 from errors import UpstreamError
+from generators import scans
 
 
 def _post(i: int) -> reddit_search.RedditPost:
@@ -88,7 +90,7 @@ class TestGeneratorRouterContract:
         monkeypatch.setattr(github_search, "search_repos", repos)
         monkeypatch.setattr(github_search, "search_issues", issues)
 
-        await generators.morning_scan_generator(brain_db)
+        await scans.morning_scan_generator(brain_db)
         tasks = brain_db.list_tasks(status="pending")
         assert len(tasks) == 2
         for t in tasks:
@@ -110,7 +112,7 @@ class TestGeneratorRouterContract:
         traffic = AsyncMock(return_value=_traffic())
         monkeypatch.setattr(github_search, "get_self_traffic", traffic)
 
-        await generators.weekly_traffic_generator(brain_db)
+        await scans.weekly_traffic_generator(brain_db)
         (task,) = brain_db.list_tasks(status="pending")
         result = await research_router._try_marketing_scan(
             task["description"], brain_db
@@ -257,7 +259,7 @@ class TestChatScanFailures:
 
     @pytest.mark.asyncio
     async def test_web_search_failure_is_not_no_results(self, monkeypatch, brain_db):
-        monkeypatch.setattr(llm_proxy, "_llm_call", AsyncMock(return_value=None))
+        monkeypatch.setattr(llm, "_llm_call", AsyncMock(return_value=None))
         text = await chat_commands._handle_scan_command(
             "web", "mcp servers", brain_db=brain_db
         )
@@ -539,10 +541,10 @@ class TestHelpAndText:
     async def test_tier_balance_uses_describe_balance(self, monkeypatch):
         monkeypatch.setenv("OPENROUTER_API_KEY", "k")
         monkeypatch.setattr(
-            llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=None)
+            llm, "_check_openrouter_balance", AsyncMock(return_value=None)
         )
         monkeypatch.setattr(
-            llm_proxy, "_balance_status", {"ok_at": None, "error": "HTTP 500"}
+            llm, "_balance_status", {"ok_at": None, "error": "HTTP 500"}
         )
         text = _text(await chat_commands._handle_tier_command())
         assert "unknown (lookup failed: HTTP 500)" in text
@@ -573,12 +575,12 @@ class TestTaskHandlersEndToEnd:
     ):
         """GIVEN each command path WHEN stream is on THEN the reply is SSE with
         the same text the plain JSON reply carries, and no LLM is called."""
-        monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", "t")
+        monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", "t")
         monkeypatch.setattr(
-            llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
+            llm, "_check_openrouter_balance", AsyncMock(return_value=50.0)
         )
-        llm = AsyncMock(side_effect=AssertionError("a command reached an LLM"))
-        monkeypatch.setattr(llm_proxy, "_call_provider", llm)
+        model = AsyncMock(side_effect=AssertionError("a command reached an LLM"))
+        monkeypatch.setattr(llm, "_call_provider", model)
         now = time.monotonic()
         for key in ("stale_tasks", "llm_thinking"):
             monkeypatch.setitem(heartbeat._proactive_state, key, now)
@@ -616,7 +618,7 @@ class TestTaskHandlersEndToEnd:
         ]
         joined = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
         assert joined == plain.json()["choices"][0]["message"]["content"]
-        llm.assert_not_called()
+        model.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cancel_and_priority(self, brain_db):

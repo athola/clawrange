@@ -18,6 +18,8 @@ so the team replicates what worked and avoids what did not.
 | LL-003 | open | A guard that fixed one bad input caused the next bug | 2026-12-13 |
 | LL-004 | open | A filter that passed every test emptied the channel on real data | 2026-12-15 |
 | LL-005 | open | A shutdown guard checked ownership but not what it replaced | 2026-12-15 |
+| LL-006 | open | Two patching tools on one name left the fake in place | 2026-12-28 |
+| LL-007 | open | A limit on elapsed time trusted a clock that can step back | 2026-12-28 |
 
 ## Lessons
 
@@ -226,6 +228,83 @@ to restore that value, not just avoid clobbering someone else's.
   registry entry), save the previous value and restore it on teardown
   if the current value is still yours; test it with two nested owners,
   not one. Owner: -. Due: -. Status: open.
+
+## LL-006: Two patching tools on one name left the fake in place
+
+- Status: open
+- Date: 2026-12-28
+- Phase: review
+- Category: testing
+- Owner: -
+- Links: PR #69; commit 5a9e273
+
+### What happened
+
+While fixing the second review of #69, a new autouse fixture replaced the
+OpenRouter balance check with `unittest.mock.patch`. One test in the same
+file replaced the same name with `monkeypatch`. After that test ran,
+the fake $50 balance stayed in place and six balance tests in another
+file failed.
+
+### What went well / where we got lucky
+
+The merged suite was run after every merge, so the leak showed up at once
+and only one branch could have caused it.
+
+### What did not work
+
+The branch passed on its own: its author ran the files it had changed,
+and the tests that broke were in a file it had not touched.
+
+### Root cause
+
+Each tool saves the value it finds and puts it back later. When both hold
+the same name and are undone in the order they were set, the second one
+puts the first one's fake back for good.
+
+### Recommendation / action item
+
+- Action: replace one name with one tool within a test and its fixtures,
+  and run the whole suite, not only the changed files, before handing a
+  branch over. Owner: -. Due: -. Status: open.
+
+## LL-007: A limit on elapsed time trusted a clock that can step back
+
+- Status: open
+- Date: 2026-12-28
+- Phase: review
+- Category: technology
+- Owner: -
+- Links: PR #69; commits 2810822, 7424003; TR-032
+
+### What happened
+
+A test of the confirmation-code limit failed once under load with "wait
+7201 seconds". It looked like a flaky test. It was a real fault: the wall
+clock under WSL can step back, so the stored time of the last code lay in
+the future and no new code could be asked for until the clock passed it.
+
+### What went well / where we got lucky
+
+The odd number in the message pointed at the clock. A rerun would have
+passed and hidden it.
+
+### What did not work
+
+Four digest tests had failed the same way before and were read as a test
+problem only.
+
+### Root cause
+
+The limit subtracted a stored wall-clock time from now and never
+considered a negative answer.
+
+### Recommendation / action item
+
+- Action: where a limit compares with a stored time, treat a time in the
+  future as now (`min(stored, now)`), and test one step back. Read a
+  failure that happens once under load as a fault until shown otherwise.
+  Owner: -. Due: -. Status: open.
 
 ## Archive
 

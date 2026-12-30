@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-import llm_proxy
+import llm
 from errors import UpstreamError
 from reddit_search import RedditPost
 
@@ -28,10 +28,10 @@ from reddit_search import RedditPost
 # (2025-2026). Only the window width depends on it.
 IDS_PER_DAY = 1_470_000
 
-# The scan cache forgets seen posts after 14 days
-# (scheduler.SCAN_CACHE_MAX_AGE_DAYS). The window stays 4 days short of
-# that, so a rate error or index lag cannot bring a delivered thread back
-# once its seen row is pruned.
+# The scan cache remembers delivered pulse threads for 30 days
+# (brain_db.PULSE_SEEN_DAYS). That covers a rate error, index lag, and an id
+# well above today's estimate (up to `ceiling`), which takes longer than this
+# cap to leave the window.
 MAX_AGE_DAYS_CAP = 10
 
 # brain_db.source_marks names: the newest post id seen (`<id> <iso time>`)
@@ -118,10 +118,10 @@ def load_mark(value: str | None) -> Mark:
 
 def configured() -> bool:
     """True when the proxy has a search tier and its API key is set."""
-    search_cfg = llm_proxy.CONFIG.get("search")
+    search_cfg = llm.CONFIG.get("search")
     if not search_cfg:
         return False
-    env_key = llm_proxy.CONFIG["providers"][search_cfg["provider"]]["env_key"]
+    env_key = llm.CONFIG["providers"][search_cfg["provider"]]["env_key"]
     return bool(os.getenv(env_key, ""))
 
 
@@ -232,7 +232,7 @@ async def search(
     subreddits: list[str],
     max_results: int = 10,
     *,
-    tier_name: str = llm_proxy.SITE_SEARCH_TIER,
+    tier_name: str = llm.SITE_SEARCH_TIER,
 ) -> WebSearchResult:
     """Reddit threads a web search finds for `query` in `subreddits`.
 
@@ -240,14 +240,14 @@ async def search(
     when it cited no page at all: the search was asked for Reddit pages
     and always returns some, so none means it is broken, not a quiet day.
     """
-    citations = await llm_proxy.search_citations(
+    citations = await llm.search_citations(
         f"Reddit threads: {query}",
         site_filters(subreddits),
         max_results,
         tier_name=tier_name,
     )
     if citations is None:
-        cause = llm_proxy.tier_failure(tier_name) or "no answer"
+        cause = llm.tier_failure(tier_name) or "no answer"
         raise UpstreamError(f"web search failed ({cause})")
     if not citations:
         raise UpstreamError("web search cited no pages")

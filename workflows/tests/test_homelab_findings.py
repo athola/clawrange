@@ -868,3 +868,123 @@ def test_quiet_mode_leaves_the_census_for_after():
     assert alerts == []
     _, alerts = evaluate(state, later, CFG)
     assert any(a.key.startswith("census:new") for a in alerts)
+
+
+# ─── a burst of monitor changes ─────────────────────────────────────
+
+
+def _monitors(n, status):
+    return tuple(Monitor(str(i), f"mon_{i}", status) for i in range(n))
+
+
+def test_many_monitors_changing_at_once_share_one_line_each_way():
+    state, _ = run(WatchState(), obs(kuma=_monitors(25, 1), configured={"kuma"}))
+    state, alerts = run(state, obs(at(5), kuma=_monitors(25, 0), configured={"kuma"}))
+    assert [a.key for a in alerts] == ["kuma:down:flood"]
+    assert "25 Uptime Kuma monitors are DOWN: mon\\_0, " in alerts[0].text
+    assert alerts[0].text.endswith("and 20 more")
+    assert set(state.kuma_status.values()) == {0}
+    state, alerts = run(state, obs(at(10), kuma=_monitors(25, 1), configured={"kuma"}))
+    assert [a.key for a in alerts] == ["kuma:up:flood"]
+
+
+def test_monitors_at_the_flood_threshold_are_still_named_one_by_one():
+    n = CFG.flood_threshold
+    state, _ = run(WatchState(), obs(kuma=_monitors(n, 1), configured={"kuma"}))
+    _, alerts = run(state, obs(at(5), kuma=_monitors(n, 0), configured={"kuma"}))
+    assert len(alerts) == n
+
+
+# ─── time nobody was looking ────────────────────────────────────────
+
+
+def _gone(changed):
+    return (replace(ent("sensor.a", "unavailable", "A"), last_changed=changed),)
+
+
+def test_a_gap_in_checks_is_not_downtime():
+    state, _ = run(WatchState(), obs(ha=(ent("sensor.a"),), configured={"ha"}))
+    state, alerts = run(state, obs(at(5), ha=_gone(at(4)), configured={"ha"}))
+    assert alerts == []
+    # It came back, and failed again a minute before the next check.
+    state, alerts = run(state, obs(at(hours=9), ha=_gone(at(-1, 9)), configured={"ha"}))
+    assert alerts == []
+    state, alerts = run(state, obs(at(28, 9), ha=_gone(at(-1, 9)), configured={"ha"}))
+    assert alerts == []
+    _, alerts = run(state, obs(at(29, 9), ha=_gone(at(-1, 9)), configured={"ha"}))
+    assert "unavailable for 30+ min" in texts(alerts)
+
+
+def test_a_device_down_at_every_check_alerts_though_it_keeps_restarting():
+    """A boot loop moves last_changed all the time; the checks saw no gap."""
+    state, _ = run(WatchState(), obs(ha=(ent("sensor.a"),), configured={"ha"}))
+    fired = []
+    for minute in range(5, 65, 5):
+        seen = _gone(at(minute - minute % 20))
+        state, alerts = run(state, obs(at(minute), ha=seen, configured={"ha"}))
+        state = WatchState.from_dict(state.to_dict())
+        fired += [minute] * len(alerts)
+    assert fired == [35]
+
+
+def test_a_failed_read_counts_as_a_gap():
+    state, _ = run(WatchState(), obs(ha=(ent("sensor.a"),), configured={"ha"}))
+    state, _ = run(state, obs(at(5), ha=_gone(at(4)), configured={"ha"}))
+    for minute in (10, 15, 20, 25, 30):
+        state, _ = run(state, obs(at(minute), configured={"ha"}))
+    state, alerts = run(state, obs(at(35), ha=_gone(at(33)), configured={"ha"}))
+    assert "unavailable for" not in texts(alerts)
+
+
+@pytest.mark.parametrize("changed", [None, at(4), at(hours=20)])
+def test_an_unhelpful_last_changed_does_not_delay_the_alert(changed):
+    """Missing, from before the first check, or ahead of our clock."""
+    state, _ = run(WatchState(), obs(ha=(ent("sensor.a"),), configured={"ha"}))
+    state, _ = run(state, obs(at(5), ha=_gone(changed), configured={"ha"}))
+    _, alerts = run(state, obs(at(35), ha=_gone(changed), configured={"ha"}))
+    assert "unavailable for 30+ min" in texts(alerts)
+
+
+# ─── a port scan with unreadable entries ────────────────────────────
+
+
+def _partly(ports, minutes):
+    cen = replace(
+        census([dev(1)], ports=ports, k=[kev(1)]), part_errors={"ports": "1 skipped"}
+    )
+    return obs(at(minutes), ha=(ent("light.lamp"),), cen=cen)
+
+
+def test_a_partly_read_scan_closes_no_port():
+    state, _ = run(WatchState(), baseline_obs())
+    state, alerts = run(state, _partly((), 5))
+    assert alerts == [] and state.alerted_ports is None
+    _, alerts = run(state, baseline_obs())
+    assert alerts == []
+
+
+def test_a_partly_read_scan_keeps_the_ports_last_seen():
+    state, _ = run(WatchState(), baseline_obs())
+    # 8291 closes for real, then a partial scan shows 23 opened.
+    state, alerts = run(state, with_ports((22, 53)))
+    assert "closed 8291" in texts(alerts)
+    state, alerts = run(state, _partly((23,), 5))
+    assert "opened 23; closed 8291" in texts(alerts)
+    # The next whole scan says the same thing: no second alert.
+    state, alerts = run(state, with_ports((22, 23, 53)))
+    assert alerts == []
+
+
+def test_a_partly_read_scan_never_says_back_to_baseline():
+    state, _ = run(WatchState(), baseline_obs(), with_ports((22, 53)))
+    state, alerts = run(state, _partly((8291,), 5))
+    assert alerts == []
+    _, alerts = run(state, baseline_obs())
+    assert "back to baseline" in texts(alerts)
+
+
+def test_the_tls_alert_holds_no_bare_markdown():
+    """One underscore makes Telegram send the whole message as plain text."""
+    down = obs(errors={"kuma": "TLS verification failed"}, configured={"kuma"})
+    _, alerts = run(WatchState(), down, down, down)
+    assert "certificate" in texts(alerts) and "_" not in texts(alerts)

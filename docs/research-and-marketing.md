@@ -20,7 +20,7 @@ curl -s -X POST http://localhost:5678/research \
 curl -s http://localhost:5678/research/sessions \
   -H "Authorization: Bearer $PROXY_AUTH_TOKEN" | jq .
 
-# Schedule daily content idea passes (uses last 5 sessions)
+# Schedule daily content idea passes (uses the last 5 pieces of research)
 curl -s -X POST http://localhost:5678/sched \
   -H "Authorization: Bearer $PROXY_AUTH_TOKEN" \
   -H 'content-type: application/json' \
@@ -84,6 +84,9 @@ query, and dumps the top 3 findings with confidence flags.
 }
 ```
 
+`since` is a number and a unit: minutes (`m`), hours (`h`) or days
+(`d`), such as `24h` or `90d`. There is no unit for months.
+
 ### Response shape
 
 ```json
@@ -96,10 +99,10 @@ query, and dumps the top 3 findings with confidence flags.
       "channel": "code",
       "title": "owner/repo",
       "url": "https://github.com/...",
-      "relevance": 0.85,
+      "relevance": 0.6,
       "summary": "...",
       "metadata": {"stars": 4200},
-      "confidence": "medium"
+      "confidence": "low"
     }
   ],
   "errors": {"code": "GitHub repo search failed: ..."},
@@ -113,23 +116,25 @@ query, and dumps the top 3 findings with confidence flags.
 Findings are processed in this order:
 
 1. **URL deduplication**: same URL collapses to the highest-
-   relevance entry.
+   relevance entry. When another channel returned the same page, the
+   kept finding names it in `metadata.also_in`.
 2. **Authority bonus**: GitHub stars (>1000 → +0.1, >5000 → +0.2),
    HN score (>100 → +0.1, >500 → +0.2), arXiv citations (>50 → +0.1,
    >200 → +0.2), Reddit upvotes (>50 → +0.05, >200 → +0.1).
 3. **Recency bonus**: metadata.year within 2 calendar years → +0.05.
    A `reddit-web` thread under 30 days old (estimated) also starts at
    0.55, not 0.5.
-4. **Triangulation bonus**: each additional channel that contains
-   a finding with Jaccard ≥ 0.6 to this title adds +0.05, capped at
-   +0.15.
-5. **Confidence flag**: triangulation bonus ≥ 0.10 → "high",
-   ≥ 0.05 → "medium", else "low" (single-source / needs verification).
-   While Reddit is retired, `discourse` and `discourse_web` are both web
-   search through OpenRouter, so a "medium" built on those two alone is
-   weaker than two independent sources: read it as one search engine
-   agreeing with itself.
-6. **Score cap**: composite relevance is capped at 1.0.
+4. **Score cap**: composite relevance is capped at 1.0. Findings are
+   ranked by it, and it is the `relevance` returned and stored.
+5. **Confidence flag**: each additional channel that returned the same
+   page, or a linked finding with title Jaccard ≥ 0.6, adds 0.05 (at
+   most 0.15). A sum ≥ 0.10 → "high", ≥ 0.05 → "medium", else "low"
+   (single-source / needs verification). It does not change the ranking.
+   - `discourse` and `discourse_web` findings share the channel label
+     `discourse`, so the two never corroborate each other.
+   - A finding without a URL (a web or TRIZ summary) is always "low"
+     and backs no other finding. Its sources are the links in its
+     summary; links past the 1500-character cut are listed at its end.
 
 ### Persisting and recalling sessions
 
@@ -179,17 +184,22 @@ The bridge:
 3. Claims each match, runs `claude --print '/tome:research <topic>'`
    as a subprocess (timeout default 1800s), and posts the output
    back via `/task/{id}/result`.
-4. Marks tasks `failed` with diagnostic on timeout (rc=124),
-   missing-binary (rc=127), or non-zero exit. A topic over 300
-   characters or with control characters is failed without running.
+4. Marks tasks `failed` with diagnostic on timeout (rc=124) or
+   non-zero exit. A topic over 300 characters or with control
+   characters is failed without running. When the `claude` CLI is
+   missing, tasks stay pending and a one-pass run exits 2.
 
 The topic is queue text, so the bridged session is locked down: only
 the `WebSearch`, `WebFetch`, `Skill` and `Agent` tools exist and are
 pre-approved (`--tools`, `--allowedTools`, `--permission-mode
 dontAsk`), no MCP server config is loaded (`--strict-mcp-config`), and
-it runs in an empty temporary directory rather than the repo. It cannot
-read files or run commands, and the bridge removes `PROXY_AUTH_TOKEN`
-from its environment, so it never holds a credential for the queue.
+it runs in an empty temporary directory rather than the repo. No tool
+can read files or run commands. The CLI itself attaches any file an
+`@path` in the prompt names, before a tool runs, so the bridge writes
+every `@` in a topic as `(at)`: `@scope/pkg` is researched as
+`(at)scope/pkg`. It writes backticks as `'` for the same reason. The
+bridge removes `PROXY_AUTH_TOKEN` from the session's environment, so it
+never holds a credential for the queue.
 
 A rejected token is not an outage. When workflows answers 401 or 403,
 the bridge logs `rejected the request ... set PROXY_AUTH_TOKEN for the
@@ -248,12 +258,12 @@ workflows service (the default `starter` profile seeds none):
 | `weekly_traffic` | `0 8 * * 1` | Stargazer / clone deltas per repo |
 | `awesome_lists_watch` | `0 10 * * 3` | PR-target reminders for awesome-lists |
 | `custom_scan` | (ad-hoc) | Generic single-topic task emitter |
-| `content_idea` | `0 9 * * *` | Turns recent research into 1 idea/project |
+| `content_idea` | `0 9 * * *` | Turns recent research into 1 idea/project a run, from the 5 newest pieces of research: sessions, finished `research:tome` tasks and research the heartbeat ran. Each gives at most one idea |
 | `comment_draft` | (ad-hoc) | Drafts a reply for a specific URL |
 
 #### `morning_digest`: the 8am rundown
 
-Delivered by `morning_digest_generator` (in `workflows/generators.py`).
+Delivered by `morning_digest_generator` (in `workflows/generators/morning.py`).
 On a fresh boot with the `marketing` profile, `seed_from_profile`
 registers a `0 8 * * *` schedule
 in the operator timezone (`SCHEDULER_TZ`, else the profile's
@@ -290,12 +300,12 @@ items ranked by engagement. Rendering lives in `workflows/rundown.py`.
 Long reports are split on line boundaries into several Telegram messages
 (`telegram.notify_long`), and each chunk is retried with backoff. The
 schedule row records the outcome: `delivered N/N msgs (...)` or
-`FAILED telegram n/N msgs (...)`. Posts are marked seen only after full
-delivery.
+`FAILED telegram n/N msgs (...)`. Only after full delivery are posts
+marked seen (for every project) and emerging subreddits promoted.
 
-If workflows is down at 08:00, the scheduler runs the missed digest at
-boot, as long as the fire was under 4h ago and no later run recorded a
-delivery. A schedule opts in with `catch_up: true` in the profile
+If workflows is down at 08:00, or the machine is asleep, the scheduler
+runs the missed digest at boot or on waking, as long as the fire was under
+4h ago and no later run covered it. A schedule opts in with `catch_up: true` in the profile
 (`CATCH_UP_WINDOW` and `catch_up_ids` in `workflows/scheduler.py`).
 
 Override at runtime with `kwargs` on the schedule:

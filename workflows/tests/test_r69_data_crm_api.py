@@ -3,6 +3,7 @@ PR #69 review."""
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -175,3 +176,87 @@ def test_sync_route_says_why_nothing_was_kept(crm):
     resp = client.post("/crm/sync/portal")
     assert resp.status_code == 502
     assert "kept none of 1" in resp.json()["detail"]
+
+
+def _paged(payload, *, headers=None, seen=None):
+    def handler(request):
+        if seen is not None:
+            seen.append((request.method, json.loads(request.content or "null")))
+        return httpx.Response(200, json=payload, headers=headers)
+
+    client = httpx.Client(
+        base_url="https://crm.test", transport=httpx.MockTransport(handler)
+    )
+    leads = {"create": "POST /leads", "list": "GET /leads"}
+    leads["update"] = "PATCH /leads/{id}"
+    return RestCRM(
+        {"base_url": "https://crm.test", "objects": {"leads": leads}}, client
+    )
+
+
+PAGE = [{"id": 1, "email": "u1@x.test"}, {"id": 2, "email": "u2@x.test"}]
+MORE = [
+    ({"results": PAGE, "next": "https://crm.test/leads?page=2"}, None),
+    ({"results": PAGE, "paging": {"next": {"after": "2"}}}, None),
+    ({"results": PAGE, "has_more": True}, None),
+    ({"results": PAGE, "next_page": 2}, None),
+    ({"results": PAGE, "links": {"next": "/leads?page=2"}}, None),
+    ({"results": PAGE, "_links": {"next": {"href": "/leads?page=2"}}}, None),
+    ({"results": PAGE, "meta": {"total": 500}}, None),
+    ({"results": PAGE, "total_count": 500}, None),
+    ({"results": PAGE, "count": 150}, None),
+    ({"results": PAGE, "total": 150}, None),
+    (PAGE, {"Link": '<https://crm.test/leads?page=2>; rel="next"'}),
+]
+
+
+@pytest.mark.parametrize(("payload", "headers"), MORE)
+def test_lead_that_may_be_on_a_later_page_is_not_created(payload, headers):
+    seen: list = []
+    crm = _paged(payload, headers=headers, seen=seen)
+    with pytest.raises(UpstreamError, match="pages"):
+        crm.upsert("leads", [{"email": "u120@x.test"}], "email")
+    assert [method for method, _ in seen] == ["GET"]
+    # Found on this page: the rest does not matter.
+    assert crm.upsert("leads", [{"email": "u2@x.test"}], "email") == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        PAGE,
+        {"results": PAGE, "next": None, "count": 2},
+        {"results": PAGE, "paging": {}, "has_more": False},
+        {"results": [], "total": 150},  # the filter worked; total counts all leads
+    ],
+)
+def test_new_lead_is_created_when_the_reply_is_complete(payload):
+    assert _paged(payload).upsert("leads", [{"email": "new@x.test"}], "email") == 1
+
+
+def test_update_leaves_the_remote_creation_date_alone():
+    seen: list = []
+    crm = _paged(PAGE, seen=seen)
+    record = {"email": "u1@x.test", "name": "U", "created_at": "2026-12-29T00:00:00"}
+    crm.upsert("leads", [record], "email")
+    assert seen[-1] == ("PATCH", {"email": "u1@x.test", "name": "U"})
+    crm = _paged([], seen=seen)
+    crm.upsert("leads", [record], "email")
+    assert seen[-1] == ("POST", record)
+
+
+@pytest.mark.parametrize("status", [None, 401, 503])
+def test_leads_route_reports_a_crm_that_is_down_as_502(status):
+    def handler(request):
+        if status is None:
+            raise httpx.ConnectError("refused https://crm.test/leads?key=SECRET")
+        return httpx.Response(status)
+
+    client = httpx.Client(
+        base_url="https://crm.test", transport=httpx.MockTransport(handler)
+    )
+    cfg = {"base_url": "https://crm.test", "objects": {"leads": {"list": "GET /leads"}}}
+    resp = _api(RestCRM(cfg, client)).get("/crm/leads")
+    assert resp.status_code == 502
+    assert "crm.test" not in resp.text and "SECRET" not in resp.text
+    assert (str(status) if status else "connection failed") in resp.json()["detail"]

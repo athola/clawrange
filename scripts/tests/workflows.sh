@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 
 # Source .env for port configuration
 if [ -f .env ]; then
+  ./scripts/check_env.sh .env || exit 1
   set -a
   . ./.env
   set +a

@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 from .actions import ActionRule, parse_rules
-from .models import WatchConfig
+from .models import FLOOD_MAX, WatchConfig
 from .parse import as_dict
 from .todo import parse_todo_lists
 
@@ -170,7 +170,9 @@ class HomelabConfig:
             unavailable_after_minutes=_int(
                 ha.get("unavailable_after_minutes"), defaults.unavailable_after_minutes
             ),
-            flood_threshold=_int(ha.get("flood_threshold"), defaults.flood_threshold),
+            flood_threshold=min(
+                _int(ha.get("flood_threshold"), defaults.flood_threshold), FLOOD_MAX
+            ),
             ignore_entities=ignore_entities + local.ignores,
             kev_reviewed=local.kev_reviewed,
             attention_entity=local.attention_entity,

@@ -1,7 +1,7 @@
 """Scheduler: cron translation, pause/resume lifecycle, validation, catch-up."""
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -253,6 +253,22 @@ class TestMaintenanceJobs:
         sch.prune_scan_cache_job(db)
         assert not db.is_seen("reddit_post", "old", "p")
         assert db.is_seen("reddit_post", "new", "p")
+
+    def test_prune_keeps_a_delivered_pulse_thread_for_thirty_days(self, db):
+        """Its id can stay inside the freshness window longer than 14 days,
+        and a pruned one was then delivered again."""
+        for days in (20, 31):
+            seen = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+            for kind in ("reddit_pulse", "reddit_post"):
+                db.mark_seen(kind, f"d{days}", "p")
+                db._conn.execute(
+                    "UPDATE scan_cache SET seen_at = ? WHERE external_id = ?",
+                    (seen, f"d{days}"),
+                )
+        sch.prune_scan_cache_job(db)
+        assert db.is_seen("reddit_pulse", "d20", "p")
+        assert not db.is_seen("reddit_pulse", "d31", "p")
+        assert not db.is_seen("reddit_post", "d20", "p")
 
 
 class TestEmbeddingBackfillJob:

@@ -105,6 +105,72 @@ class TestRenderConfig:
         assert "doctor --fix" in proc.stderr
         assert target.read_text() == before
 
+    def _over(self, tmp_path, live):
+        """Render the shipped template over ``live``."""
+        target = tmp_path / "openclaw.json"
+        target.write_text(json.dumps(live))
+        template = ROOT / "openclaw" / "config" / "openclaw.json"
+        proc = subprocess.run(
+            ["node", str(RENDER), str(template), str(target)],
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"], "PROXY_AUTH_TOKEN": "tok"},
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout, json.loads(target.read_text())
+
+    def test_an_agent_the_template_dropped_loses_its_tools(self, tmp_path):
+        out, data = self._over(
+            tmp_path,
+            {
+                "agents": {
+                    "entries": {
+                        "old": {"tools": {"allow": ["exec"]}},
+                        "max": {"tools": {"alsoAllow": ["exec"]}},
+                    }
+                },
+                "models": {"providers": {"gone": {"apiKey": "s3cret"}}},
+            },
+        )
+        assert set(data["agents"]["entries"]) == {"max", "max-ops"}
+        assert "alsoAllow" not in data["agents"]["entries"]["max"]["tools"]
+        assert set(data["models"]["providers"]) == {"clawrange-proxy"}
+        # The log says what went, by name and never by value.
+        for name in (
+            "agents.entries.old",
+            "agents.entries.max.tools.alsoAllow",
+            "models.providers.gone",
+        ):
+            assert name in out
+        assert "s3cret" not in out and "exec" not in out
+
+    def test_keys_openclaw_wrote_survive_beside_the_template(self, tmp_path):
+        live = {
+            "meta": {"x": 1},
+            "agents": {
+                "defaults": {"note": 1},
+                "entries": {"max": {"identity": {"name": "Max"}}},
+            },
+            "models": {"other": 1},
+            "commands": {"native": True},
+        }
+        out, data = self._over(tmp_path, live)
+        assert data["meta"] == {"x": 1} and data["commands"] == {"native": True}
+        assert data["agents"]["defaults"]["note"] == 1
+        assert data["agents"]["entries"]["max"]["identity"] == {"name": "Max"}
+        assert data["models"]["other"] == 1
+        assert "removed" not in out
+        again, same = self._over(tmp_path, data)
+        assert same == data and again == ""
+
+    def test_a_retired_agent_with_a_heartbeat_still_stops_the_render(self, tmp_path):
+        """Dropping it would hide that doctor never ran."""
+        before = json.dumps({"agents": {"entries": {"old": {"heartbeat": {}}}}})
+        proc, target = _render(tmp_path, before)
+        assert proc.returncode != 0 and "doctor --fix" in proc.stderr
+        assert target.read_text() == before
+
     def test_a_planted_temp_link_is_not_followed(self, tmp_path):
         """GIVEN an agent that can write the state dir left the temp name as
         a link to another file
@@ -582,7 +648,8 @@ class TestStartSoul:
         root = tmp_path / "repo"
         (root / "scripts").mkdir(parents=True)
         (root / "openclaw").mkdir()
-        shutil.copy(ROOT / "scripts" / "start.sh", root / "scripts" / "start.sh")
+        for script in ("start.sh", "check_env.sh"):
+            shutil.copy(ROOT / "scripts" / script, root / "scripts" / script)
         (root / ".env").write_text(
             "OPENROUTER_API_KEY=sk-test\nCLAWRANGE_PROFILE=starter\n"
             "PROXY_AUTH_TOKEN=a-real-token\n"

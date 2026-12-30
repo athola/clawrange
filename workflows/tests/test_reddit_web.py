@@ -6,11 +6,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-import generators
-import llm_proxy
+import llm
 import reddit_web
 import rundown
 from errors import UpstreamError
+from generators import pulse
 from scheduler import SCAN_CACHE_MAX_AGE_DAYS
 
 FAKE_KEY = {"OPENROUTER_API_KEY": "test-key"}
@@ -258,10 +258,10 @@ class TestSearch:
         async def fake(query, domains, max_results, **kw):
             calls.append((query, domains, max_results))
             # The pulse keeps its own breaker (research uses another).
-            assert kw["tier_name"] == llm_proxy.SITE_SEARCH_TIER
+            assert kw["tier_name"] == llm.SITE_SEARCH_TIER
             return [_cite("1abcdef"), {"url": "https://example.com/x"}]
 
-        monkeypatch.setattr(llm_proxy, "search_citations", fake)
+        monkeypatch.setattr(llm, "search_citations", fake)
         result = await reddit_web.search("skills sync", ["ClaudeAI"], 5)
         assert calls == [("Reddit threads: skills sync", ["reddit.com/r/ClaudeAI"], 5)]
         assert [p.id for p in result.posts] == ["1abcdef"]
@@ -269,18 +269,16 @@ class TestSearch:
 
     @pytest.mark.asyncio
     async def test_a_failed_tier_is_an_upstream_error_with_its_cause(self, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "search_citations", AsyncMock(return_value=None))
-        monkeypatch.setitem(
-            llm_proxy._last_call_failures, llm_proxy.SITE_SEARCH_TIER, "HTTP 502"
-        )
+        monkeypatch.setattr(llm, "search_citations", AsyncMock(return_value=None))
+        monkeypatch.setitem(llm._last_call_failures, llm.SITE_SEARCH_TIER, "HTTP 502")
         # Another tier's cause is not this search's.
-        monkeypatch.setitem(llm_proxy._last_call_failures, "free", "timeout")
+        monkeypatch.setitem(llm._last_call_failures, "free", "timeout")
         with pytest.raises(UpstreamError, match=r"failed \(HTTP 502\)$"):
             await reddit_web.search("q", ["ClaudeAI"])
 
     @pytest.mark.asyncio
     async def test_no_cited_page_is_an_upstream_error(self, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "search_citations", AsyncMock(return_value=[]))
+        monkeypatch.setattr(llm, "search_citations", AsyncMock(return_value=[]))
         with pytest.raises(UpstreamError, match="cited no pages"):
             await reddit_web.search("q", ["ClaudeAI"])
 
@@ -310,14 +308,14 @@ def _reply(content: str, citations: list[dict]) -> httpx.Response:
 
 
 @patch.dict("os.environ", FAKE_KEY)
-@patch("llm_proxy._circuit_open", return_value=False)
-@patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=50.0))
+@patch("llm._circuit_open", return_value=False)
+@patch("llm._check_openrouter_balance", AsyncMock(return_value=50.0))
 class TestSearchCitations:
     @pytest.mark.asyncio
     async def test_sends_the_site_search_plugin_and_returns_citations(self, _cb):
         call = AsyncMock(return_value=_reply("OK", [_cite("1abcdef")]))
-        with patch("llm_proxy._call_provider", call):
-            found = await llm_proxy.search_citations("q", ["reddit.com/r/A"], 7)
+        with patch("llm._call_provider", call):
+            found = await llm.search_citations("q", ["reddit.com/r/A"], 7)
         assert found == [_cite("1abcdef")]
         body = call.call_args[0][2]
         assert body["plugins"] == [
@@ -333,32 +331,30 @@ class TestSearchCitations:
     async def test_empty_reply_text_with_citations_is_a_success(self, _cb):
         call = AsyncMock(return_value=_reply("", [_cite("1abcdef")]))
         with (
-            patch("llm_proxy._call_provider", call),
-            patch("llm_proxy._record_failure") as failed,
+            patch("llm._call_provider", call),
+            patch("llm._record_failure") as failed,
         ):
-            found = await llm_proxy.search_citations("q", ["reddit.com"])
+            found = await llm.search_citations("q", ["reddit.com"])
         assert found == [_cite("1abcdef")]
         failed.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_reply_that_cites_nothing_is_a_failure(self, _cb):
         call = AsyncMock(return_value=_reply("OK", []))
-        with patch("llm_proxy._call_provider", call):
-            assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
-        assert llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER) == (
-            "reply cited no pages"
-        )
-        state = llm_proxy._circuit_state[llm_proxy.SITE_SEARCH_TIER]
+        with patch("llm._call_provider", call):
+            assert await llm.search_citations("q", ["reddit.com"]) is None
+        assert llm.tier_failure(llm.SITE_SEARCH_TIER) == ("reply cited no pages")
+        state = llm._circuit_state[llm.SITE_SEARCH_TIER]
         assert state["failures"] == 1
 
     @pytest.mark.asyncio
     async def test_http_error_trips_its_own_breaker_not_the_research_one(self, _cb):
         call = AsyncMock(return_value=httpx.Response(502, text="bad gateway"))
-        with patch("llm_proxy._call_provider", call):
-            assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
-        assert "502" in llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER)
-        assert llm_proxy.SITE_SEARCH_TIER in llm_proxy._circuit_state
-        assert llm_proxy.SEARCH_TIER not in llm_proxy._circuit_state
+        with patch("llm._call_provider", call):
+            assert await llm.search_citations("q", ["reddit.com"]) is None
+        assert "502" in llm.tier_failure(llm.SITE_SEARCH_TIER)
+        assert llm.SITE_SEARCH_TIER in llm._circuit_state
+        assert llm.SEARCH_TIER not in llm._circuit_state
 
     @pytest.mark.asyncio
     async def test_only_cited_pages_that_are_not_persona_pages_return(self, _cb):
@@ -391,71 +387,69 @@ class TestSearchCitations:
             },
         )
         with (
-            patch("llm_proxy._call_provider", AsyncMock(return_value=reply)),
+            patch("llm._call_provider", AsyncMock(return_value=reply)),
             patch(
-                "llm_proxy._is_persona_citation",
+                "llm._is_persona_citation",
                 lambda url, title: "lore.example" in url,
             ),
         ):
-            found = await llm_proxy.search_citations("q", ["reddit.com"])
+            found = await llm.search_citations("q", ["reddit.com"])
         assert found == [thread]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("asked", "sent"), [(500, 20), (0, 1), (7, 7)])
     async def test_max_results_is_held_to_1_to_20(self, _cb, asked, sent):
         call = AsyncMock(return_value=_reply("OK", [_cite("1abcdef")]))
-        with patch("llm_proxy._call_provider", call):
-            await llm_proxy.search_citations("q", ["reddit.com"], asked)
+        with patch("llm._call_provider", call):
+            await llm.search_citations("q", ["reddit.com"], asked)
         assert call.call_args[0][2]["plugins"][0]["max_results"] == sent
 
     @pytest.mark.asyncio
     async def test_a_stale_cause_is_cleared_and_other_tiers_are_kept(self, _cb):
-        llm_proxy._last_call_failures[llm_proxy.SITE_SEARCH_TIER] = "old cause"
-        llm_proxy._last_call_failures["free"] = "chat timeout"
+        llm._last_call_failures[llm.SITE_SEARCH_TIER] = "old cause"
+        llm._last_call_failures["free"] = "chat timeout"
         call = AsyncMock(return_value=_reply("OK", [_cite("1abcdef")]))
-        with patch("llm_proxy._call_provider", call):
-            assert await llm_proxy.search_citations("q", ["reddit.com"])
-        assert llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER) == ""
-        with patch("llm_proxy.search_allowed", AsyncMock(return_value=False)):
-            assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
-        cause = llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER)
+        with patch("llm._call_provider", call):
+            assert await llm.search_citations("q", ["reddit.com"])
+        assert llm.tier_failure(llm.SITE_SEARCH_TIER) == ""
+        with patch("llm.search_allowed", AsyncMock(return_value=False)):
+            assert await llm.search_citations("q", ["reddit.com"]) is None
+        cause = llm.tier_failure(llm.SITE_SEARCH_TIER)
         assert "balance floor" in cause and "old" not in cause
-        assert llm_proxy._last_call_failures["free"] == "chat timeout"
+        assert llm._last_call_failures["free"] == "chat timeout"
 
     @pytest.mark.asyncio
     async def test_no_search_tier_is_named(self, _cb, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "CONFIG", {**llm_proxy.CONFIG, "search": None})
-        assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
-        assert llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER) == (
-            "no search tier configured"
-        )
+        monkeypatch.setattr(llm, "CONFIG", {**llm.CONFIG, "search": None})
+        assert await llm.search_citations("q", ["reddit.com"]) is None
+        assert llm.tier_failure(llm.SITE_SEARCH_TIER) == ("no search tier configured")
 
     @pytest.mark.asyncio
     async def test_a_spent_deadline_is_named(self, _cb, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "LLM_CALL_DEADLINE", 0)
+        monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", 0)
         call = AsyncMock()
-        with patch("llm_proxy._call_provider", call):
-            assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
+        with patch("llm._call_provider", call):
+            assert await llm.search_citations("q", ["reddit.com"]) is None
         call.assert_not_called()
-        assert "deadline reached" in llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER)
+        assert "deadline reached" in llm.tier_failure(llm.SITE_SEARCH_TIER)
 
     @pytest.mark.asyncio
     async def test_the_research_search_sends_no_plugins(self, _cb):
         call = AsyncMock(return_value=_reply("an answer", [_cite("1abcdef")]))
-        with patch("llm_proxy._call_provider", call):
-            assert await llm_proxy._llm_call_search("q", 50)
+        with patch("llm._call_provider", call):
+            assert await llm._llm_call_search("q", 50)
         assert "plugins" not in call.call_args[0][2]
 
     @pytest.mark.asyncio
     async def test_balance_floor_holds_without_a_call(self, _cb):
         call = AsyncMock()
         with (
-            patch("llm_proxy._call_provider", call),
-            patch("llm_proxy.search_allowed", AsyncMock(return_value=False)),
+            patch("llm._call_provider", call),
+            patch("llm.search_allowed", AsyncMock(return_value=False)),
         ):
-            assert await llm_proxy.search_citations("q", ["reddit.com"]) is None
+            assert await llm.search_citations("q", ["reddit.com"]) is None
         call.assert_not_called()
-        assert "balance floor" in llm_proxy.tier_failure(llm_proxy.SITE_SEARCH_TIER)
+        assert "balance floor" in llm.tier_failure(llm.SITE_SEARCH_TIER)
 
 
 # ─── Hot pulse ─────────────────────────────────────────────────────
@@ -493,10 +487,10 @@ def web_pulse(monkeypatch, brain_db, clock):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setattr(llm_proxy, "search_allowed", AsyncMock(return_value=True))
-    monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a, **kw: False)
-    monkeypatch.setattr(generators, "_HOT_PULSE_IN_QUIET_HOURS", False)
-    monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+    monkeypatch.setattr(llm, "search_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a, **kw: False)
+    monkeypatch.setattr(pulse, "_HOT_PULSE_IN_QUIET_HOURS", False)
+    monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
     brain_db.upsert_project(
         "skrills",
         "athola",
@@ -525,14 +519,12 @@ def _stored_mark(brain_db):
 
 
 def _search_returns(monkeypatch, citations):
-    monkeypatch.setattr(
-        llm_proxy, "search_citations", AsyncMock(return_value=citations)
-    )
+    monkeypatch.setattr(llm, "search_citations", AsyncMock(return_value=citations))
 
 
 async def _pulse(brain_db, monkeypatch, **kw):
-    monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
-    await generators.hot_pulse_generator(brain_db, **kw)
+    monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+    await pulse.hot_pulse_generator(brain_db, **kw)
 
 
 class TestWebPulse:
@@ -670,7 +662,7 @@ class TestWebPulse:
             # skrills' search works; the other project's fails.
             return [_cite(NEW_ID, "skills sync")] if "skills sync" in query else None
 
-        monkeypatch.setattr(llm_proxy, "search_citations", fake)
+        monkeypatch.setattr(llm, "search_citations", fake)
         await _pulse(brain_db, monkeypatch)
         status = _status(brain_db)
         assert status.startswith("ok (1 picks")
@@ -681,7 +673,7 @@ class TestWebPulse:
         self, web_pulse, brain_db, monkeypatch, caplog
     ):
         monkeypatch.setattr(
-            llm_proxy, "search_citations", AsyncMock(side_effect=KeyError("plugins"))
+            llm, "search_citations", AsyncMock(side_effect=KeyError("plugins"))
         )
         await _pulse(brain_db, monkeypatch)
         assert _status(brain_db).startswith("web search outage, 0 picks")
@@ -695,7 +687,7 @@ class TestWebPulse:
     ):
         monkeypatch.delenv("OPENROUTER_API_KEY")
         search = AsyncMock()
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         await _pulse(brain_db, monkeypatch)
         search.assert_not_called()
         assert (
@@ -707,9 +699,9 @@ class TestWebPulse:
     async def test_the_balance_floor_is_held_not_an_outage(
         self, web_pulse, brain_db, monkeypatch
     ):
-        monkeypatch.setattr(llm_proxy, "search_allowed", AsyncMock(return_value=False))
+        monkeypatch.setattr(llm, "search_allowed", AsyncMock(return_value=False))
         search = AsyncMock()
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         await _pulse(brain_db, monkeypatch)
         search.assert_not_called()
         assert _status(brain_db).startswith(
@@ -721,7 +713,7 @@ class TestWebPulse:
         self, web_pulse, brain_db, monkeypatch, clock
     ):
         search = AsyncMock(return_value=[])
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         await _pulse(brain_db, monkeypatch)
         assert search.await_count == 1
         # A failed search is billed too, so it starts the interval.
@@ -748,7 +740,7 @@ class TestWebPulse:
             search_terms=["a", "b", "c", "d"],
         )
         search = AsyncMock(return_value=[_cite(NEW_ID)])
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         await _pulse(brain_db, monkeypatch)
         assert search.call_args[0][0] == "Reddit threads: a, b, c"
 
@@ -761,10 +753,8 @@ class TestWebPulse:
         alpha = {"slug": "alpha", "topics": ["symlinks"], "subreddits": ["ClaudeAI"]}
         skrills = brain_db.get_project("skrills")
         thread = _cite(NEW_ID, "skills sync with symlinks")
-        with patch.object(
-            llm_proxy, "search_citations", AsyncMock(return_value=[thread])
-        ):
-            web = await generators._collect_web_pulse_candidates(
+        with patch.object(llm, "search_citations", AsyncMock(return_value=[thread])):
+            web = await pulse._collect_web_pulse_candidates(
                 brain_db, [alpha, skrills], ["ClaudeAI"], 1.0, 10, 10
             )
         assert web.candidates[NEW_ID][0]["slug"] == "skrills"

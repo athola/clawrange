@@ -9,6 +9,7 @@ import re
 
 import github_search
 import reddit_search
+import research
 import tenant_profile
 from brain_db import project_list
 from errors import UpstreamError
@@ -82,6 +83,26 @@ _RESEARCH_TARGET = re.compile(
 )
 
 
+# How a task that waits for the operator's local tome session begins.
+TOME_TASK = r"research:tome:|\[research:tome\]|research via tome:"
+TOME_TASK_RE = re.compile(rf"^\s*({TOME_TASK})", re.IGNORECASE)
+
+# How the result of a routed research task begins, and one linked finding in
+# it. content_idea reads finished tasks back with these.
+RESEARCH_RESULT_PREFIX = "Research findings ("
+_FINDINGS_SHOWN = 8
+# Beside a web summary, which ends in its sources: with more, the digest's cut
+# (DIGEST_RESULT_LIMIT) removes them.
+_FINDINGS_WITH_SUMMARY = 3
+_FINDING_LINE = re.compile(r"^\d+\. \[[\w-]+\] (.+)\n {3}(https?://\S+)$", re.MULTILINE)
+
+
+def top_finding(result: str) -> tuple[str, str] | None:
+    """(title, url) of the best linked finding in a research task's result."""
+    match = _FINDING_LINE.search(result)
+    return (match.group(1), match.group(2)) if match else None
+
+
 async def _try_research_task(description: str) -> str | None:
     """Run a research-shaped task through the research orchestrator.
 
@@ -96,17 +117,13 @@ async def _try_research_task(description: str) -> str | None:
     ):
         return None
 
-    # Content-idea tasks quote research vocabulary in their template
-    # ("research on ... surfaced ... Reddit/HN comment") but are drafting
-    # jobs for the LLM. Routing them here re-runs research on the whole
-    # description instead of drafting the angles, so hand them back.
-    if description.strip().lower().startswith("content idea for"):
+    # Content-idea and [DRAFT] tasks quote research vocabulary ("research on
+    # ... surfaced ... Reddit/HN comment", the text of the post to answer)
+    # but are drafting jobs for the LLM. Routing them here re-runs research
+    # on the whole description instead of writing the draft, so hand them
+    # back.
+    if description.strip().lower().startswith(("content idea for", "[draft]")):
         return None
-
-    # Function-local on purpose: research imports llm_proxy, which imports
-    # heartbeat and this module, so importing research at module scope
-    # here would be circular.
-    import research
 
     try:
         result = await research.orchestrate_research(
@@ -128,12 +145,23 @@ async def _try_research_task(description: str) -> str | None:
 
     # No description echo: the digest line already prints it above the
     # result, and re-embedding it here crowds _needs_input's head window.
-    lines = [f"Research findings ({len(findings)}):"]
-    for i, f in enumerate(findings[:8], 1):
-        lines.append(f"{i}. [{f['channel']}] {f['title'][:90]}\n   {f['url']}")
+    lines = [f"{RESEARCH_RESULT_PREFIX}{len(findings)}):"]
+    # A web summary has no URL of its own and ranks last: what it found is
+    # its text, so that is shown, whatever its rank.
+    summaries = [f for f in findings if not f["url"]]
+    shown = _FINDINGS_WITH_SUMMARY if summaries else _FINDINGS_SHOWN
+    linked = [f for f in findings if f["url"]][:shown]
+    for i, f in enumerate(linked + summaries, 1):
+        body = f["url"] or f["summary"]
+        lines.append(f"{i}. [{f['channel']}] {f['title'][:90]}\n   {body}")
     if failed:
         lines.append(f"Failed channels: {failed}")
     return "\n".join(lines)
+
+
+def _unseen(brain_db, kind: str, items: list, slug: str) -> list:
+    """The scan results this project has not been shown yet."""
+    return [x for x in items if not brain_db.is_seen(kind, str(x.id), slug)]
 
 
 async def _try_marketing_scan(description: str, brain_db) -> str | None:
@@ -163,8 +191,13 @@ async def _try_marketing_scan(description: str, brain_db) -> str | None:
             query = (
                 " OR ".join(search_terms[:3]) if search_terms else " ".join(topics[:3])
             )
-            results = await reddit_search.search_subreddits(
-                query, subreddits or tenant_profile.default_subreddits()
+            results = _unseen(
+                brain_db,
+                "reddit_post",
+                await reddit_search.search_subreddits(
+                    query, subreddits or tenant_profile.default_subreddits()
+                ),
+                slug,
             )
 
             if not results:
@@ -196,8 +229,13 @@ async def _try_marketing_scan(description: str, brain_db) -> str | None:
                 " OR ".join(search_terms[:3]) if search_terms else " ".join(topics[:3])
             )
 
-            repos = await github_search.search_repos(query, min_stars=5, limit=10)
-            issues = await github_search.search_issues(query, limit=10)
+            # Many: the same ones come first every time, and are shown once.
+            repos = await github_search.search_repos(query, min_stars=5, limit=50)
+            issues = await github_search.search_issues(query, limit=50)
+            repos = _unseen(brain_db, "github_repo", repos, slug)
+            issues = _unseen(brain_db, "github_issue", issues, slug)
+            if not repos and not issues:
+                return f"GitHub scan for {slug}: no new repos or issues found."
 
             lines = [
                 f"GitHub scan for {slug} ({len(repos)} repos, {len(issues)} issues):\n"
@@ -209,16 +247,23 @@ async def _try_marketing_scan(description: str, brain_db) -> str | None:
                 for i, repo in enumerate(shown_repos, 1):
                     lines.append(
                         f"  {i}. {repo.full_name} ({repo.stars}*) — "
-                        f"{repo.description or ''}"
+                        f"{repo.description or ''}\n"
+                        f"     {repo.url}"
                     )
 
-            if issues:
+            shown_issues = issues[:_GITHUB_SHOWN]
+            if shown_issues:
                 lines.append("\nRecent issues:")
-                for i, iss in enumerate(issues[:_GITHUB_SHOWN], 1):
-                    lines.append(f"  {i}. {iss.title} — {iss.repository}#{iss.number}")
+                for i, iss in enumerate(shown_issues, 1):
+                    lines.append(
+                        f"  {i}. {iss.title} — {iss.repository}#{iss.number}\n"
+                        f"     {iss.url}"
+                    )
 
             for seen_repo in shown_repos:
                 brain_db.mark_seen("github_repo", str(seen_repo.id), slug)
+            for seen_issue in shown_issues:
+                brain_db.mark_seen("github_issue", str(seen_issue.id), slug)
 
             return "\n".join(lines)
 

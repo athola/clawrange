@@ -16,10 +16,11 @@ report you map in — out of scope for this reference stub.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import httpx
 
-from errors import UpstreamError
+from errors import UpstreamError, http_reason
 from http_auth import auth_headers
 
 from .adapter import CRMAdapter, RecordList
@@ -27,6 +28,21 @@ from .adapter import CRMAdapter, RecordList
 logger = logging.getLogger("clawrange.crm.rest")
 
 TIMEOUT_S = 15.0  # per request to the remote CRM
+
+
+def _has_more(resp: httpx.Response, data: Any, returned: int) -> bool:
+    """Whether a list reply says that it left records out."""
+    if resp.links.get("next"):
+        return True
+    if not isinstance(data, dict):
+        return False
+    nested = [data.get(k) for k in ("paging", "links", "_links", "meta")]
+    blocks = [data, *(b for b in nested if isinstance(b, dict))]
+    if any(b.get(k) for b in blocks for k in ("next", "next_page", "has_more")):
+        return True
+    # An empty page means the filter worked, whatever the total counts.
+    totals = [b.get(k) for b in blocks for k in ("total", "total_count", "count")]
+    return returned > 0 and any(isinstance(n, int) and n > returned for n in totals)
 
 
 class RestCRM(CRMAdapter):
@@ -64,15 +80,30 @@ class RestCRM(CRMAdapter):
         Asks the list endpoint with ``?<upsert_key>=<value>`` and confirms
         the match client-side, since a CRM may ignore unknown filters. When
         no returned record has that field, the shape is not one we can read,
-        and "not found" would create a duplicate.
+        and "not found" would create a duplicate. The same goes for a reply
+        that holds other records and says there are more.
         """
-        rows = self.list(object, filters={upsert_key: value}, limit=1000)
+        rows, more = self._fetch(object, {upsert_key: value})
         if rows and not any(upsert_key in row for row in rows):
             raise UpstreamError(f"CRM records for '{object}' have no '{upsert_key}'")
         for row in rows:
             if str(row.get(upsert_key, "")).casefold() == (str(value).casefold()):
                 return row
+        if more:
+            raise UpstreamError(
+                f"CRM answered the '{upsert_key}' lookup for '{object}' in pages, "
+                "so an existing record could be missed"
+            )
         return None
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """One request; any failure is an UpstreamError without the URL."""
+        try:
+            resp = self._http().request(method, path, **kwargs)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"CRM request failed: {http_reason(exc)}") from None
+        return resp
 
     def upsert(self, object: str, records: list[dict], upsert_key: str) -> int:
         """Create records whose ``upsert_key`` is new; update (with an
@@ -87,7 +118,6 @@ class RestCRM(CRMAdapter):
                 f"upsert_key '{upsert_key}'"
             ) from exc
         update = (self.objects.get(object) or {}).get("update")
-        client = self._http()
         written = 0
         for rec in records:
             value = rec.get(upsert_key)
@@ -96,25 +126,30 @@ class RestCRM(CRMAdapter):
                 continue
             existing = self._existing(object, upsert_key, value)
             if existing is None:
-                resp = client.request(method, path, json=rec)
+                self._request(method, path, json=rec)
             elif update:
                 u_method, u_path = self._endpoint(object, "update")
                 rid = existing.get("id")
                 if rid in (None, ""):
                     raise UpstreamError(f"CRM record for '{object}' has no id")
-                resp = client.request(u_method, u_path.format(id=rid), json=rec)
+                # The sync's own date, or its guess: not the remote record's.
+                changes = {k: v for k, v in rec.items() if k != "created_at"}
+                self._request(u_method, u_path.format(id=rid), json=changes)
             else:
                 continue  # already present and no update endpoint: skip
-            resp.raise_for_status()
             written += 1
         return written
 
     def list(
         self, object: str, filters: dict | None = None, limit: int = 100
     ) -> list[dict]:
+        rows, _more = self._fetch(object, filters or {})
+        return rows[:limit]
+
+    def _fetch(self, object: str, filters: dict) -> tuple[RecordList, bool]:
+        """The records of one list reply, and whether it says there are more."""
         method, path = self._endpoint(object, "list")
-        resp = self._http().request(method, path, params=filters or {})
-        resp.raise_for_status()
+        resp = self._request(method, path, params=filters)
         try:
             data = resp.json()
         except ValueError:
@@ -124,7 +159,7 @@ class RestCRM(CRMAdapter):
             raise UpstreamError(
                 'CRM list response is neither a list of records nor {"results": [...]}'
             )
-        return rows[:limit]
+        return rows, _has_more(resp, data, len(rows))
 
     def run_template(self, template: dict, params: dict) -> RecordList:
         raise NotImplementedError(

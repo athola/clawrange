@@ -13,7 +13,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 | TR-029 | execute | accepted | While Reddit is retired the hot pulse reads it through site-limited web search (Parallel), freshness from post ids |
 | TR-028 | execute | accepted | Reddit without approved credentials is retired: no requests, reported as retired, not an outage; no Devvit bridge |
 | TR-027 | execute | accepted | Chat commands live in one registry with one whole-message rule; legacy handlers stay until touched |
-| TR-026 | execute | accepted | Claude connector: one public MCP container, GitHub OAuth plus a login allowlist, no destructive tools |
+| TR-026 | execute | accepted | Claude connector: one public MCP container, GitHub OAuth plus a login allowlist, no deletes (control tools added by TR-031) |
 | TR-024 | execute | accepted | OpenClaw loses its view of the host home; owner grants single files, read-only, from the host only |
 | TR-023 | execute | accepted | Paper sleeves: separate append-only store, rules pre-registered by hash, never trades |
 | TR-022 | execute | accepted | Income ledger: local append-only store, `/ledger` entry, weekly review gated in code (no LLM draft without new entries) |
@@ -84,6 +84,8 @@ is not built.
     are settled the same way or collapse to the newest, and are left alone
     while it is still retrying. Digest rows are not
     settled this way: a digest is several messages and one can fail alone.
+  - A failed report is settled once its `catch_up` schedule delivers a new
+    one before its next regular fire.
   - Two messages are not repeated by a later one, so they have sources of
     their own and are summed up: alerts that fell out of the full homelab
     outbox (`homelab_overflow`) and the watchdog's one-time report that its
@@ -269,7 +271,8 @@ is not built.
     when it ends alerts then.
   - Limits: a snooze lasts at most 7 days and at most 20 are active;
     quiet mode lasts at most 4 hours from when it started, however
-    often it is extended. A snooze target must exist: an HA entity Home
+    often it is extended. Ending a snooze needs no live source: stored
+    snoozes are matched first. A snooze target must exist: an HA entity Home
     Assistant lists (or, while HA is unreachable, one the watch holds as
     unavailable), or a Kuma monitor by name or id (Kuma names first, a
     monitor may be named `nas.local`; `ha:` and `kuma:` prefixes pick).
@@ -439,7 +442,7 @@ is not built.
   nothing since Reddit was retired (TR-028), facing a scanner that cannot
   call Reddit at all, we decided that **while Reddit is retired the pulse
   asks the proxy's search tier for pages under reddit.com**
-  (`llm_proxy.search_citations`, `reddit_web.py`). There is one search per
+  (`llm.search_citations`, `reddit_web.py`). There is one search per
   project, limited to the scanned subreddits with path filters
   (`reddit.com/r/<sub>`), and the cited pages become posts. This achieves
   comment candidates again without a request to Reddit, accepting paid
@@ -456,9 +459,9 @@ is not built.
     the newest seen (`source_marks.reddit_web_newest_id`, seeded with a
     known 2026-12-13 id), plus the days since times that rate, estimates
     today's newest id. A thread is kept when its id is within
-    `web_max_age_days` (default 10) below that estimate. The cap of 10
-    stays 4 days short of the 14-day seen-cache prune, so a rate error
-    cannot deliver a thread twice.
+    `web_max_age_days` (default 10) below that estimate. Seen
+    pulse rows are kept for 30 days, because an id above the estimate stays
+    in the window longer than the 10-day cap.
   - **Cadence:** every 2 hours. Quiet hours skip three runs, so 9 runs ×
     5 projects is about 45 searches, roughly $0.27 a day. The paid
     searches run at most once per `web_min_interval_minutes` (60) however
@@ -526,8 +529,8 @@ is not built.
   rule, as they go into the site filter. Its findings are stored with the
   session and reach the LLM, unlike the pulse's snippets; each is capped
   at 300 characters.
-- **Evidence**: `workflows/reddit_web.py`, `llm_proxy.search_citations`,
-  `generators._collect_web_pulse_candidates`,
+- **Evidence**: `workflows/reddit_web.py`, `llm.search_citations`,
+  `generators.pulse._collect_web_pulse_candidates`,
   `workflows/tests/test_reddit_web.py`.
 
 ## TR-028: Reddit without approved credentials is retired
@@ -742,6 +745,9 @@ is not built.
   Signals use Tiingo's adjusted close, and the `-bh` suffix is reserved for
   benchmark tracks. A bad config, stale prices or a chain that no longer
   verifies stops the run and alerts once a day instead of writing.
+  New tracks store `history_from`, the first bar the source offered at
+  registration. It tells a source that cut its history from an asset still
+  in warm-up.
 - **Late and missing data**: a week whose Friday price is missing for every
   ticker waits until a later bar shows that the week is over, so a holiday
   week is recorded after the next Monday's prices. A hash chain alone cannot
@@ -751,7 +757,7 @@ is not built.
   determined editor.
 - **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
   `workflows/brain_db.py`, `paper_sleeves_generator` and `_paper_lines`
-  in `workflows/generators.py`; tests in
+  in `workflows/generators/money.py`; tests in
   `workflows/tests/test_paper_{store,models,rules,fills,sources,replay,service,generator}.py`
   (the one-pass versus bar-by-bar equivalence test covers AC-6.2).
 
@@ -785,6 +791,8 @@ is not built.
   across months. The store lives on the brain connection (`BrainDB.conn`),
   not in a separate file. A `/ledger` line anywhere in a message is handled
   or refused in code: it never reaches the LLM, its history or the logs.
+  A leading metadata block that quotes a marked reply (a Telegram quote)
+  is dropped from user turns too.
 - **Deferred**: paper-trading books (superseded: paper results got their
   own store, TR-023), bank adapters (bank CSV export, Plaid, SimpleFIN or
   Actual), monthly reconciliation, and accounting exports.
@@ -877,7 +885,9 @@ is not built.
   if it fails, and background calls try it first. It used to join every
   chat race, which spent a subscription turn on most races the free tier
   won. A usage-limit 429 opens its breaker at once, so while the limit
-  lasts requests skip it with no wasted attempt.
+  lasts requests skip it with no wasted attempt. The tier stays closed
+  until its reset, at most an hour, or ten minutes when none is named (the
+  bridge names none). `!sub` always tries it.
 
 ## TR-020: Homelab watch is pull-only and reads the scanner's census
 
@@ -942,6 +952,8 @@ is not built.
   Claude reads. The same limits hold.
 - **Negative consequences**: the marker filter only covers string content;
   if OpenClaw ever reformats stored assistant turns, the strip misses them.
+  A quoted reply is dropped from a user turn only when OpenClaw puts it in
+  a leading metadata block.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,
   the `homelab-census` network in `docker-compose.yml`,
   `HOMELAB_REPLY_MARKER` and its proxy test.
@@ -1173,7 +1185,7 @@ is not built.
   a ccxt exchange adapter: balance reads first, a paper engine, then
   approval-gated orders with trade-only keys. Both wait on a funded
   account and about 4 weeks of review history.
-- **Evidence**: `income_review_generator` in `workflows/generators.py`
+- **Evidence**: `income_review_generator` in `workflows/generators/money.py`
   (registered in `GENERATORS`) and `workflows/tests/test_income_review.py`.
 
 ## TR-013: Persona config and approval-gated meta-learning
@@ -1219,7 +1231,7 @@ is not built.
     keeps pointing at the old one (`docker-compose.yml`).
   - `openclaw/identity.md` is a render artifact only and is not mounted;
     the agent reads `IDENTITY.md` from its workspace.
-  - Reflection prompts go through `llm_proxy._llm_call`, per the proxy
+  - Reflection prompts go through `llm._llm_call`, per the proxy
     convention.
 - **Evidence**: `workflows/persona.py`, `persona_learning.py` and
   `persona_api.py`, their tests, the `chief-of-staff` profile, and section
@@ -1286,7 +1298,7 @@ is not built.
 - **Negative consequences**: throughput is bounded by the operator's
   attention. Drafts that are not reviewed go stale.
 - **Evidence**: `content_idea` and `comment_draft` in
-  `workflows/generators.py` only call `create_task`. No code path posts to
+  `workflows/generators/` only call `create_task`. No code path posts to
   Reddit, HN, GitHub or X.
 
 ## TR-010: One server-side research orchestrator, called as a tool
@@ -1342,7 +1354,9 @@ is not built.
   fallback (`apscheduler<4`). A serialising jobstore would try to persist
   the `brain_db` handle and its live sqlite connection, so the `schedules`
   table is the source of truth instead (`workflows/scheduler.py`
-  docstring). Jobs run with `coalesce` and a 300 s misfire grace.
+  docstring). Jobs run with `coalesce` and a 300 s misfire grace. A fire
+  later than that runs once as a catch-up when the schedule has
+  `catch_up: true`, and is recorded as missed otherwise.
 - **Negative consequences**: two uvicorn workers would fire every job
   twice. Scaling out means moving the scheduler to its own process first.
 
@@ -1539,7 +1553,7 @@ is not built.
 ## TR-002: Minimal CRMAdapter interface and templated-SQL only
 
 - **Phase**: specify
-- **Status**: proposed
+- **Status**: accepted
 - **Decision (Y-statement)**: In the context of querying a pluggable CRM by
   natural language, facing both injection risk and the need for relational +
   time-series answers, we decided the LLM **selects a named, parameterized
@@ -1559,7 +1573,7 @@ is not built.
 ## TR-001: Multi-tenant via hybrid declarative profile and connector registry
 
 - **Phase**: brainstorm
-- **Status**: proposed
+- **Status**: accepted
 - **Decision (Y-statement)**: In the context of making ClawRange
   pull-down-and-configure for a different business owner, facing a code-base
   with persona, seeds, and capabilities hardcoded to one tenant, we decided to

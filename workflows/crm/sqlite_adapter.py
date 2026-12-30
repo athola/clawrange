@@ -42,7 +42,7 @@ CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
 CREATE INDEX IF NOT EXISTS idx_activities_ts ON activities(ts);
 """
 
-_LEAD_COLUMNS = (
+LEAD_COLUMNS = (
     "name",
     "email",
     "phone",
@@ -119,7 +119,7 @@ class SQLiteCRM(CRMAdapter):
         written = 0
         for rec in records:
             # A blank value never erases a stored one, or breaks NOT NULL.
-            row = {k: rec[k] for k in _LEAD_COLUMNS if rec.get(k) not in (None, "")}
+            row = {k: rec[k] for k in LEAD_COLUMNS if rec.get(k) not in (None, "")}
             row.setdefault("created_at", now)
             row["updated_at"] = now
             # No status default here: the schema's DEFAULT 'new' covers
@@ -156,18 +156,6 @@ class SQLiteCRM(CRMAdapter):
         ).fetchone()
         return found[0] if found else value
 
-    def add_activity(
-        self, lead_id: int, kind: str, detail: str = "", ts: str | None = None
-    ) -> None:
-        with self._lock:
-            conn = self._rw()
-            conn.execute(
-                "INSERT INTO activities (lead_id, kind, detail, ts) "
-                "VALUES (?, ?, ?, ?)",
-                (lead_id, kind, detail, ts or utcnow_iso()),
-            )
-            conn.commit()
-
     # ─── reads ────────────────────────────────────────────────────
 
     def list(
@@ -180,7 +168,7 @@ class SQLiteCRM(CRMAdapter):
         params: list = []
         if filters:
             clauses = []
-            allowed = _LEAD_COLUMNS if object == "leads" else _ACTIVITY_COLUMNS
+            allowed = LEAD_COLUMNS if object == "leads" else _ACTIVITY_COLUMNS
             for k, v in filters.items():
                 if k not in allowed:
                     raise ValueError(f"unknown filter column '{k}' for {object}")
@@ -243,6 +231,27 @@ def _guard_readonly(sql: str) -> None:
     # No keyword blacklist: substring matching both missed real mutations and
     # rejected harmless string literals. _read_only_authorizer enforces
     # read-only at compile time on the mode=ro connection.
+
+
+def check_template_sql(sql: str, params: dict) -> str:
+    """Compile template SQL without a CRM database; ValueError when it could
+    never run. Returns a warning, or "", for a table or column the bundled
+    schema lacks: the real database may have it.
+    """
+    _guard_readonly(sql)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(_SCHEMA)
+        conn.set_authorizer(_read_only_authorizer)
+        try:
+            conn.execute(f"EXPLAIN {sql}", params)
+        except sqlite3.DatabaseError as exc:
+            if str(exc).startswith(("no such table", "no such column")):
+                return str(exc)
+            raise ValueError(f"template SQL rejected: {exc}") from exc
+        return ""
+    finally:
+        conn.close()
 
 
 _READ_ACTIONS = {

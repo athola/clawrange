@@ -7,12 +7,13 @@ from fastapi.testclient import TestClient
 
 import auth
 import chat_commands
+import llm
 import llm_proxy
 import telegram
 from app import create_app
 from commands import REGISTRY
 from commands import todo as todo_cmd
-from homelab import HOMELAB_REPLY_MARKER, service, sources
+from homelab import HOMELAB_REPLY_MARKER, sources
 from homelab.models import Census, Device, EntityState, Monitor, Observation
 from tenant_profile import Profile
 
@@ -60,8 +61,7 @@ class Recorder:
 @pytest.fixture()
 def rig(brain_db, monkeypatch):
     """An app with a homelab profile, canned observations and a fake Telegram."""
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
-    service.reset_actions()
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     sink = Recorder()
     monkeypatch.setattr(telegram, "notify", sink)
     fetches = []
@@ -77,8 +77,8 @@ def rig(brain_db, monkeypatch):
         llm_calls.append(a)
         raise AssertionError("homelab commands must not call an LLM")
 
-    monkeypatch.setattr(llm_proxy, "_call_provider", no_llm)
-    monkeypatch.setattr(llm_proxy, "_llm_call", no_llm)
+    monkeypatch.setattr(llm, "_call_provider", no_llm)
+    monkeypatch.setattr(llm, "_llm_call", no_llm)
     ha_calls = []
 
     async def fake_ha(cfg, domain, name, entity_id, **kw):
@@ -121,8 +121,7 @@ def rig(brain_db, monkeypatch):
         return rest
 
     r.chat, r.say, r.raw = chat, say, raw
-    yield r
-    service.reset_actions()
+    return r
 
 
 # ─── extraction ─────────────────────────────────────────────────────
@@ -410,8 +409,8 @@ def test_homelab_turns_are_dropped_from_forwarded_history(rig, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -442,8 +441,8 @@ def test_homelab_turns_in_list_content_are_dropped_too(rig, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -928,6 +927,32 @@ def test_partial_failure_names_what_was_added(todo_rig, monkeypatch):
     assert "Added: a." in reply and "Not added: b; c." in reply
 
 
+def test_an_add_with_no_answer_claims_neither_way(todo_rig, monkeypatch):
+    """The item may be on the list: "Not added" would get it added twice."""
+    from errors import UpstreamError
+
+    async def second_times_out(cfg, entity_id, item, **kw):
+        todo_rig.lists[entity_id].append(item)
+        if item == "b":
+            raise UpstreamError("timed out")
+
+    monkeypatch.setattr(sources, "add_todo_item", second_times_out)
+    reply = todo_rig.say("/todo a\nb\nc")
+    assert "Not added" not in reply and "Added" not in reply
+    assert "for: b." in reply and "check before you resend" in reply
+    assert "Sent, not confirmed: a." in reply and "Not sent: c." in reply
+
+
+def test_a_refused_connection_is_a_plain_failure(todo_rig, monkeypatch):
+    from errors import UpstreamError
+
+    async def refused(cfg, entity_id, item, **kw):
+        raise UpstreamError("connection failed")
+
+    monkeypatch.setattr(sources, "add_todo_item", refused)
+    assert "Not added: a." in todo_rig.say("/todo a")
+
+
 def test_one_unreadable_list_does_not_hide_the_other(todo_rig, monkeypatch):
     from errors import UpstreamError
 
@@ -952,8 +977,8 @@ def test_todo_turns_are_dropped_from_forwarded_history(todo_rig, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     messages = [
         {"role": "user", "content": "/todo buy a surprise ring\nbread"},

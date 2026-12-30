@@ -166,7 +166,7 @@ def test_unwritable_soul_path_is_not_announced(app, brain_db, monkeypatch):
 
 
 def test_chat_resume_reports_the_failure(client, brain_db, live, monkeypatch):
-    monkeypatch.setattr("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+    monkeypatch.setattr("auth.PROXY_AUTH_TOKEN", "test-token")
     brain_db.upsert_schedule("s", "S", "gone_kind", "0 9 * * *")
     brain_db.set_schedule_paused("s", True)
     r = client.post(

@@ -12,7 +12,10 @@ from fastapi.responses import JSONResponse
 
 import digest
 import heartbeat
+import llm
 import llm_proxy
+import provider_errors
+import reply_filters
 import research_router
 import telegram
 
@@ -63,10 +66,10 @@ def _plan_messages(proxy, lines):
 
 def _reset_state():
     """Reset all mutable proxy state between tests."""
-    import llm_proxy
+    import llm
 
-    llm_proxy._circuit_state.clear()
-    llm_proxy._notification_last_sent.clear()
+    llm._circuit_state.clear()
+    llm._notification_last_sent.clear()
     digest._digest_state["lines"] = []
     digest._digest_state["last_flush"] = time.time()
 
@@ -98,7 +101,7 @@ async def _openrouter_502(provider, models, body, api_key, deadline=None):
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestProxyAuth:
     """Verify auth is enforced."""
 
@@ -114,8 +117,8 @@ class TestProxyAuth:
         )
         assert r.status_code == 401
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_accepts_valid_token(self, _mock_call, _mock_bg, client):
         _reset_state()
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
@@ -126,15 +129,15 @@ class TestProxyAuth:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestProxyTierFallback:
     """Verify the proxy tries tiers in order and falls back on errors."""
 
     def setup_method(self):
         _reset_state()
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_all_succeed_returns_a_free_tier(self, mock_call, mock_bg, client):
         """With concurrent dispatch, any available free tier can win the race."""
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
@@ -145,8 +148,8 @@ class TestProxyTierFallback:
             assert "Error" not in call.args[1]
             assert "Rate limited" not in call.args[1]
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_openrouter_rate_limited)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_openrouter_rate_limited)
     def test_default_routes_to_claude_sub_skipping_openrouter(
         self, mock_call, mock_bg, client
     ):
@@ -155,20 +158,20 @@ class TestProxyTierFallback:
         assert r.status_code == 200
         assert r.json()["_clawrange_tier"] == "claude-sub"
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     @patch("telegram.notify", new_callable=AsyncMock)
-    @patch("llm_proxy._check_openrouter_balance", new_callable=AsyncMock)
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock)
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_zero_balance_routes_around_openrouter(
         self, mock_call, mock_balance, mock_tg, _mock_bg, client
     ):
         """A zero/negative balance blocks every OpenRouter model (free
         included) with 402s — skip the provider entirely so claude-sub
         carries traffic instead of stalling."""
-        import llm_proxy
+        import llm
 
         mock_balance.return_value = -1.28
-        llm_proxy._notification_last_sent.clear()
+        llm._notification_last_sent.clear()
         try:
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
@@ -176,21 +179,21 @@ class TestProxyTierFallback:
             providers = [c.args[0] for c in mock_call.call_args_list]
             assert "openrouter" not in providers
         finally:
-            llm_proxy._notification_last_sent.clear()
+            llm._notification_last_sent.clear()
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     @patch("telegram.notify", new_callable=AsyncMock)
-    @patch("llm_proxy._check_openrouter_balance", new_callable=AsyncMock)
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock)
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_balance_guard_notify_throttled(
         self, mock_call, mock_balance, mock_tg, _mock_bg, client
     ):
         """The skip notice fires at most once per debounce window, not
         once per skipped tier per request."""
-        import llm_proxy
+        import llm
 
         mock_balance.return_value = -1.28
-        llm_proxy._notification_last_sent.clear()
+        llm._notification_last_sent.clear()
         try:
             for _ in range(2):
                 r = client.post(
@@ -204,10 +207,10 @@ class TestProxyTierFallback:
             ]
             assert len(guard_calls) <= 1
         finally:
-            llm_proxy._notification_last_sent.clear()
+            llm._notification_last_sent.clear()
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_rate_limited)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_rate_limited)
     def test_all_tiers_exhausted_returns_synthetic(self, mock_call, mock_bg, client):
         """When all tiers are rate limited, return a friendly synthetic response."""
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
@@ -218,14 +221,14 @@ class TestProxyTierFallback:
         assert "rate-limited right now" in content
         assert "no tier answered" not in content
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_openrouter_502)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_openrouter_502)
     def test_tier1_500_falls_back(self, mock_call, _mock_bg, client):
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
         assert r.status_code == 200
         assert r.json()["_clawrange_tier"] == "claude-sub"
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_synthetic_response_stripped_from_history(self, _mock_bg, client):
         """Synthetic 'on pause' messages in chat history must be stripped so the LLM
         doesn't parrot them back."""
@@ -243,7 +246,7 @@ class TestProxyTierFallback:
             {"role": "user", "content": "try again"},
         ]
         mock_caller = AsyncMock(return_value=_mock_response(200))
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions",
                 json={"messages": messages},
@@ -257,7 +260,7 @@ class TestProxyTierFallback:
             assert sent_messages[-1]["role"] == "system"
             assert not any(m["role"] == "assistant" for m in sent_messages)
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_hallucinated_tool_calls_stripped_from_history(self, _mock_bg, client):
         """Assistant messages with hallucinated <exec> tags must be stripped."""
         messages = [
@@ -271,7 +274,7 @@ class TestProxyTierFallback:
             {"role": "user", "content": "try again"},
         ]
         mock_caller = AsyncMock(return_value=_mock_response(200))
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions",
                 json={"messages": messages},
@@ -283,8 +286,8 @@ class TestProxyTierFallback:
             assert sent_messages[-1]["role"] == "system"
             assert not any(m["role"] == "assistant" for m in sent_messages)
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider")
+    @patch("llm._background_notify")
+    @patch("llm._call_provider")
     def test_reasoning_content_used_when_content_empty(
         self, mock_call, _mock_bg, client
     ):
@@ -313,8 +316,8 @@ class TestProxyTierFallback:
         assert "greet them" in content
         assert "reasoning_content" not in data["choices"][0]["message"]
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider")
+    @patch("llm._background_notify")
+    @patch("llm._call_provider")
     def test_reasoning_content_used_when_content_null(
         self, mock_call, _mock_bg, client
     ):
@@ -338,13 +341,13 @@ class TestProxyTierFallback:
         content = r.json()["choices"][0]["message"]["content"]
         assert "Analyzing" in content
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_colon_suffixed_tool_call_xml_is_stripped(self, _mock_bg):
         """Free-tier models hallucinate <tool_call:NAME>...</tool_call:NAME>
         when they get OpenAI tool schemas but the upstream doesn't support
         function calling. The closing tag is colon-suffixed too, which the
         original regex missed — so the entire block leaked to the user."""
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         raw = (
             "Let me gather real data before documenting anything.\n\n"
@@ -362,13 +365,13 @@ class TestProxyTierFallback:
         assert "msp-workflows" not in cleaned
         assert "Let me gather real data" in cleaned
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_colon_suffixed_tool_call_preserves_text_between_blocks(self, _mock_bg):
         """The proper fix matches both <tool_call:NAME>...</tool_call:NAME>
         so prose between hallucinated blocks survives. The catch-all
         unclosed-tag fallback alone would nuke everything after the first
         opener — including a second sentence the user actually wants."""
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         raw = (
             "Checking health.\n"
@@ -385,7 +388,7 @@ class TestProxyTierFallback:
         assert "Done" in cleaned
         assert "tool_call" not in cleaned
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_hallucinated_tool_call_response_falls_to_next_tier(self, _mock_bg, client):
         """When a tier returns *only* hallucinated <tool_call:NAME> XML
         (the John-117 ops-task failure mode), sanitization empties the
@@ -421,14 +424,14 @@ class TestProxyTierFallback:
                 return _mock_response(200, hallucinated_body)
             return _mock_response(200, clean_body)
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
             data = r.json()
             assert data["_clawrange_tier"] == "claude-sub"
             assert "Stack is healthy" in data["choices"][0]["message"]["content"]
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_anti_hallucination_injected_even_when_tools_present(
         self, _mock_bg, client
     ):
@@ -450,7 +453,7 @@ class TestProxyTierFallback:
                 }
             ],
         }
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions", json=body_with_tools, headers=AUTH_HEADER
             )
@@ -460,7 +463,7 @@ class TestProxyTierFallback:
             last = sent_messages[-1]["content"].lower()
             assert "tool_call" in last or "xml" in last or "bracket" in last
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_garbled_response_falls_to_next_tier(self, _mock_bg, client):
         """If a tier returns garbled (no-space) text, skip it and try next."""
         garbled_body = {
@@ -484,7 +487,7 @@ class TestProxyTierFallback:
                 return _mock_response(200, garbled_body)
             return _mock_response(200)  # claude-sub returns clean response
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
             assert r.json()["_clawrange_tier"] == "claude-sub"
@@ -494,19 +497,19 @@ class TestProxyTierFallback:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestProxyBodyAllowlist:
     """Verify dangerous body fields are stripped."""
 
     def setup_method(self):
         _reset_state()
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_strips_dangerous_fields_but_keeps_tools(self, _mock_bg, client):
         """Dangerous fields (model override, route) are stripped.
         tools/tool_choice are allowed through for heartbeat tool use."""
         mock_caller = AsyncMock(return_value=_mock_response(200))
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             body = {
                 **CHAT_BODY,
                 "model": "gpt-4o",
@@ -527,14 +530,14 @@ class TestProxyBodyAllowlist:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestProxyCircuitBreaker:
     """Verify circuit breaker behavior — rate limits trip immediately."""
 
     def setup_method(self):
         _reset_state()
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_rate_limit_trips_circuit_immediately(self, _mock_bg, client):
         """A single 429 should trip the circuit — no need for 3 failures.
 
@@ -548,7 +551,7 @@ class TestProxyCircuitBreaker:
                 return _mock_response(429, {"error": "rate limited"})
             return _mock_response(200)
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             # First request: claude-sub 429 trips its circuit; openrouter-free serves
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
@@ -560,7 +563,7 @@ class TestProxyCircuitBreaker:
             assert "_clawrange_tier" in r.json()  # real response, not synthetic
             assert call_count["sub"] == 1  # NOT called again
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_transient_errors_still_need_threshold(self, _mock_bg, client):
         """Non-rate-limit errors should require CIRCUIT_FAILURE_THRESHOLD failures.
 
@@ -574,7 +577,7 @@ class TestProxyCircuitBreaker:
                 return _mock_response(502, {"error": "bad gateway"})
             return _mock_response(200)
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             # First request: claude-sub 502 but openrouter-free succeeds
             client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
 
@@ -597,9 +600,9 @@ class TestBalanceGuard:
         """remaining = total_credits - total_usage, straight from /credits."""
         import asyncio
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._balance_cache.clear()
+        llm._balance_cache.clear()
 
         mock_resp = httpx.Response(
             200,
@@ -613,19 +616,19 @@ class TestBalanceGuard:
         mock_client.__aexit__ = AsyncMock(return_value=False)
 
         try:
-            with patch("llm_proxy.httpx.AsyncClient", return_value=mock_client):
-                result = asyncio.run(llm_proxy._check_openrouter_balance())
+            with patch("llm.httpx.AsyncClient", return_value=mock_client):
+                result = asyncio.run(llm._check_openrouter_balance())
                 assert result == 23.19  # 28.69 - 5.50
                 called_url = mock_client.get.call_args[0][0]
                 assert called_url.endswith("/api/v1/credits")
         finally:
-            llm_proxy._balance_cache.clear()
+            llm._balance_cache.clear()
 
 
 # ─── Tier Command Interception ───────────────────────────────────
 
 
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestTierCommand:
     """Verify /tier command interception returns synthetic response."""
 
@@ -692,7 +695,7 @@ class TestTierCommand:
         assert "Tier Status" not in content
 
 
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestHelpCommand:
     """Verify !help command returns full command reference."""
 
@@ -756,40 +759,40 @@ class TestNotificationDebouncing:
         _reset_state()
 
     def test_first_call_allows_notification(self):
-        from llm_proxy import _should_notify
+        from llm import _should_notify
 
         assert _should_notify("test-tier") is True
 
     def test_immediate_repeat_is_debounced(self):
-        from llm_proxy import _should_notify
+        from llm import _should_notify
 
         _should_notify("test-tier")  # first call — allowed
         assert _should_notify("test-tier") is False  # debounced
 
     def test_different_tiers_are_independent(self):
-        from llm_proxy import _should_notify
+        from llm import _should_notify
 
         _should_notify("tier-a")
         assert _should_notify("tier-b") is True  # different tier, not debounced
 
     def test_debounce_expires(self):
-        import llm_proxy
+        import llm
 
         # Relative to the clock, not 0: time.monotonic() counts from boot,
         # so on a freshly booted CI runner 0 is still inside the window.
-        llm_proxy._notification_last_sent["test-tier"] = (
-            time.monotonic() - llm_proxy._NOTIFICATION_DEBOUNCE_SECONDS - 1
+        llm._notification_last_sent["test-tier"] = (
+            time.monotonic() - llm._NOTIFICATION_DEBOUNCE_SECONDS - 1
         )
-        assert llm_proxy._should_notify("test-tier") is True
+        assert llm._should_notify("test-tier") is True
 
     def test_debounce_expires_on_freshly_booted_host(self, monkeypatch):
-        import llm_proxy
+        import llm
 
-        monkeypatch.setattr(llm_proxy.time, "monotonic", lambda: 50.0)
-        llm_proxy._notification_last_sent["test-tier"] = (
-            50.0 - llm_proxy._NOTIFICATION_DEBOUNCE_SECONDS - 1
+        monkeypatch.setattr(llm.time, "monotonic", lambda: 50.0)
+        llm._notification_last_sent["test-tier"] = (
+            50.0 - llm._NOTIFICATION_DEBOUNCE_SECONDS - 1
         )
-        assert llm_proxy._should_notify("test-tier") is True
+        assert llm._should_notify("test-tier") is True
 
 
 # ─── Auto-Retry ──────────────────────────────────────────────────
@@ -799,7 +802,7 @@ class TestResetSecondsParsing:
     """Verify numeric reset time extraction for auto-retry decisions."""
 
     def test_message_reset_reads_seconds_minutes_and_limits(self):
-        from llm_proxy import _message_reset
+        from provider_errors import _message_reset
 
         assert _message_reset("try again in 30 seconds") == (30, "in 30s")
         assert _message_reset("Rate limit resets in 5 minutes") == (300, "in ~5min")
@@ -809,21 +812,21 @@ class TestResetSecondsParsing:
         assert _message_reset("something went wrong") is None
 
     def test_get_reset_seconds_from_retry_after_header(self):
-        from llm_proxy import _get_reset_seconds
+        from provider_errors import _get_reset_seconds
 
         resp = httpx.Response(429, content=b"{}", headers={"retry-after": "15"})
         assert _get_reset_seconds(resp) == 15
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestAutoRetry:
     """Verify proxy auto-retries when rate limit has a short reset window."""
 
     def setup_method(self):
         _reset_state()
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     @patch("llm_proxy.asyncio.sleep", new_callable=AsyncMock)
     def test_auto_retries_on_short_rate_limit(self, mock_sleep, _mock_bg, client):
         """When ALL free tiers 429 with short reset, proxy waits and retries."""
@@ -839,13 +842,13 @@ class TestAutoRetry:
             # Retry pass: succeed
             return _mock_response(200)
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
             assert "_clawrange_tier" in r.json()  # real response, not synthetic
             mock_sleep.assert_awaited_once_with(5)
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_no_retry_when_reset_too_long(self, _mock_bg, client):
         """When reset time exceeds MAX_AUTO_RETRY_WAIT, return synthetic immediately."""
 
@@ -855,14 +858,14 @@ class TestAutoRetry:
                 {"error": {"message": "exceeded daily free limit"}},
             )
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
             content = r.json()["choices"][0]["message"]["content"]
             assert "rate-limited right now" in content
             assert "no tier answered" not in content
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     @patch("llm_proxy.asyncio.sleep", new_callable=AsyncMock)
     def test_retry_fails_returns_synthetic(self, mock_sleep, _mock_bg, client):
         """If retry also fails, return synthetic response (no infinite loop)."""
@@ -873,7 +876,7 @@ class TestAutoRetry:
                 429, {"error": "rate limited"}, headers={"retry-after": "5"}
             )
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             content = r.json()["choices"][0]["message"]["content"]
             assert "rate-limited right now" in content
@@ -886,14 +889,14 @@ class TestAutoRetry:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestConcurrentDispatch:
     """Verify tiers are raced concurrently and deadline caps total time."""
 
     def setup_method(self):
         _reset_state()
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_slow_tier_loses_to_fast_tier(self, _mock_bg, client):
         """When one tier is slow and another is fast, the fast one wins."""
         import asyncio
@@ -904,12 +907,12 @@ class TestConcurrentDispatch:
                 return _mock_response(200)
             return _mock_response(200)  # claude-sub is fast
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
             assert r.json()["_clawrange_tier"] == "claude-sub"
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_request_deadline_returns_synthetic(self, _mock_bg, client):
         """When all tiers exceed the request deadline, return a timeout response."""
         import asyncio
@@ -923,7 +926,7 @@ class TestConcurrentDispatch:
         try:
             # Set a very short deadline for the test
             __import__("llm_proxy").REQUEST_DEADLINE = 0.5
-            with patch("llm_proxy._call_provider", side_effect=mock_call):
+            with patch("llm._call_provider", side_effect=mock_call):
                 r = client.post(
                     "/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER
                 )
@@ -933,7 +936,7 @@ class TestConcurrentDispatch:
         finally:
             __import__("llm_proxy").REQUEST_DEADLINE = original_deadline
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_one_tier_fails_other_succeeds(self, _mock_bg, client):
         """When one tier errors and another succeeds, the success wins."""
 
@@ -942,7 +945,7 @@ class TestConcurrentDispatch:
                 return _mock_response(502, {"error": "bad gateway"})
             return _mock_response(200)
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
             assert r.json()["_clawrange_tier"] == "claude-sub"
@@ -955,47 +958,47 @@ class TestRateLimitDetection:
     """Verify rate limit detection from status codes and response bodies."""
 
     def test_429_is_rate_limited(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         resp = httpx.Response(429, content=b'{"error": "too many"}')
         assert _is_rate_limited(resp) is True
 
     def test_400_with_rate_limit_message_detected(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         body = json.dumps({"error": {"message": "Rate limit exceeded for free tier"}})
         resp = httpx.Response(400, content=body.encode())
         assert _is_rate_limited(resp) is True
 
     def test_400_without_rate_limit_not_detected(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         body = json.dumps({"error": {"message": "Invalid request format"}})
         resp = httpx.Response(400, content=body.encode())
         assert _is_rate_limited(resp) is False
 
     def test_200_is_not_rate_limited(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         resp = httpx.Response(200, content=b"{}")
         assert _is_rate_limited(resp) is False
 
     def test_get_reset_from_retry_after_seconds(self):
-        from llm_proxy import _get_reset_info
+        from provider_errors import _get_reset_info
 
         resp = httpx.Response(429, content=b"{}", headers={"retry-after": "90"})
         result = _get_reset_info(resp)
         assert result == "in 90s"
 
     def test_get_reset_from_retry_after_minutes(self):
-        from llm_proxy import _get_reset_info
+        from provider_errors import _get_reset_info
 
         resp = httpx.Response(429, content=b"{}", headers={"retry-after": "3600"})
         result = _get_reset_info(resp)
         assert result == "in ~60min"
 
     def test_get_reset_empty_when_no_headers(self):
-        from llm_proxy import _get_reset_info
+        from provider_errors import _get_reset_info
 
         resp = httpx.Response(429, content=b"{}")
         assert _get_reset_info(resp) == ""
@@ -1012,21 +1015,21 @@ class TestNonAnswerDetection:
     """
 
     def test_detects_startup_sequence(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert _is_non_answer(
             "Let me do my full startup sequence first, then research this properly."
         )
 
     def test_detects_startup_properly(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert _is_non_answer(
             "Let me do my startup properly and then give you a thorough answer."
         )
 
     def test_detects_read_files_and_context(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert _is_non_answer(
             "I'll complete my startup sequence first, then address your excellent "
@@ -1035,7 +1038,7 @@ class TestNonAnswerDetection:
         )
 
     def test_detects_catch_up_on_context(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert _is_non_answer(
             "Hey Alex — I see you've been waiting on this. Let me do this right.\n\n"
@@ -1044,19 +1047,39 @@ class TestNonAnswerDetection:
         )
 
     def test_detects_initializing(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert _is_non_answer("I'll initialize first, then give you a thorough answer.")
 
     def test_detects_research_deferral(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert _is_non_answer(
             "I need to research this first, then I'll give you a real answer."
         )
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "First, restart the router, then wait two minutes. Let me know if it "
+            "still drops.",
+            "Preheat the oven to 400F first, then roast for 25 minutes. Prepare "
+            "the sauce while it cooks.",
+            "Yes. First run `make start`, then check the config. Let me know how "
+            "it goes!",
+            "I'll keep that in context. First pick is the N100 box, then the Pi 5.",
+            "Load the config, read the log carefully, then start with the router.",
+        ],
+    )
+    def test_passes_short_instructions(self, text):
+        assert not reply_filters._is_non_answer(text)
+
+    def test_detects_a_promise_with_a_curly_apostrophe(self):
+        text = "I\u2019ll gather the context and research this properly."
+        assert reply_filters._is_non_answer(text)
+
     def test_passes_normal_response(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert not _is_non_answer(
             "We carry Jessup and Titanium brand manufactured homes. "
@@ -1065,33 +1088,33 @@ class TestNonAnswerDetection:
 
     def test_passes_connect_with_team(self):
         """'Let me connect you' is exempted by the customer-action check."""
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert not _is_non_answer(
             "Let me connect you with our finance team to go over the details."
         )
 
     def test_passes_reach_out(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert not _is_non_answer(
             "Let me have someone reach out to you first, then we can go from there."
         )
 
     def test_passes_long_response(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         text = "A" * 301
         assert not _is_non_answer(text)
 
     def test_passes_short_greeting(self):
-        from llm_proxy import _is_non_answer
+        from reply_filters import _is_non_answer
 
         assert not _is_non_answer("Hey there! How can I help you today?")
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm_proxy._background_notify")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
+    @patch("llm._background_notify")
     def test_non_answer_falls_to_next_tier(self, _mock_bg, client):
         """If one tier returns a deferral, the other tier's response wins."""
         _reset_state()
@@ -1117,7 +1140,7 @@ class TestNonAnswerDetection:
                 )
             return _mock_response(200)
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
             assert r.status_code == 200
             assert r.json()["_clawrange_tier"] == "claude-sub"
@@ -1127,7 +1150,7 @@ class TestResponseSanitization:
     """Verify hallucinated tool-call blocks are stripped from responses."""
 
     def test_strips_closed_tool_blocks(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = (
             "Let me try searching.\n"
@@ -1140,7 +1163,7 @@ class TestResponseSanitization:
         assert "Here is what I found." in result
 
     def test_strips_unclosed_tool_blocks(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = (
             "Starting now.\n[[exec]\n[command]\ntimeout 30 curl example.com\n[/command]"
@@ -1151,7 +1174,7 @@ class TestResponseSanitization:
         assert "Starting now." in result
 
     def test_strips_write_blocks_with_content(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = (
             "I'll save this.\n"
@@ -1165,13 +1188,13 @@ class TestResponseSanitization:
         assert "Done saving." in result
 
     def test_preserves_normal_text(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "We carry Jessup and Titanium brand manufactured homes."
         assert _sanitize_response(text) == text
 
     def test_strips_cron_blocks(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Checking cron.\n[[cron\n[action=list]\n[/cron]]\nAll set."
         result = _sanitize_response(text)
@@ -1179,7 +1202,7 @@ class TestResponseSanitization:
         assert "All set." in result
 
     def test_detects_garbled_glm_output(self):
-        from llm_proxy import _is_garbled
+        from reply_filters import _is_garbled
 
         garbled = (
             "Alex,Idon'tseeanyactiveresearchsub-agentsrunningrightnow."
@@ -1188,19 +1211,19 @@ class TestResponseSanitization:
         assert _is_garbled(garbled) is True
 
     def test_normal_text_not_garbled(self):
-        from llm_proxy import _is_garbled
+        from reply_filters import _is_garbled
 
         normal = "Alex, I don't see any active research sub-agents running right now."
         assert _is_garbled(normal) is False
 
     def test_short_text_not_garbled(self):
-        from llm_proxy import _is_garbled
+        from reply_filters import _is_garbled
 
         assert _is_garbled("OK") is False
         assert _is_garbled("NoSpacesHere") is False  # too short to flag
 
     def test_strips_subagents_xml_tags(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = 'Checking.\n<subagents action="list"></subagents>\nDone.'
         result = _sanitize_response(text)
@@ -1209,7 +1232,7 @@ class TestResponseSanitization:
         assert "Done." in result
 
     def test_strips_subagent_bracket_blocks(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Here.\n[[subagents\n[action=list]\n]]\nOK."
         result = _sanitize_response(text)
@@ -1217,7 +1240,7 @@ class TestResponseSanitization:
         assert "OK." in result
 
     def test_strips_malformed_exec_tag(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = 'Let me research that.\n<exec command="ls /app/docs/</exec>"'
         result = _sanitize_response(text)
@@ -1225,7 +1248,7 @@ class TestResponseSanitization:
         assert "Let me research that." in result
 
     def test_strips_unclosed_xml_exec_tag(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = 'Here.\n<exec command="cat /etc/passwd">\noutput line'
         result = _sanitize_response(text)
@@ -1233,7 +1256,7 @@ class TestResponseSanitization:
         assert "Here." in result
 
     def test_collapses_excessive_newlines(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Before.\n\n\n\n\nAfter."
         result = _sanitize_response(text)
@@ -1241,7 +1264,7 @@ class TestResponseSanitization:
         assert "Before.\n\nAfter." == result
 
     def test_strips_session_status_tags(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Hello.<session_status></session_status> How are you?"
         result = _sanitize_response(text)
@@ -1250,7 +1273,7 @@ class TestResponseSanitization:
         assert "How are you?" in result
 
     def test_strips_session_status_with_content(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Hi.<session_status>idle</session_status> What can I help with?"
         result = _sanitize_response(text)
@@ -1259,7 +1282,7 @@ class TestResponseSanitization:
         assert "Hi." in result
 
     def test_strips_thinking_tags(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Sure.<thinking>I should check the CRM.</thinking> Let me look that up."
         result = _sanitize_response(text)
@@ -1427,7 +1450,7 @@ class TestIrrelevantCitationFiltering:
     clean."""
 
     def test_drops_halopedia_citations(self):
-        from llm_proxy import _extract_openrouter_citations
+        from llm import _extract_openrouter_citations
 
         annotations = [
             {
@@ -1454,7 +1477,7 @@ class TestIrrelevantCitationFiltering:
         assert "claude-code" in out
 
     def test_drops_wikipedia_character_pages(self):
-        from llm_proxy import _extract_openrouter_citations
+        from llm import _extract_openrouter_citations
 
         annotations = [
             {
@@ -1470,7 +1493,7 @@ class TestIrrelevantCitationFiltering:
         assert out == ""
 
     def test_keeps_legitimate_results(self):
-        from llm_proxy import _extract_openrouter_citations
+        from llm import _extract_openrouter_citations
 
         annotations = [
             {
@@ -1577,15 +1600,15 @@ class TestWrapJsonAsSse:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestStreamingReturnsSSE:
     """Verify that stream=true requests return SSE via non-streaming + re-wrap."""
 
     def setup_method(self):
         _reset_state()
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_stream_request_returns_sse(self, _mock_call, _mock_bg, client):
         """A stream=true request should return text/event-stream with valid SSE."""
         r = client.post(
@@ -1597,8 +1620,8 @@ class TestStreamingReturnsSSE:
         assert r.headers["content-type"].startswith("text/event-stream")
         assert "data: [DONE]" in r.text
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_non_stream_request_returns_json(self, _mock_call, _mock_bg, client):
         """A stream=false request should return regular JSON."""
         r = client.post(
@@ -1610,7 +1633,7 @@ class TestStreamingReturnsSSE:
         assert r.headers["content-type"].startswith("application/json")
         assert "choices" in r.json()
 
-    @patch("llm_proxy._background_notify")
+    @patch("llm._background_notify")
     def test_stream_sanitizes_garbled_and_tool_tags(self, _mock_bg, client):
         """Streaming requests get full sanitization (garbled + tool tag removal)."""
         garbled_tool_body = {
@@ -1633,7 +1656,7 @@ class TestStreamingReturnsSSE:
                 return _mock_response(200, garbled_tool_body)
             return _mock_response(200)  # claude-sub returns clean
 
-        with patch("llm_proxy._call_provider", side_effect=mock_call):
+        with patch("llm._call_provider", side_effect=mock_call):
             r = client.post(
                 "/v1/chat/completions",
                 json={**CHAT_BODY, "stream": True},
@@ -1675,64 +1698,64 @@ class TestCircuitBreakerState:
         _reset_state()
 
     def test_record_failure_increments(self):
-        import llm_proxy
+        import llm
 
-        llm_proxy._record_failure("test-tier")
-        assert llm_proxy._circuit_state["test-tier"]["failures"] == 1
-        llm_proxy._record_failure("test-tier")
-        assert llm_proxy._circuit_state["test-tier"]["failures"] == 2
+        llm._record_failure("test-tier")
+        assert llm._circuit_state["test-tier"]["failures"] == 1
+        llm._record_failure("test-tier")
+        assert llm._circuit_state["test-tier"]["failures"] == 2
 
     def test_record_success_clears_state(self):
-        import llm_proxy
+        import llm
 
-        llm_proxy._record_failure("test-tier")
-        llm_proxy._record_failure("test-tier")
-        assert "test-tier" in llm_proxy._circuit_state
-        llm_proxy._record_success("test-tier")
-        assert "test-tier" not in llm_proxy._circuit_state
+        llm._record_failure("test-tier")
+        llm._record_failure("test-tier")
+        assert "test-tier" in llm._circuit_state
+        llm._record_success("test-tier")
+        assert "test-tier" not in llm._circuit_state
 
     def test_record_success_on_clean_tier_is_noop(self):
-        import llm_proxy
+        import llm
 
-        llm_proxy._record_success("nonexistent")
-        assert "nonexistent" not in llm_proxy._circuit_state
+        llm._record_success("nonexistent")
+        assert "nonexistent" not in llm._circuit_state
 
     def test_record_rate_limit_trips_immediately(self):
-        import llm_proxy
+        import llm
 
-        llm_proxy._record_rate_limit("test-tier")
-        assert llm_proxy._circuit_open("test-tier") is True
+        llm._record_rate_limit("test-tier")
+        assert llm._circuit_open("test-tier") is True
 
     def test_circuit_closed_below_threshold(self):
-        import llm_proxy
+        import llm
 
-        llm_proxy._record_failure("test-tier")
-        llm_proxy._record_failure("test-tier")
-        assert llm_proxy._circuit_open("test-tier") is False
+        llm._record_failure("test-tier")
+        llm._record_failure("test-tier")
+        assert llm._circuit_open("test-tier") is False
 
     def test_circuit_opens_at_threshold(self):
-        import llm_proxy
+        import llm
 
-        for _ in range(llm_proxy.CIRCUIT_FAILURE_THRESHOLD):
-            llm_proxy._record_failure("test-tier")
-        assert llm_proxy._circuit_open("test-tier") is True
+        for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+            llm._record_failure("test-tier")
+        assert llm._circuit_open("test-tier") is True
 
     def test_circuit_resets_after_cooldown(self):
         import time
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._record_rate_limit("test-tier")
-        assert llm_proxy._circuit_open("test-tier") is True
+        llm._record_rate_limit("test-tier")
+        assert llm._circuit_open("test-tier") is True
         # Fake the last_failure to be in the past
-        llm_proxy._circuit_state["test-tier"]["last_failure"] = (
-            time.monotonic() - llm_proxy.CIRCUIT_COOLDOWN_SECONDS - 1
+        llm._circuit_state["test-tier"]["last_failure"] = (
+            time.monotonic() - llm.CIRCUIT_COOLDOWN_SECONDS - 1
         )
         # Half-open: one probe is allowed, state is kept until it succeeds.
-        assert llm_proxy._circuit_open("test-tier") is False
-        assert "test-tier" in llm_proxy._circuit_state
-        llm_proxy._record_success("test-tier")
-        assert "test-tier" not in llm_proxy._circuit_state
+        assert llm._circuit_open("test-tier") is False
+        assert "test-tier" in llm._circuit_state
+        llm._record_success("test-tier")
+        assert "test-tier" not in llm._circuit_state
 
 
 # ─── Tier Hint Detection ─────────────────────────────────────────
@@ -2005,12 +2028,12 @@ class TestCallProvider:
     def test_posts_to_correct_url(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
         mock_client = self._make_mock_client()
-        with patch("llm_proxy.httpx.AsyncClient", return_value=mock_client):
+        with patch("llm.httpx.AsyncClient", return_value=mock_client):
             asyncio.run(
-                llm_proxy._call_provider(
+                llm._call_provider(
                     "openrouter", ["model-a"], {"messages": []}, "key-123"
                 )
             )
@@ -2021,12 +2044,12 @@ class TestCallProvider:
     def test_openrouter_multi_model_adds_models_field(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
         mock_client = self._make_mock_client()
-        with patch("llm_proxy.httpx.AsyncClient", return_value=mock_client):
+        with patch("llm.httpx.AsyncClient", return_value=mock_client):
             asyncio.run(
-                llm_proxy._call_provider(
+                llm._call_provider(
                     "openrouter", ["model-a", "model-b"], {"messages": []}, "key-123"
                 )
             )
@@ -2037,12 +2060,12 @@ class TestCallProvider:
     def test_claude_sub_single_model_no_models_field(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
         mock_client = self._make_mock_client()
-        with patch("llm_proxy.httpx.AsyncClient", return_value=mock_client):
+        with patch("llm.httpx.AsyncClient", return_value=mock_client):
             asyncio.run(
-                llm_proxy._call_provider(
+                llm._call_provider(
                     "claude-sub", ["sonnet"], {"messages": []}, "key-456"
                 )
             )
@@ -2053,12 +2076,12 @@ class TestCallProvider:
     def test_auth_header_set(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
         mock_client = self._make_mock_client()
-        with patch("llm_proxy.httpx.AsyncClient", return_value=mock_client):
+        with patch("llm.httpx.AsyncClient", return_value=mock_client):
             asyncio.run(
-                llm_proxy._call_provider(
+                llm._call_provider(
                     "openrouter", ["m"], {"messages": []}, "my-secret-key"
                 )
             )
@@ -2073,7 +2096,7 @@ class TestSanitizationCombos:
     """Test _sanitize_response with multiple hallucination types in one string."""
 
     def test_tool_block_plus_xml_tag(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = (
             "Here's my answer.\n"
@@ -2088,7 +2111,7 @@ class TestSanitizationCombos:
         assert "Hope that helps!" in result
 
     def test_thinking_plus_session_status(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = (
             "<thinking>I need to analyze this carefully.</thinking>\n"
@@ -2101,7 +2124,7 @@ class TestSanitizationCombos:
         assert "The answer is 42." in result
 
     def test_unclosed_block_at_end(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Let me check.\n[[write]]file.txt\nsome content"
         result = _sanitize_response(text)
@@ -2111,7 +2134,7 @@ class TestSanitizationCombos:
     def test_self_closing_xml_tag_strips_to_end(self):
         """Unclosed tag regex is greedy — strips from <exec to end of string.
         This is intentional: anything after a hallucinated tag is suspect."""
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = 'I found the file. <exec command="cat /etc/hosts"/> Done.'
         result = _sanitize_response(text)
@@ -2119,7 +2142,7 @@ class TestSanitizationCombos:
         assert "I found the file." in result
 
     def test_excessive_newlines_collapsed(self):
-        from llm_proxy import _sanitize_response
+        from reply_filters import _sanitize_response
 
         text = "Before.\n\n\n\n\n\nAfter."
         result = _sanitize_response(text)
@@ -2142,18 +2165,18 @@ class TestBalanceCache:
         import asyncio
         import time
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._balance_cache.clear()
+        llm._balance_cache.clear()
         # Pre-populate cache
-        llm_proxy._balance_cache["remaining"] = 15.0
-        llm_proxy._balance_cache["checked_at"] = time.monotonic()
+        llm._balance_cache["remaining"] = 15.0
+        llm._balance_cache["checked_at"] = time.monotonic()
 
         try:
-            result = asyncio.run(llm_proxy._check_openrouter_balance())
+            result = asyncio.run(llm._check_openrouter_balance())
             assert result == 15.0  # Returned cached, no HTTP call needed
         finally:
-            llm_proxy._balance_cache.clear()
+            llm._balance_cache.clear()
 
     @patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"})
     def test_refetches_after_interval(self):
@@ -2161,13 +2184,13 @@ class TestBalanceCache:
         import asyncio
         import time
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._balance_cache.clear()
+        llm._balance_cache.clear()
         # Set cache as expired
-        llm_proxy._balance_cache["remaining"] = 15.0
-        llm_proxy._balance_cache["checked_at"] = (
-            time.monotonic() - llm_proxy._BALANCE_CHECK_INTERVAL - 1
+        llm._balance_cache["remaining"] = 15.0
+        llm._balance_cache["checked_at"] = (
+            time.monotonic() - llm._BALANCE_CHECK_INTERVAL - 1
         )
 
         mock_resp = httpx.Response(
@@ -2182,26 +2205,26 @@ class TestBalanceCache:
         mock_client.__aexit__ = AsyncMock(return_value=False)
 
         try:
-            with patch("llm_proxy.httpx.AsyncClient", return_value=mock_client):
-                result = asyncio.run(llm_proxy._check_openrouter_balance())
+            with patch("llm.httpx.AsyncClient", return_value=mock_client):
+                result = asyncio.run(llm._check_openrouter_balance())
             assert result == 12.0  # 20.0 - 8.0
             mock_client.get.assert_called_once()
         finally:
-            llm_proxy._balance_cache.clear()
+            llm._balance_cache.clear()
 
     def test_returns_none_when_api_key_missing(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._balance_cache.clear()
+        llm._balance_cache.clear()
 
         try:
             with patch.dict("os.environ", {"OPENROUTER_API_KEY": ""}):
-                result = asyncio.run(llm_proxy._check_openrouter_balance())
+                result = asyncio.run(llm._check_openrouter_balance())
             assert result is None
         finally:
-            llm_proxy._balance_cache.clear()
+            llm._balance_cache.clear()
 
     @patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"})
     def test_returns_stale_cache_on_http_error(self):
@@ -2209,13 +2232,13 @@ class TestBalanceCache:
         import asyncio
         import time
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._balance_cache.clear()
+        llm._balance_cache.clear()
         # Stale cache
-        llm_proxy._balance_cache["remaining"] = 10.0
-        llm_proxy._balance_cache["checked_at"] = (
-            time.monotonic() - llm_proxy._BALANCE_CHECK_INTERVAL - 1
+        llm._balance_cache["remaining"] = 10.0
+        llm._balance_cache["checked_at"] = (
+            time.monotonic() - llm._BALANCE_CHECK_INTERVAL - 1
         )
 
         mock_client = AsyncMock()
@@ -2224,11 +2247,11 @@ class TestBalanceCache:
         mock_client.__aexit__ = AsyncMock(return_value=False)
 
         try:
-            with patch("llm_proxy.httpx.AsyncClient", return_value=mock_client):
-                result = asyncio.run(llm_proxy._check_openrouter_balance())
+            with patch("llm.httpx.AsyncClient", return_value=mock_client):
+                result = asyncio.run(llm._check_openrouter_balance())
             assert result == 10.0  # Stale cache returned
         finally:
-            llm_proxy._balance_cache.clear()
+            llm._balance_cache.clear()
 
 
 # ─── Notification Debouncing ─────────────────────────────────────
@@ -2243,35 +2266,35 @@ class TestShouldNotify:
         _reset_state()
 
     def test_first_call_returns_true(self):
-        import llm_proxy
+        import llm
 
-        assert llm_proxy._should_notify("test-tier") is True
+        assert llm._should_notify("test-tier") is True
 
     def test_second_call_within_interval_returns_false(self):
-        import llm_proxy
+        import llm
 
-        llm_proxy._should_notify("test-tier")
-        assert llm_proxy._should_notify("test-tier") is False
+        llm._should_notify("test-tier")
+        assert llm._should_notify("test-tier") is False
 
     def test_different_tiers_are_independent(self):
-        import llm_proxy
+        import llm
 
-        assert llm_proxy._should_notify("tier-a") is True
-        assert llm_proxy._should_notify("tier-b") is True
+        assert llm._should_notify("tier-a") is True
+        assert llm._should_notify("tier-b") is True
         # tier-a still suppressed
-        assert llm_proxy._should_notify("tier-a") is False
+        assert llm._should_notify("tier-a") is False
 
     def test_allows_after_debounce_expires(self):
         import time
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._should_notify("test-tier")
+        llm._should_notify("test-tier")
         # Fake the timestamp to be in the past
-        llm_proxy._notification_last_sent["test-tier"] = (
-            time.monotonic() - llm_proxy._NOTIFICATION_DEBOUNCE_SECONDS - 1
+        llm._notification_last_sent["test-tier"] = (
+            time.monotonic() - llm._NOTIFICATION_DEBOUNCE_SECONDS - 1
         )
-        assert llm_proxy._should_notify("test-tier") is True
+        assert llm._should_notify("test-tier") is True
 
 
 # ─── Rate Limit Detail Extraction ────────────────────────────────
@@ -2283,7 +2306,7 @@ class TestGetRateLimitDetail:
     THEN it should extract provider name and error context."""
 
     def test_extracts_provider_and_raw(self):
-        from llm_proxy import _get_rate_limit_detail
+        from provider_errors import _get_rate_limit_detail
 
         resp = httpx.Response(
             429,
@@ -2304,7 +2327,7 @@ class TestGetRateLimitDetail:
         assert "Too many requests" in detail
 
     def test_provider_only(self):
-        from llm_proxy import _get_rate_limit_detail
+        from provider_errors import _get_rate_limit_detail
 
         resp = httpx.Response(
             429,
@@ -2321,7 +2344,7 @@ class TestGetRateLimitDetail:
         assert "Anthropic" in detail
 
     def test_raw_only(self):
-        from llm_proxy import _get_rate_limit_detail
+        from provider_errors import _get_rate_limit_detail
 
         resp = httpx.Response(
             429,
@@ -2338,7 +2361,7 @@ class TestGetRateLimitDetail:
         assert "quota exceeded" in detail
 
     def test_no_metadata_returns_empty(self):
-        from llm_proxy import _get_rate_limit_detail
+        from provider_errors import _get_rate_limit_detail
 
         resp = httpx.Response(
             429, content=json.dumps({"error": {"message": "nope"}}).encode()
@@ -2346,7 +2369,7 @@ class TestGetRateLimitDetail:
         assert _get_rate_limit_detail(resp) == ""
 
     def test_malformed_json_returns_empty(self):
-        from llm_proxy import _get_rate_limit_detail
+        from provider_errors import _get_rate_limit_detail
 
         resp = httpx.Response(429, content=b"not json")
         assert _get_rate_limit_detail(resp) == ""
@@ -2361,19 +2384,19 @@ class TestGetResetSeconds:
     THEN it should return seconds until reset."""
 
     def test_retry_after_header(self):
-        from llm_proxy import _get_reset_seconds
+        from provider_errors import _get_reset_seconds
 
         resp = httpx.Response(429, headers={"retry-after": "45"}, content=b"")
         assert _get_reset_seconds(resp) == 45
 
     def test_retry_after_minimum_one(self):
-        from llm_proxy import _get_reset_seconds
+        from provider_errors import _get_reset_seconds
 
         resp = httpx.Response(429, headers={"retry-after": "0"}, content=b"")
         assert _get_reset_seconds(resp) == 1
 
     def test_body_retry_after_in_metadata(self):
-        from llm_proxy import _get_reset_seconds
+        from provider_errors import _get_reset_seconds
 
         resp = httpx.Response(
             429,
@@ -2389,7 +2412,7 @@ class TestGetResetSeconds:
         assert _get_reset_seconds(resp) == 30
 
     def test_message_with_seconds(self):
-        from llm_proxy import _get_reset_seconds
+        from provider_errors import _get_reset_seconds
 
         resp = httpx.Response(
             429,
@@ -2400,7 +2423,7 @@ class TestGetResetSeconds:
         assert _get_reset_seconds(resp) == 20
 
     def test_message_with_minutes(self):
-        from llm_proxy import _get_reset_seconds
+        from provider_errors import _get_reset_seconds
 
         resp = httpx.Response(
             429,
@@ -2411,7 +2434,7 @@ class TestGetResetSeconds:
         assert _get_reset_seconds(resp) == 300
 
     def test_returns_none_when_no_info(self):
-        from llm_proxy import _get_reset_seconds
+        from provider_errors import _get_reset_seconds
 
         resp = httpx.Response(429, content=b"{}")
         assert _get_reset_seconds(resp) is None
@@ -2427,45 +2450,45 @@ class TestNotifyTierChange:
 
     def setup_method(self):
         _reset_state()
-        import llm_proxy
+        import llm
 
-        llm_proxy._last_tier_used = None
+        llm._last_tier_used = None
 
     def test_sets_initial_tier(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
-        asyncio.run(llm_proxy._notify_tier_change("openrouter-free"))
-        assert llm_proxy._last_tier_used == "openrouter-free"
+        asyncio.run(llm._notify_tier_change("openrouter-free"))
+        assert llm._last_tier_used == "openrouter-free"
 
     def test_updates_on_change(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._last_tier_used = "openrouter-free"
-        asyncio.run(llm_proxy._notify_tier_change("claude-sub"))
-        assert llm_proxy._last_tier_used == "claude-sub"
+        llm._last_tier_used = "openrouter-free"
+        asyncio.run(llm._notify_tier_change("claude-sub"))
+        assert llm._last_tier_used == "claude-sub"
 
     def test_same_tier_no_notification(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._last_tier_used = "claude-sub"
-        with patch.object(llm_proxy, "_background_notify") as mock_bg:
-            asyncio.run(llm_proxy._notify_tier_change("claude-sub"))
+        llm._last_tier_used = "claude-sub"
+        with patch.object(llm, "_background_notify") as mock_bg:
+            asyncio.run(llm._notify_tier_change("claude-sub"))
         mock_bg.assert_not_called()
 
     def test_different_tier_triggers_notification(self):
         import asyncio
 
-        import llm_proxy
+        import llm
 
-        llm_proxy._last_tier_used = "openrouter-free"
-        with patch.object(llm_proxy, "_background_notify") as mock_bg:
-            asyncio.run(llm_proxy._notify_tier_change("claude-sub"))
+        llm._last_tier_used = "openrouter-free"
+        with patch.object(llm, "_background_notify") as mock_bg:
+            asyncio.run(llm._notify_tier_change("claude-sub"))
         mock_bg.assert_called_once()
         assert "openrouter-free" in mock_bg.call_args.args[1]
         assert "claude-sub" in mock_bg.call_args.args[1]
@@ -2480,7 +2503,7 @@ class TestIsRateLimitedBodyParsing:
     THEN it should detect rate limiting from error message text."""
 
     def test_400_with_rate_limit_keyword_in_error_dict(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         resp = httpx.Response(
             400,
@@ -2495,7 +2518,7 @@ class TestIsRateLimitedBodyParsing:
         assert _is_rate_limited(resp) is True
 
     def test_403_with_too_many_requests(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         resp = httpx.Response(
             403,
@@ -2506,7 +2529,7 @@ class TestIsRateLimitedBodyParsing:
         assert _is_rate_limited(resp) is True
 
     def test_400_with_string_error_field(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         resp = httpx.Response(
             400,
@@ -2515,7 +2538,7 @@ class TestIsRateLimitedBodyParsing:
         assert _is_rate_limited(resp) is True
 
     def test_400_without_keywords_not_rate_limited(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         resp = httpx.Response(
             400,
@@ -2524,7 +2547,7 @@ class TestIsRateLimitedBodyParsing:
         assert _is_rate_limited(resp) is False
 
     def test_500_never_treated_as_rate_limit(self):
-        from llm_proxy import _is_rate_limited
+        from provider_errors import _is_rate_limited
 
         resp = httpx.Response(
             500,
@@ -2539,7 +2562,7 @@ class TestIsRateLimitedBodyParsing:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestResearchRouter:
     """Research-shaped tasks route to the web-capable orchestrator
     instead of the tool-less chat LLM."""
@@ -2722,7 +2745,7 @@ class TestResearchRouter:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestHeartbeatInterceptor:
     """Verify heartbeat messages are handled in Python, not forwarded to LLM."""
 
@@ -2753,7 +2776,7 @@ class TestHeartbeatInterceptor:
         heartbeat._proactive_state["llm_thinking"] = _time.monotonic()
 
         mock_caller = AsyncMock(return_value=_mock_response(200))
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -2780,7 +2803,7 @@ class TestHeartbeatInterceptor:
             ]
         }
         mock_caller = AsyncMock(return_value=_mock_response(200))
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post("/v1/chat/completions", json=body, headers=AUTH_HEADER)
         assert r.status_code == 200
         mock_caller.assert_not_called()
@@ -2822,7 +2845,7 @@ class TestHeartbeatInterceptor:
             },
         )
         mock_caller = AsyncMock(return_value=mock_resp)
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -2843,9 +2866,7 @@ class TestHeartbeatInterceptor:
         # An hour later the digest delivers the buffered completion: the
         # item goes straight to Telegram and the relayed response is the
         # closing summary.
-        digest._digest_state["last_flush"] = (
-            _time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         r = client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -2886,7 +2907,7 @@ class TestHeartbeatInterceptor:
             {"choices": [{"message": {"role": "assistant", "content": long_result}}]},
         )
         mock_caller = AsyncMock(return_value=mock_resp)
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -2894,9 +2915,7 @@ class TestHeartbeatInterceptor:
             )
             assert r.status_code == 200
 
-        digest._digest_state["last_flush"] = (
-            _time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -2908,7 +2927,7 @@ class TestHeartbeatInterceptor:
         assert all(len(text) <= telegram.MAX_CHARS for text in sent)
 
     @patch("heartbeat._llm_suggest_task", new_callable=AsyncMock, return_value=None)
-    @patch("llm_proxy._check_openrouter_balance", new_callable=AsyncMock)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock)
     def test_low_balance_alert_not_recreated_after_completion(
         self, mock_balance, _mock_suggest, brain_db, client
     ):
@@ -2945,8 +2964,8 @@ class TestHeartbeatInterceptor:
         )
         assert alerts[0]["id"] == existing["id"]
 
-    @patch("llm_proxy._call_provider", new_callable=AsyncMock)
-    @patch("llm_proxy._check_openrouter_balance", new_callable=AsyncMock)
+    @patch("llm._call_provider", new_callable=AsyncMock)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock)
     def test_status_alert_closes_with_live_facts_not_llm(
         self, mock_balance, mock_caller, brain_db, client
     ):
@@ -2976,8 +2995,8 @@ class TestHeartbeatInterceptor:
         assert "openrouter active" in done["result"]
         assert "-1.33" not in done["result"]
 
-    @patch("llm_proxy._call_provider", new_callable=AsyncMock)
-    @patch("llm_proxy._check_openrouter_balance", new_callable=AsyncMock)
+    @patch("llm._call_provider", new_callable=AsyncMock)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock)
     def test_tier_recovery_alert_closes_with_live_state(
         self, mock_balance, mock_caller, brain_db, client
     ):
@@ -3027,7 +3046,7 @@ class TestHeartbeatInterceptor:
     @patch("telegram.notify", new_callable=AsyncMock, return_value=True)
     def test_heartbeat_stale_task_detection(self, mock_notify, brain_db, client):
         """Heartbeat processes stale pending tasks and creates nudge tasks."""
-        import llm_proxy
+        import llm
 
         # Ensure stale_tasks check is ready to fire
         heartbeat._proactive_state.pop("stale_tasks", None)
@@ -3046,9 +3065,7 @@ class TestHeartbeatInterceptor:
         brain_db._conn.commit()
 
         # The LLM must answer: an unreachable LLM re-queues the task (G5).
-        with patch.object(
-            llm_proxy, "_llm_call", AsyncMock(return_value="Reviewed it.")
-        ):
+        with patch.object(llm, "_llm_call", AsyncMock(return_value="Reviewed it.")):
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -3062,9 +3079,7 @@ class TestHeartbeatInterceptor:
         assert statuses[old_task["id"]] == "completed"
 
         # ...and the completion surfaces in the next hourly digest
-        digest._digest_state["last_flush"] = (
-            time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
         r = client.post(
             "/v1/chat/completions",
             json=self._heartbeat_body(),
@@ -3105,7 +3120,7 @@ class TestHeartbeatInterceptor:
             },
         )
         mock_caller = AsyncMock(return_value=mock_resp)
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -3115,9 +3130,7 @@ class TestHeartbeatInterceptor:
             assert content == "NO_REPLY"  # created tasks buffer into the digest
 
             # Once the digest hour elapses the suggestion is delivered
-            digest._digest_state["last_flush"] = (
-                time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-            )
+            digest._digest_state["last_flush"] = 0.0
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -3217,7 +3230,7 @@ class TestHeartbeatInterceptor:
         heartbeat._proactive_state["stale_tasks"] = __import__("time").monotonic()
 
         mock_caller = AsyncMock(side_effect=Exception("network error"))
-        with patch("llm_proxy._call_provider", mock_caller):
+        with patch("llm._call_provider", mock_caller):
             r = client.post(
                 "/v1/chat/completions",
                 json=self._heartbeat_body(),
@@ -3242,7 +3255,7 @@ class TestHeartbeatInterceptor:
         import asyncio
         import time as _time
 
-        import llm_proxy
+        import llm
 
         async def _hang(provider, models, body, api_key, deadline=None):
             # Far slower than the (shrunk) deadline: a hung provider. One tier
@@ -3251,15 +3264,15 @@ class TestHeartbeatInterceptor:
             await asyncio.sleep(5)
             return _mock_response(200)
 
-        original = llm_proxy.LLM_CALL_DEADLINE
-        llm_proxy.LLM_CALL_DEADLINE = 0.3
+        original = llm.LLM_CALL_DEADLINE
+        llm.LLM_CALL_DEADLINE = 0.3
         try:
-            with patch("llm_proxy._call_provider", _hang):
+            with patch("llm._call_provider", _hang):
                 start = _time.monotonic()
-                result = asyncio.run(llm_proxy._llm_call("ping", max_tokens=10))
+                result = asyncio.run(llm._llm_call("ping", max_tokens=10))
                 elapsed = _time.monotonic() - start
         finally:
-            llm_proxy.LLM_CALL_DEADLINE = original
+            llm.LLM_CALL_DEADLINE = original
 
         # Deadline hit -> no usable text, treated as a graceful miss upstream.
         assert result is None
@@ -3390,13 +3403,13 @@ class TestNonWebSearchTierIteration:
     """Non-search calls iterate CONFIG['tiers'] in order, first wins."""
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy._call_provider", new_callable=AsyncMock)
-    @patch("llm_proxy._circuit_open", return_value=False)
+    @patch("llm._call_provider", new_callable=AsyncMock)
+    @patch("llm._circuit_open", return_value=False)
     def test_non_web_search_uses_all_tiers(self, _cb, mock_call):
         """When web_search=False, all tiers are available (first wins)."""
         import asyncio
 
-        from llm_proxy import _llm_call
+        from llm import _llm_call
 
         mock_call.return_value = httpx.Response(
             200,
@@ -3415,7 +3428,7 @@ class TestOpenRouterCitationExtraction:
     """Extract url_citation annotations from OpenRouter :online responses."""
 
     def test_extracts_url_citations(self):
-        from llm_proxy import _extract_openrouter_citations
+        from llm import _extract_openrouter_citations
 
         annotations = [
             {
@@ -3445,26 +3458,26 @@ class TestOpenRouterCitationExtraction:
         assert "2." in result
 
     def test_empty_returns_empty(self):
-        from llm_proxy import _extract_openrouter_citations
+        from llm import _extract_openrouter_citations
 
         assert _extract_openrouter_citations([]) == ""
 
     def test_non_url_citation_ignored(self):
-        from llm_proxy import _extract_openrouter_citations
+        from llm import _extract_openrouter_citations
 
         annotations = [{"type": "function_call"}]
         assert _extract_openrouter_citations(annotations) == ""
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy._call_provider", new_callable=AsyncMock)
-    @patch("llm_proxy._circuit_open", return_value=False)
+    @patch("llm._call_provider", new_callable=AsyncMock)
+    @patch("llm._circuit_open", return_value=False)
     # Search is paid: it needs a known balance above the floor (#23).
-    @patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=50.0))
+    @patch("llm._check_openrouter_balance", AsyncMock(return_value=50.0))
     def test_openrouter_citations_appended_to_content(self, _cb, mock_call):
         """OpenRouter response with content + annotations merges them."""
         import asyncio
 
-        from llm_proxy import _llm_call
+        from llm import _llm_call
 
         mock_call.return_value = httpx.Response(
             200,
@@ -3568,7 +3581,7 @@ class TestLlmWorkTaskRouting:
         """
         import asyncio
 
-        import llm_proxy
+        import llm
 
         captured = {}
 
@@ -3582,7 +3595,7 @@ class TestLlmWorkTaskRouting:
             return f"PROMPT[{web_search}]: {desc}"
 
         with (
-            patch.object(llm_proxy, "_llm_call", side_effect=fake_call),
+            patch.object(llm, "_llm_call", side_effect=fake_call),
             patch.object(heartbeat, "_build_work_prompt", side_effect=fake_prompt),
         ):
             result = asyncio.run(
@@ -3602,7 +3615,7 @@ class TestLlmWorkTaskRouting:
         """
         import asyncio
 
-        import llm_proxy
+        import llm
 
         captured = {}
 
@@ -3615,7 +3628,7 @@ class TestLlmWorkTaskRouting:
             return f"PROMPT[{web_search}]: {desc}"
 
         with (
-            patch.object(llm_proxy, "_llm_call", side_effect=fake_call),
+            patch.object(llm, "_llm_call", side_effect=fake_call),
             patch.object(heartbeat, "_build_work_prompt", side_effect=fake_prompt),
         ):
             result = asyncio.run(
@@ -3637,7 +3650,7 @@ class TestLlmWorkTaskRouting:
         """
         import asyncio
 
-        import llm_proxy
+        import llm
 
         async def fake_call(prompt, max_tokens, web_search=False):
             return ""
@@ -3646,7 +3659,7 @@ class TestLlmWorkTaskRouting:
             return "PROMPT"
 
         with (
-            patch.object(llm_proxy, "_llm_call", side_effect=fake_call),
+            patch.object(llm, "_llm_call", side_effect=fake_call),
             patch.object(heartbeat, "_build_work_prompt", side_effect=fake_prompt),
         ):
             with pytest.raises(heartbeat.LLMUnavailable):
@@ -3740,15 +3753,15 @@ class TestBuildWorkPromptFormatting:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestAntiHallucinationTrailer:
     """Trailing system message must steer the model away from fake tool syntax."""
 
     def setup_method(self):
         _reset_state()
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_trailing_message_blocks_fake_tool_syntax(
         self, mock_call, _mock_bg, client
     ):
@@ -3777,8 +3790,8 @@ class TestAntiHallucinationTrailer:
         assert "zero tools" not in content.lower()
 
     @pytest.mark.parametrize("tools", [False, True])
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_trailer_carries_registry_command_hints(
         self, mock_call, _mock_bg, client, tools
     ):
@@ -3799,8 +3812,8 @@ class TestAntiHallucinationTrailer:
         # TR-024: the model learns where granted files are and how to ask.
         assert "granted/INDEX.md" in content and "make grant" in content
 
-    @patch("llm_proxy._background_notify")
-    @patch("llm_proxy._call_provider", side_effect=_all_succeed)
+    @patch("llm._background_notify")
+    @patch("llm._call_provider", side_effect=_all_succeed)
     def test_trailing_message_present_with_tools_demands_openai_format(
         self, mock_call, _mock_bg, client
     ):
@@ -3851,7 +3864,7 @@ FAKE_EMBED_RESPONSE = {
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestEmbeddings:
     """/v1/embeddings serves bearer-token clients through OpenRouter (a GLM Coding
     Plan Z.AI key cannot embed: error 1211). The configured model is always
@@ -3906,7 +3919,7 @@ class TestEmbeddings:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestPersonaCommand:
     def test_persona_feedback_intercepted(self, client):
         body = {
@@ -4595,10 +4608,10 @@ class TestGenericOperatorWording:
             heartbeat, "_llm_retry_counts", {task["id"]: heartbeat.LLM_RETRY_LIMIT - 1}
         )
         monkeypatch.setattr(
-            llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
+            llm, "_check_openrouter_balance", AsyncMock(return_value=50.0)
         )
         with (
-            patch.object(llm_proxy, "_llm_call", AsyncMock(return_value="")),
+            patch.object(llm, "_llm_call", AsyncMock(return_value="")),
             patch.object(heartbeat, "_build_work_prompt", AsyncMock(return_value="P")),
         ):
             asyncio.run(heartbeat._handle_heartbeat(brain_db=brain_db))
@@ -4610,7 +4623,7 @@ class TestGenericOperatorWording:
     def test_no_persona_hygiene_without_config(self):
         soul = "## Who You Are\nlore\n## What You Can Do\njob"
         assert heartbeat._strip_persona_backstory(soul) == soul
-        assert not llm_proxy._is_persona_citation("https://halopedia.test", "x")
+        assert not llm._is_persona_citation("https://halopedia.test", "x")
         assert heartbeat._operator_label() == "OPERATOR"
 
     def test_profile_without_owner_says_the_operator(self):
@@ -4679,7 +4692,7 @@ class TestNextHeartbeatTask:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestHeartbeatLeavesForeignTasks:
     def setup_method(self):
         _reset_state()
@@ -4692,7 +4705,7 @@ class TestHeartbeatLeavesForeignTasks:
         heartbeat._proactive_state["llm_thinking"] = _time.monotonic()
         t = brain_db.create_task("research:tome: agent platforms")
         caller = AsyncMock(return_value=_mock_response(200))
-        with patch("llm_proxy._call_provider", caller):
+        with patch("llm._call_provider", caller):
             client.post(
                 "/v1/chat/completions",
                 json=TestHeartbeatInterceptor._heartbeat_body(None),
@@ -4709,7 +4722,7 @@ class TestBalanceFailureBackoff:
     def test_failure_not_retried_immediately(self, monkeypatch):
         import asyncio
 
-        import llm_proxy
+        import llm
 
         calls = {"n": 0}
 
@@ -4728,12 +4741,12 @@ class TestBalanceFailureBackoff:
                 raise httpx.ConnectError("down")
 
         monkeypatch.setenv("OPENROUTER_API_KEY", "k")
-        monkeypatch.setattr(llm_proxy.httpx, "AsyncClient", FailingClient)
+        monkeypatch.setattr(llm.httpx, "AsyncClient", FailingClient)
         monkeypatch.setattr(
-            llm_proxy, "_balance_cache", {"remaining": 42.0, "checked_at": None}
+            llm, "_balance_cache", {"remaining": 42.0, "checked_at": None}
         )
-        assert asyncio.run(llm_proxy._check_openrouter_balance()) == 42.0
-        assert asyncio.run(llm_proxy._check_openrouter_balance()) == 42.0
+        assert asyncio.run(llm._check_openrouter_balance()) == 42.0
+        assert asyncio.run(llm._check_openrouter_balance()) == 42.0
         assert calls["n"] == 1
 
 
@@ -4800,31 +4813,29 @@ class TestStreamToolCalls:
 class TestBackgroundLlmCallFreeTiersOnly:
     @patch.dict("os.environ", FAKE_ENV)
     def test_llm_call_never_uses_paid_tier(self):
-        paid = next(
-            t for t in llm_proxy.CONFIG["tiers"] if t["name"] == "openrouter-paid"
-        )
+        paid = next(t for t in llm.CONFIG["tiers"] if t["name"] == "openrouter-paid")
         seen: list[list[str]] = []
 
         async def fail(provider, models, body, api_key, deadline=None):
             seen.append(list(models))
             return _mock_response(500, {"error": "boom"})
 
-        with patch("llm_proxy._call_provider", side_effect=fail):
-            assert asyncio.run(llm_proxy._llm_call("hi")) is None
+        with patch("llm._call_provider", side_effect=fail):
+            assert asyncio.run(llm._llm_call("hi")) is None
         assert seen
         assert paid["models"] not in seen
 
     @patch.dict("os.environ", FAKE_ENV)
     def test_llm_call_skips_tier_missing_from_provider_urls(self, monkeypatch):
-        monkeypatch.delitem(llm_proxy.PROVIDER_URLS, "claude-sub")
+        monkeypatch.delitem(llm.PROVIDER_URLS, "claude-sub")
         providers: list[str] = []
 
         async def fail(provider, models, body, api_key, deadline=None):
             providers.append(provider)
             return _mock_response(500, {"error": "boom"})
 
-        with patch("llm_proxy._call_provider", side_effect=fail):
-            asyncio.run(llm_proxy._llm_call("hi"))
+        with patch("llm._call_provider", side_effect=fail):
+            asyncio.run(llm._llm_call("hi"))
         assert "zai" not in providers
 
 
@@ -4834,20 +4845,20 @@ class TestLlmCallExceptionHandling:
         async def boom(provider, models, body, api_key, deadline=None):
             raise RuntimeError("kaput")
 
-        with patch("llm_proxy._call_provider", side_effect=boom):
-            with caplog.at_level("WARNING", logger=llm_proxy.logger.name):
-                assert asyncio.run(llm_proxy._llm_call("hi")) is None
+        with patch("llm._call_provider", side_effect=boom):
+            with caplog.at_level("WARNING", logger=llm.logger.name):
+                assert asyncio.run(llm._llm_call("hi")) is None
         assert "kaput" in caplog.text
-        assert any(s["failures"] >= 1 for s in llm_proxy._circuit_state.values())
+        assert any(s["failures"] >= 1 for s in llm._circuit_state.values())
 
     @patch.dict("os.environ", FAKE_ENV)
     def test_429_in_background_call_trips_breaker(self):
         async def limited(provider, models, body, api_key, deadline=None):
             return _mock_response(429, {"error": "rate limited"})
 
-        with patch("llm_proxy._call_provider", side_effect=limited):
-            asyncio.run(llm_proxy._llm_call("hi"))
-        assert llm_proxy._circuit_open("openrouter-free", probe=False)
+        with patch("llm._call_provider", side_effect=limited):
+            asyncio.run(llm._llm_call("hi"))
+        assert llm._circuit_open("openrouter-free", probe=False)
 
 
 # The claude bridge's reply when the subscription hits its usage limit
@@ -4865,7 +4876,7 @@ class TestFailureReasons:
 
     def setup_method(self):
         _reset_state()
-        llm_proxy._tier_failure_reason.clear()
+        llm._tier_failure_reason.clear()
 
     @pytest.mark.parametrize(
         ("status", "body", "want"),
@@ -4879,7 +4890,7 @@ class TestFailureReasons:
         ],
     )
     def test_classifies_http_failures(self, status, body, want):
-        assert llm_proxy._classify_failure(_mock_response(status, body)) == want
+        assert provider_errors._classify_failure(_mock_response(status, body)) == want
 
     @patch.dict("os.environ", FAKE_ENV)
     def test_summary_names_each_tier_and_its_cause(self):
@@ -4893,11 +4904,11 @@ class TestFailureReasons:
             return _mock_response(200, {"choices": [{"message": {"content": ""}}]})
 
         with (
-            patch("llm_proxy._call_provider", side_effect=fake),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=17.0)),
+            patch("llm._call_provider", side_effect=fake),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=17.0)),
         ):
-            assert asyncio.run(llm_proxy._llm_call("hi")) is None
-        summary = llm_proxy.describe_last_failure()
+            assert asyncio.run(llm._llm_call("hi")) is None
+        summary = llm.describe_last_failure()
         assert "openrouter-free: empty reply" in summary
         assert "claude-sub: rate-limited" in summary
         assert "openrouter-paid: not tried (paid is opt-in)" in summary
@@ -4914,12 +4925,12 @@ class TestFailureReasons:
             return _mock_response(503, {"error": "upstream"})
 
         with (
-            patch("llm_proxy._call_provider", side_effect=fake),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=17.0)),
+            patch("llm._call_provider", side_effect=fake),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=17.0)),
         ):
-            asyncio.run(llm_proxy._llm_call("hi"))
-            asyncio.run(llm_proxy._llm_call("hi"))
-        summary = llm_proxy.describe_last_failure()
+            asyncio.run(llm._llm_call("hi"))
+            asyncio.run(llm._llm_call("hi"))
+        summary = llm.describe_last_failure()
         assert "claude-sub: rate-limited (breaker open)" in summary
 
     @patch.dict("os.environ", FAKE_ENV)
@@ -4935,11 +4946,11 @@ class TestFailureReasons:
             return httpx.Response(200, content=b"not json")
 
         with (
-            patch("llm_proxy._call_provider", side_effect=fake),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=0.0)),
+            patch("llm._call_provider", side_effect=fake),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=0.0)),
         ):
-            assert asyncio.run(llm_proxy._llm_call("hi")) is None
-        summary = llm_proxy.describe_last_failure()
+            assert asyncio.run(llm._llm_call("hi")) is None
+        summary = llm.describe_last_failure()
         assert "openrouter-free: out of credit (balance" in summary
         assert "claude-sub: malformed reply" in summary
         assert called == ["claude-sub"]
@@ -4949,16 +4960,16 @@ class TestFailureReasons:
         async def ok(provider, models, body, api_key, deadline=None):
             return _mock_response(200)
 
-        llm_proxy._last_call_failures["claude-sub"] = "out of credit"
+        llm._last_call_failures["claude-sub"] = "out of credit"
         with (
-            patch("llm_proxy._call_provider", side_effect=ok),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=17.0)),
+            patch("llm._call_provider", side_effect=ok),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=17.0)),
         ):
-            assert asyncio.run(llm_proxy._llm_call("hi"))
-        assert llm_proxy.describe_last_failure() == ""
+            assert asyncio.run(llm._llm_call("hi"))
+        assert llm.describe_last_failure() == ""
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
     @patch("telegram.notify", new_callable=AsyncMock, return_value=True)
     def test_requeue_digest_line_says_why(self, _n, brain_db, client):
         """GIVEN every tier fails with known causes
@@ -4974,8 +4985,8 @@ class TestFailureReasons:
             return _mock_response(200, {"choices": [{"message": {"content": ""}}]})
 
         with (
-            patch("llm_proxy._call_provider", side_effect=fake),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=17.0)),
+            patch("llm._call_provider", side_effect=fake),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=17.0)),
         ):
             client.post(
                 "/v1/chat/completions",
@@ -4991,7 +5002,7 @@ class TestFailureReasons:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestHeartbeatRobustness:
     def setup_method(self):
         _reset_state()
@@ -5073,19 +5084,19 @@ class TestSearchPathDeadline:
     @patch.dict("os.environ", FAKE_ENV)
     # Search is paid: without a known balance above the floor it never
     # reaches the hung provider and the deadline would go untested (#23).
-    @patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=50.0))
+    @patch("llm._check_openrouter_balance", AsyncMock(return_value=50.0))
     def test_search_call_honours_deadline(self, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "LLM_CALL_DEADLINE", 0.05)
+        monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", 0.05)
 
         async def hang(provider, models, body, api_key, deadline=None):
             await asyncio.sleep(10)
 
         async def run():
             return await asyncio.wait_for(
-                llm_proxy._llm_call("q", web_search=True), timeout=2
+                llm._llm_call("q", web_search=True), timeout=2
             )
 
-        with patch("llm_proxy._call_provider", side_effect=hang) as call:
+        with patch("llm._call_provider", side_effect=hang) as call:
             assert asyncio.run(run()) is None
         assert call.called
 
@@ -5095,7 +5106,7 @@ class TestSearchReasoningBudget:
     whole max_tokens and the reply came back empty (finish_reason=length)."""
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=50.0))
+    @patch("llm._check_openrouter_balance", AsyncMock(return_value=50.0))
     def test_search_body_carries_configured_reasoning(self):
         _reset_state()
         bodies: list[dict] = []
@@ -5104,10 +5115,10 @@ class TestSearchReasoningBudget:
             bodies.append(body)
             return _mock_response(200)
 
-        with patch("llm_proxy._call_provider", side_effect=capture):
-            asyncio.run(llm_proxy._llm_call("q", web_search=True))
-        assert bodies[0]["reasoning"] == llm_proxy.CONFIG["search"]["reasoning"]
-        assert llm_proxy.CONFIG["search"]["reasoning"] == {"enabled": False}
+        with patch("llm._call_provider", side_effect=capture):
+            asyncio.run(llm._llm_call("q", web_search=True))
+        assert bodies[0]["reasoning"] == llm.CONFIG["search"]["reasoning"]
+        assert llm.CONFIG["search"]["reasoning"] == {"enabled": False}
 
     @patch.dict("os.environ", FAKE_ENV)
     def test_non_search_body_has_no_reasoning_key(self):
@@ -5118,12 +5129,12 @@ class TestSearchReasoningBudget:
             bodies.append(body)
             return _mock_response(200)
 
-        with patch("llm_proxy._call_provider", side_effect=capture):
-            asyncio.run(llm_proxy._llm_call("q"))
+        with patch("llm._call_provider", side_effect=capture):
+            asyncio.run(llm._llm_call("q"))
         assert bodies and all("reasoning" not in b for b in bodies)
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=50.0))
+    @patch("llm._check_openrouter_balance", AsyncMock(return_value=50.0))
     def test_truncated_empty_reply_names_the_token_budget(self):
         _reset_state()
         truncated = {
@@ -5133,15 +5144,15 @@ class TestSearchReasoningBudget:
         async def reply(provider, models, body, api_key, deadline=None):
             return _mock_response(200, truncated)
 
-        with patch("llm_proxy._call_provider", side_effect=reply):
-            assert asyncio.run(llm_proxy._llm_call("q", web_search=True)) is None
-        assert "max_tokens" in llm_proxy.describe_last_failure()
+        with patch("llm._call_provider", side_effect=reply):
+            assert asyncio.run(llm._llm_call("q", web_search=True)) is None
+        assert "max_tokens" in llm.describe_last_failure()
 
 
 class TestAutoRetryPopsOnlyElapsedTiers:
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm_proxy._background_notify")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
+    @patch("llm._background_notify")
     def test_long_reset_tier_stays_tripped(self, _bg, client):
         _reset_state()
         phase = {"retry": False}
@@ -5160,7 +5171,7 @@ class TestAutoRetryPopsOnlyElapsedTiers:
             )
 
         with (
-            patch("llm_proxy._call_provider", side_effect=mock_call),
+            patch("llm._call_provider", side_effect=mock_call),
             patch("llm_proxy.asyncio.sleep", side_effect=fake_sleep),
         ):
             r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
@@ -5181,11 +5192,11 @@ class TestTrySingleTierGarbage:
     )
     @patch.dict("os.environ", FAKE_ENV)
     def test_garbage_records_failure(self, resp):
-        tier = llm_proxy.CONFIG["tiers"][0]
-        with patch("llm_proxy._call_provider", AsyncMock(return_value=resp)):
+        tier = llm.CONFIG["tiers"][0]
+        with patch("llm._call_provider", AsyncMock(return_value=resp)):
             out = asyncio.run(llm_proxy._try_single_tier(tier, {"messages": []}))
         assert out == (None, None)
-        assert llm_proxy._circuit_state[tier["name"]]["failures"] == 1
+        assert llm._circuit_state[tier["name"]]["failures"] == 1
 
 
 class TestBackgroundTasksHeld:
@@ -5196,17 +5207,17 @@ class TestBackgroundTasksHeld:
             async def work():
                 await gate.wait()
 
-            task = llm_proxy._spawn_background(work())
-            assert task in llm_proxy._background_tasks
+            task = llm._spawn_background(work())
+            assert task in llm._background_tasks
             gate.set()
             await task
             await asyncio.sleep(0)
-            assert task not in llm_proxy._background_tasks
+            assert task not in llm._background_tasks
 
         asyncio.run(run())
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
     def test_status_message_deleted_even_on_error(self, client):
         delete = AsyncMock()
         with (
@@ -5224,15 +5235,13 @@ class TestBackgroundTasksHeld:
 
 
 @patch.dict("os.environ", FAKE_ENV)
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+@patch("auth.PROXY_AUTH_TOKEN", "test-token")
 class TestDigestNotLostOnFailure:
     def setup_method(self):
         _reset_state()
         for key in ("stale_tasks", "llm_thinking"):
             heartbeat._proactive_state[key] = time.monotonic()
-        digest._digest_state["last_flush"] = (
-            time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1
-        )
+        digest._digest_state["last_flush"] = 0.0
 
     def _beat(self, *, client):
         return client.post(
@@ -5264,7 +5273,7 @@ class TestDigestNotLostOnFailure:
 
 class TestRequestValidation:
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
     @pytest.mark.parametrize(
         "kwargs",
         [
@@ -5283,7 +5292,7 @@ class TestRequestValidation:
         assert r.status_code == 400
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
     @pytest.mark.parametrize("kwargs", [{"content": b"nope"}, {"json": ["x"]}])
     def test_embeddings_bad_body_is_400(self, kwargs, client):
         r = client.post(
@@ -5296,30 +5305,30 @@ class TestRequestValidation:
 
 class TestHalfOpenBreaker:
     def _trip(self, name="t"):
-        for _ in range(llm_proxy.CIRCUIT_FAILURE_THRESHOLD):
-            llm_proxy._record_failure(name)
-        llm_proxy._circuit_state[name]["last_failure"] = (
-            time.monotonic() - llm_proxy.CIRCUIT_COOLDOWN_SECONDS - 1
+        for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+            llm._record_failure(name)
+        llm._circuit_state[name]["last_failure"] = (
+            time.monotonic() - llm.CIRCUIT_COOLDOWN_SECONDS - 1
         )
 
     def test_probe_failure_retrips_immediately(self):
         self._trip()
-        assert llm_proxy._circuit_open("t") is False  # the probe
-        llm_proxy._record_failure("t")
-        assert llm_proxy._circuit_open("t") is True
+        assert llm._circuit_open("t") is False  # the probe
+        llm._record_failure("t")
+        assert llm._circuit_open("t") is True
 
     def test_only_one_probe_at_a_time(self):
         self._trip()
-        assert llm_proxy._circuit_open("t") is False
-        assert llm_proxy._circuit_open("t") is True
+        assert llm._circuit_open("t") is False
+        assert llm._circuit_open("t") is True
 
     def test_probe_success_closes(self):
         self._trip()
-        assert llm_proxy._circuit_open("t") is False
-        llm_proxy._record_success("t")
-        assert llm_proxy._circuit_open("t") is False
-        llm_proxy._record_failure("t")
-        assert llm_proxy._circuit_open("t") is False  # needs N fresh failures
+        assert llm._circuit_open("t") is False
+        llm._record_success("t")
+        assert llm._circuit_open("t") is False
+        llm._record_failure("t")
+        assert llm._circuit_open("t") is False  # needs N fresh failures
 
 
 class TestTierHintBoundary:
@@ -5331,6 +5340,10 @@ class TestTierHintBoundary:
             ("look at foo!claude bar", None),
             ("see https://x.io/a!paid", None),
             ("!claudette is a name", None),
+            ("tidy the !paid-invoices folder", None),
+            ("close the !sub-task", None),
+            ("answer in depth !paid", "openrouter-paid"),
+            ("answer in depth (short) !paid.", "openrouter-paid"),
         ],
     )
     def test_boundaries(self, text, expected):
@@ -5358,7 +5371,7 @@ class TestLowUptimeClock:
         from types import SimpleNamespace
 
         fake = SimpleNamespace(monotonic=lambda: 5.0, time=time.time)
-        monkeypatch.setattr(llm_proxy, "time", fake)
+        monkeypatch.setattr(llm, "time", fake)
         monkeypatch.setattr(heartbeat, "time", fake)
 
     def test_proactive_due_on_fresh_host(self, monkeypatch):
@@ -5367,7 +5380,7 @@ class TestLowUptimeClock:
 
     def test_notification_not_debounced_on_fresh_host(self, monkeypatch):
         self._fake_time(monkeypatch)
-        assert llm_proxy._should_notify("fresh-tier") is True
+        assert llm._should_notify("fresh-tier") is True
 
     @patch.dict("os.environ", FAKE_ENV)
     def test_balance_checked_on_fresh_host(self, monkeypatch):
@@ -5390,8 +5403,8 @@ class TestLowUptimeClock:
                     200, json={"data": {"total_credits": 20, "total_usage": 5}}
                 )
 
-        monkeypatch.setattr(llm_proxy.httpx, "AsyncClient", FakeClient)
-        assert asyncio.run(llm_proxy._check_openrouter_balance()) == 15.0
+        monkeypatch.setattr(llm.httpx, "AsyncClient", FakeClient)
+        assert asyncio.run(llm._check_openrouter_balance()) == 15.0
         assert calls["n"] == 1
 
 
@@ -5400,7 +5413,8 @@ class TestDeadCodeRemoved:
         "name", ["_safe_notify", "_TASK_TRIGGERS", "_strip_prefix"]
     )
     def test_removed(self, name):
-        assert not hasattr(llm_proxy, name)
+        for module in (llm, llm_proxy, provider_errors, reply_filters):
+            assert not hasattr(module, name)
 
 
 class TestTierSnapshot:
@@ -5408,42 +5422,42 @@ class TestTierSnapshot:
     polled by a dashboard; claiming the probe there kept a tripped tier from
     ever getting the real request that would close it."""
 
-    def _trip_past_cooldown(self, llm_proxy, name):
-        llm_proxy._circuit_state[name] = {
-            "failures": llm_proxy.CIRCUIT_FAILURE_THRESHOLD,
-            "last_failure": time.monotonic() - llm_proxy.CIRCUIT_COOLDOWN_SECONDS - 1,
+    def _trip_past_cooldown(self, name):
+        llm._circuit_state[name] = {
+            "failures": llm.CIRCUIT_FAILURE_THRESHOLD,
+            "last_failure": time.monotonic() - llm.CIRCUIT_COOLDOWN_SECONDS - 1,
         }
 
     def test_snapshot_does_not_claim_probe(self):
-        import llm_proxy
+        import llm
 
-        name = llm_proxy.CONFIG["tiers"][0]["name"]
-        self._trip_past_cooldown(llm_proxy, name)
-        llm_proxy.tier_snapshot()
-        assert "probe_at" not in llm_proxy._circuit_state[name]
+        name = llm.CONFIG["tiers"][0]["name"]
+        self._trip_past_cooldown(name)
+        llm.tier_snapshot()
+        assert "probe_at" not in llm._circuit_state[name]
 
     def test_snapshot_markers(self):
-        import llm_proxy
+        import llm
 
-        tiers = llm_proxy.CONFIG["tiers"]
-        llm_proxy._circuit_state[tiers[0]["name"]] = {
-            "failures": llm_proxy.CIRCUIT_FAILURE_THRESHOLD,
+        tiers = llm.CONFIG["tiers"]
+        llm._circuit_state[tiers[0]["name"]] = {
+            "failures": llm.CIRCUIT_FAILURE_THRESHOLD,
             "last_failure": time.monotonic(),
         }
-        llm_proxy._last_tier_used = tiers[1]["name"]
-        snap = {t["name"]: t["status"] for t in llm_proxy.tier_snapshot()}
+        llm._last_tier_used = tiers[1]["name"]
+        snap = {t["name"]: t["status"] for t in llm.tier_snapshot()}
         assert snap[tiers[0]["name"]] == "TRIPPED"
         assert snap[tiers[1]["name"]] == "ACTIVE"
-        assert all(t["description"] for t in llm_proxy.tier_snapshot())
+        assert all(t["description"] for t in llm.tier_snapshot())
 
     def test_get_tier_route_does_not_claim_probe(self, client):
-        import llm_proxy
+        import llm
 
-        name = llm_proxy.CONFIG["tiers"][0]["name"]
-        self._trip_past_cooldown(llm_proxy, name)
-        with patch("llm_proxy._check_openrouter_balance", return_value=None):
+        name = llm.CONFIG["tiers"][0]["name"]
+        self._trip_past_cooldown(name)
+        with patch("llm._check_openrouter_balance", return_value=None):
             assert client.get("/tier").status_code == 200
-        assert "probe_at" not in llm_proxy._circuit_state[name]
+        assert "probe_at" not in llm._circuit_state[name]
 
 
 # ─── claude-sub bridge contract ──────────────────────────────────
@@ -5459,7 +5473,7 @@ class TestBridgeErrorCodes:
 
     def setup_method(self):
         _reset_state()
-        llm_proxy._tier_failure_reason.clear()
+        llm._tier_failure_reason.clear()
 
     @pytest.mark.parametrize(
         ("status", "code", "want"),
@@ -5471,7 +5485,7 @@ class TestBridgeErrorCodes:
         ],
     )
     def test_classified_by_code(self, status, code, want):
-        assert llm_proxy._classify_failure(_bridge_error(status, code)) == want
+        assert provider_errors._classify_failure(_bridge_error(status, code)) == want
 
     @pytest.mark.parametrize(("status", "code"), [(503, "busy"), (502, "bad_reply")])
     @patch.dict("os.environ", FAKE_ENV)
@@ -5485,18 +5499,18 @@ class TestBridgeErrorCodes:
             return _mock_response(503, {"error": "upstream"})
 
         with (
-            patch("llm_proxy._call_provider", side_effect=fake),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=17.0)),
+            patch("llm._call_provider", side_effect=fake),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=17.0)),
         ):
-            for _ in range(llm_proxy.CIRCUIT_FAILURE_THRESHOLD + 1):
-                asyncio.run(llm_proxy._llm_call("hi"))
-        assert llm_proxy._circuit_state.get("claude-sub", {}).get("failures", 0) == 0
-        assert tried["claude-sub"] > llm_proxy.CIRCUIT_FAILURE_THRESHOLD
-        assert not llm_proxy._circuit_open("claude-sub", probe=False)
+            for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD + 1):
+                asyncio.run(llm._llm_call("hi"))
+        assert llm._circuit_state.get("claude-sub", {}).get("failures", 0) == 0
+        assert tried["claude-sub"] > llm.CIRCUIT_FAILURE_THRESHOLD
+        assert not llm._circuit_open("claude-sub", probe=False)
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm_proxy._background_notify")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
+    @patch("llm._background_notify")
     def test_chat_skip_is_not_a_breaker_failure(self, _bg, client):
         tried: dict[str, int] = {}
 
@@ -5507,15 +5521,15 @@ class TestBridgeErrorCodes:
             return _mock_response(200)
 
         body = {"messages": [{"role": "user", "content": "!sub hi"}]}
-        with patch("llm_proxy._call_provider", side_effect=fake):
-            for _ in range(llm_proxy.CIRCUIT_FAILURE_THRESHOLD + 1):
+        with patch("llm._call_provider", side_effect=fake):
+            for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD + 1):
                 client.post("/v1/chat/completions", json=body, headers=AUTH_HEADER)
-        assert llm_proxy._circuit_state.get("claude-sub", {}).get("failures", 0) == 0
-        assert tried["claude-sub"] > llm_proxy.CIRCUIT_FAILURE_THRESHOLD
+        assert llm._circuit_state.get("claude-sub", {}).get("failures", 0) == 0
+        assert tried["claude-sub"] > llm.CIRCUIT_FAILURE_THRESHOLD
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm_proxy._background_notify")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
+    @patch("llm._background_notify")
     def test_chat_reason_names_the_bridge_code(self, _bg, client):
         """The 'no tier answered' reply names an expired login, not HTTP 503."""
 
@@ -5523,10 +5537,10 @@ class TestBridgeErrorCodes:
             return _bridge_error(503, "login_expired")
 
         body = {"messages": [{"role": "user", "content": "!sub hi"}]}
-        with patch("llm_proxy._call_provider", side_effect=fake):
+        with patch("llm._call_provider", side_effect=fake):
             r = client.post("/v1/chat/completions", json=body, headers=AUTH_HEADER)
         assert "login expired" in r.text
-        assert llm_proxy._circuit_state["claude-sub"]["failures"] == 1
+        assert llm._circuit_state["claude-sub"]["failures"] == 1
 
     @patch.dict("os.environ", FAKE_ENV)
     def test_background_sends_its_attempt_budget(self):
@@ -5537,11 +5551,11 @@ class TestBridgeErrorCodes:
             return _mock_response(503, {"error": "upstream"})
 
         with (
-            patch("llm_proxy._call_provider", side_effect=fake),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=17.0)),
+            patch("llm._call_provider", side_effect=fake),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=17.0)),
         ):
-            asyncio.run(llm_proxy._llm_call("hi"))
-        assert 0 < seen["claude-sub"] <= llm_proxy.BACKGROUND_ATTEMPT_TIMEOUT
+            asyncio.run(llm._llm_call("hi"))
+        assert 0 < seen["claude-sub"] <= llm.BACKGROUND_ATTEMPT_TIMEOUT
 
     def test_deadline_header_only_for_the_bridge(self, monkeypatch):
         sent = {}
@@ -5560,11 +5574,11 @@ class TestBridgeErrorCodes:
                 sent[url] = headers
                 return _mock_response(200)
 
-        monkeypatch.setattr(llm_proxy.httpx, "AsyncClient", FakeClient)
+        monkeypatch.setattr(llm.httpx, "AsyncClient", FakeClient)
         for provider in ("claude-sub", "openrouter"):
-            asyncio.run(llm_proxy._call_provider(provider, ["m"], {}, "k", deadline=20))
-        bridge = llm_proxy.PROVIDER_URLS["claude-sub"]
-        other = llm_proxy.PROVIDER_URLS["openrouter"]
+            asyncio.run(llm._call_provider(provider, ["m"], {}, "k", deadline=20))
+        bridge = llm.PROVIDER_URLS["claude-sub"]
+        other = llm.PROVIDER_URLS["openrouter"]
         assert sent[bridge]["X-Deadline-Seconds"] == "20"
         assert "X-Deadline-Seconds" not in sent[other]
 
@@ -5588,19 +5602,19 @@ class TestPreferredTier:
 
         body = {"messages": [{"role": "user", "content": text}]}
         out = []
-        with patch("llm_proxy._call_provider", side_effect=recording):
+        with patch("llm._call_provider", side_effect=recording):
             for _ in range(n):
                 r = client.post("/v1/chat/completions", json=body, headers=AUTH_HEADER)
                 out.append(r.json())
         return calls, out
 
     def test_claude_sub_is_marked_preferred(self):
-        tier = next(t for t in llm_proxy.CONFIG["tiers"] if t["name"] == "claude-sub")
+        tier = next(t for t in llm.CONFIG["tiers"] if t["name"] == "claude-sub")
         assert tier.get("preferred") is True
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm_proxy._background_notify")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
+    @patch("llm._background_notify")
     def test_subscription_answers_alone_when_healthy(self, _bg, client):
         async def fake(provider):
             return _mock_response(200)
@@ -5610,8 +5624,8 @@ class TestPreferredTier:
         assert out[0]["_clawrange_tier"] == "claude-sub"
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm_proxy._background_notify")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
+    @patch("llm._background_notify")
     def test_rate_limited_subscription_falls_back_then_is_skipped(self, _bg, client):
         async def fake(provider):
             if provider == "claude-sub":
@@ -5625,8 +5639,8 @@ class TestPreferredTier:
         assert [o["_clawrange_tier"] for o in out] == ["openrouter-free"] * 2
 
     @patch.dict("os.environ", FAKE_ENV)
-    @patch("llm_proxy.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm_proxy._background_notify")
+    @patch("auth.PROXY_AUTH_TOKEN", "test-token")
+    @patch("llm._background_notify")
     def test_busy_subscription_falls_back_without_tripping(self, _bg, client):
         async def fake(provider):
             if provider == "claude-sub":
@@ -5646,22 +5660,20 @@ class TestPreferredTier:
             return _mock_response(200)
 
         with (
-            patch("llm_proxy._call_provider", side_effect=fake),
-            patch("llm_proxy._check_openrouter_balance", AsyncMock(return_value=17.0)),
+            patch("llm._call_provider", side_effect=fake),
+            patch("llm._check_openrouter_balance", AsyncMock(return_value=17.0)),
         ):
-            assert asyncio.run(llm_proxy._llm_call("hi"))
+            assert asyncio.run(llm._llm_call("hi"))
         assert calls == ["claude-sub"]
 
 
 @patch.dict("os.environ", FAKE_ENV)
 def test_tier_network_notice_names_an_error_without_a_message():
     """In a DNS outage the owner's Telegram notice ended at the colon."""
-    tier = llm_proxy.CONFIG["tiers"][0]
+    tier = llm.CONFIG["tiers"][0]
     with (
-        patch(
-            "llm_proxy._call_provider", AsyncMock(side_effect=httpx.ConnectError(""))
-        ),
-        patch("llm_proxy._background_notify") as notify,
+        patch("llm._call_provider", AsyncMock(side_effect=httpx.ConnectError(""))),
+        patch("llm._background_notify") as notify,
     ):
         out = asyncio.run(llm_proxy._try_single_tier(tier, {"messages": []}))
     assert out == (None, None)

@@ -337,8 +337,8 @@ class TestTranscript:
         with pytest.raises(cb.BridgeError) as e:
             cb.read_transcript(lines)
         assert e.value.status == status
-        # The error text never becomes reply content.
-        assert "API Error" not in str(e.value.message) or e.value.status != 200
+        # Raised as an error that names its kind, never returned as a reply.
+        assert e.value.message == f"claude {error}: API Error: something"
 
 
 # ─── launch ───────────────────────────────────────────────────────
@@ -841,6 +841,66 @@ class TestCleanup:
         with pytest.raises(FileNotFoundError):
             runner.run("prompt", "sonnet")
         assert list(runner.reqdir.iterdir()) == []
+
+
+class LingeringRunner(RecordingRunner):
+    """tmux whose session is a real process that writes to its transcript
+    some time after the hangup, as claude may while it shuts down."""
+
+    SCRIPT = (
+        "import signal, sys, time\n"
+        "def hup(*_):\n"
+        "    time.sleep(float(sys.argv[2]))\n"
+        "    open(sys.argv[1], 'a').write('{}')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGHUP, hup)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+
+    def start(self, sid: str, linger: float) -> cb.Path:
+        transcript = self.projects / "-work" / f"{sid}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("{}")
+        (self.reqdir / sid).mkdir()
+        self.proc = cb.subprocess.Popen(
+            [sys.executable, "-c", self.SCRIPT, str(transcript), str(linger)],
+            stdout=cb.subprocess.PIPE,
+        )
+        assert self.proc.stdout is not None
+        self.proc.stdout.readline()
+        # tmux reaps its panes; without this the process would stay a zombie.
+        self.reaper = threading.Thread(target=self.proc.wait, daemon=True)
+        self.reaper.start()
+        return transcript
+
+    def _tmux(self, *args):
+        done = super()._tmux(*args)
+        if args[0] == "display-message":
+            done.stdout = f"{self.proc.pid}\n"
+        elif args[0] == "kill-session":
+            self.proc.send_signal(cb.signal.SIGHUP)
+        return done
+
+
+class TestLingeringSession:
+    SID = "0123abcd-0000-0000-0000-000000000000"
+
+    @pytest.mark.parametrize("linger", [0.3, 30.0], ids=["slow", "stuck"])
+    @pytest.mark.parametrize("path", ["request", "sweep"])
+    def test_no_transcript_comes_back_after_cleanup(self, tmp_path, linger, path):
+        runner = LingeringRunner(tmp_path)
+        transcript = runner.start(self.SID, linger)
+        try:
+            if path == "sweep":
+                runner.sweep()
+            else:
+                runner._cleanup(self.SID, "ccb-0123abcd")
+            runner.reaper.join(timeout=5)
+            assert not runner.reaper.is_alive()
+            assert not transcript.exists()
+        finally:
+            runner.proc.kill()
 
 
 class TestTrailingSystem:

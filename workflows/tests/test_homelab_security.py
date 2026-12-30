@@ -1,6 +1,7 @@
 """Security health, hardening plan and confirmed monitoring settings."""
 
 import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -8,12 +9,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-import llm_proxy
+import auth
 import telegram
 from app import create_app, init_profile
 from homelab import findings, security, security_service, service, sources
 from homelab.config import HomelabConfig
 from homelab.models import (
+    FLOOD_MAX,
     Census,
     Device,
     EntityState,
@@ -192,7 +194,7 @@ def test_overrides_only_add_and_stay_in_bounds():
             "kev_reviewed": ["cve-2023-30799", "junk"],
             "ignore_entities": ["sensor.a", "sensor.b", "light.*", "BAD"],
             "thresholds": {
-                "flood_threshold": 50,
+                "flood_threshold": 15,
                 "battery_low": 0,
                 "census_max_age_hours": True,
             },
@@ -200,7 +202,7 @@ def test_overrides_only_add_and_stay_in_bounds():
     )
     assert out.kev_reviewed == {"CVE-2018-14847", "CVE-2023-30799"}
     assert out.ignore_entities == ("sensor.a", "sensor.b")
-    assert out.flood_threshold == 50
+    assert out.flood_threshold == 15
     assert out.battery_low == watch.battery_low
     assert out.census_max_age_hours == watch.census_max_age_hours
 
@@ -246,7 +248,7 @@ def test_overrides_reach_the_watch(brain_db):
 
 @pytest.fixture()
 def api(brain_db, monkeypatch, tmp_path):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     security_service.reset()
 
     async def fake_observe(cfg, now, **kw):
@@ -307,12 +309,12 @@ def test_dry_run_is_the_default_and_changes_nothing(api, telegram_sink):
     r = api.post(
         "/homelab/settings/propose",
         headers=AUTH,
-        json={"kind": "threshold", "name": "flood_threshold", "value": 25},
+        json={"kind": "threshold", "name": "flood_threshold", "value": 15},
     )
     assert r.status_code == 200
     body = r.json()
     assert body["dry_run"] is True and "code_sent" not in body
-    assert body["plan"]["settings"]["after"]["thresholds"] == {"flood_threshold": 25}
+    assert body["plan"]["settings"]["after"]["thresholds"] == {"flood_threshold": 15}
     assert telegram_sink == []
     assert (
         api.get("/homelab/settings", headers=AUTH).json()["overrides"]["thresholds"]
@@ -396,7 +398,7 @@ def test_accept_ports_rebaselines_and_rolls_back(
 def test_a_stale_proposal_is_refused(api, telegram_sink):
     # Two threshold proposals both plan cleanly on their own: only the
     # summary re-check can tell the second one went stale.
-    for value in (25, 30):
+    for value in (15, 18):
         api.post(
             "/homelab/settings/propose",
             headers=AUTH,
@@ -494,6 +496,16 @@ def _store(**kw):
     base = dict(ttl=timedelta(minutes=5), min_interval=timedelta(0), per_hour=100)
     base.update(kw)
     return codes_mod.ConfirmationCodes(**base)
+
+
+def test_a_clock_that_steps_back_does_not_block_new_codes():
+    """WSL can set the clock back; the wait must not grow by as much."""
+    store = _store(min_interval=timedelta(seconds=30))
+    store.issue("first", NOW)
+    back = NOW - timedelta(hours=2)
+    with pytest.raises(codes_mod.Throttled):
+        store.issue("too soon", back)
+    store.issue("second", back + timedelta(seconds=30))
 
 
 def test_expired_code_is_refused():
@@ -726,7 +738,7 @@ def test_route_throttles_codes(api, telegram_sink):
 
 
 @pytest.mark.parametrize(
-    ("value", "ok"), [(1, False), (2, True), (100, True), (101, False)]
+    ("value", "ok"), [(1, False), (2, True), (19, True), (20, False)]
 )
 def test_threshold_bounds(value, ok):
     raw = {"kind": "threshold", "name": "flood_threshold", "value": value}
@@ -735,6 +747,12 @@ def test_threshold_bounds(value, ok):
     else:
         with pytest.raises(ValueError):
             security.validate_change(raw)
+
+
+def test_a_burst_below_the_flood_threshold_fits_the_outbox():
+    assert FLOOD_MAX < service.OUTBOX_CAP
+    block = {"home_assistant": {"flood_threshold": 30}}
+    assert HomelabConfig.from_block(block).watch.flood_threshold == FLOOD_MAX
 
 
 def test_bool_value_is_refused():
@@ -802,7 +820,7 @@ def test_override_lists_are_capped():
         ("source_down_after", 1, True),
         ("battery_low", 10, False),  # profile 20: looser
         ("battery_low", 40, True),
-        ("flood_threshold", 50, True),  # grouping only: either way
+        ("flood_threshold", 15, True),  # grouping only: either way
         ("flood_threshold", 3, True),
     ],
 )
@@ -1055,12 +1073,12 @@ async def test_home_reply_leaves_out_an_override_ignored_entity(brain_db, monkey
 
 @pytest.mark.asyncio
 async def test_report_uses_the_override(brain_db, monkeypatch):
-    import generators
     import telegram
+    from generators import common, homelab_jobs
     from homelab import report
 
     monkeypatch.setattr(
-        generators, "_homelab_config", lambda name: HomelabConfig.from_block(BLOCK)
+        homelab_jobs, "_homelab_config", lambda name: HomelabConfig.from_block(BLOCK)
     )
 
     async def observe(c, now, **kw):
@@ -1076,9 +1094,9 @@ async def test_report_uses_the_override(brain_db, monkeypatch):
         return 1, 1
 
     monkeypatch.setattr(telegram, "notify_long", notify_long)
-    monkeypatch.setattr(generators, "_record_status", lambda *a, **k: None)
+    monkeypatch.setattr(common, "_record_status", lambda *a, **k: None)
     brain_db.homelab_put("settings", {"ignore_entities": ["sensor.dead"]})
-    await generators.homelab_report_generator(brain_db)
+    await homelab_jobs.homelab_report_generator(brain_db)
     assert "sensor.dead" in seen[0].ignore_entities
 
 
@@ -1241,3 +1259,71 @@ async def test_the_notice_counts_every_cancelled_change(brain_db):
 def test_cancelled_says_how_many_and_the_real_limit(dropped, text):
     exc = codes_mod.Cancelled(dropped, attempts=4)
     assert exc.sentence("change") == text
+
+
+# ─── counts are not the display cap; approval text is literal ───────
+
+
+def test_counts_are_not_cut_with_the_lists():
+    state = _state()
+    for n in range(40):
+        state.known_macs[f"00:00:5E:00:60:{n:02X}"] = NOW.isoformat()
+    kev = tuple(
+        KevEntry(f"CVE-2001-{n:04d}", "2024-01-02", "RouterOS", "x", "x")
+        for n in range(30)
+    )
+    out = security.security_summary(
+        _obs(census=replace(_obs().census, kev=kev)), state, WatchConfig()
+    )
+    new = out["network"]["new_devices"]
+    said = {f["key"]: f["text"] for f in out["findings"]}
+    total = new["in_window"] - new["in_window_randomized"]
+    assert total >= 40 and len(new["in_window_universal"]) == security.DEVICE_CAP
+    assert said["devices:new"].startswith(f"{total} new device(s)")
+    step = next(
+        s for s in security.hardening_plan(out)["steps"] if s["id"] == "update-routeros"
+    )
+    assert step["why"].startswith("30 MikroTik KEV entries")
+
+
+def test_a_partly_read_port_scan_is_not_called_a_closed_port():
+    obs = _obs(census=replace(_obs().census, mgmt_ports=(22,)))
+    state = replace(_state(), baseline_ports=[22, 8291])
+    part = {**obs.errors, "census.ports": "1 malformed open entries skipped"}
+    out = security.security_summary(replace(obs, errors=part), state, WatchConfig())
+    assert out["network"]["mgmt_ports"]["closed"] == []
+    keys = {f["key"] for f in out["findings"]}
+    assert "ports:changed" not in keys and "census:part:ports" in keys
+
+
+@pytest.mark.asyncio
+async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
+    """Unescaped, Telegram reads the underscores as italics and drops them."""
+    security_service.reset()
+    sent = []
+
+    async def sink(text):
+        sent.append(text)
+        return True
+
+    entity = "binary_sensor.front_door_tamper_x"
+    change = {"kind": "ignore_entity", "op": "add", "value": entity}
+    cfg = HomelabConfig.from_block({})
+    out = await security_service.propose(
+        brain_db, cfg, change, dry_run=False, now=NOW, notify=sink
+    )
+    escaped = entity.replace("_", "\\_")
+    assert f"Ignore {escaped}:" in sent[0]
+    # The API reply is not Markdown.
+    assert f"Ignore {entity}:" in out["plan"]["summary"]
+    code = re.search(r"\b\d{6}\b", sent[0]).group()
+    await security_service.confirm(brain_db, cfg, code, now=NOW, notify=sink)
+
+    # A rollback quotes the earlier summary: escaped once, not twice.
+    later = NOW + timedelta(minutes=5)
+    out = await security_service.propose(
+        brain_db, cfg, {"kind": "rollback"}, dry_run=False, now=later, notify=sink
+    )
+    assert f"Roll back: Ignore {escaped}:" in sent[1]
+    assert f"Roll back: Ignore {entity}:" in out["plan"]["summary"]
+    security_service.reset()

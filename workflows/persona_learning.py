@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 
 import yaml
 
@@ -23,6 +24,11 @@ TARGET_MAX = 80  # interpolated verbatim into rendered headings
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 _log = logging.getLogger("clawrange.persona")
+
+# Held from reading the approved set until the files are written. The routes
+# run in worker threads: without it a slower render of an older set can land
+# last, and a rejected learning stays in soul.md.
+RENDER_LOCK = threading.Lock()
 
 
 def _validate_learning(kind, content, source, target=""):
@@ -57,38 +63,51 @@ def propose(brain_db, profile_name, kind, target, content, source):
     )
 
 
+def _close_task(brain_db, row) -> None:
+    """Close the [DRAFT] task that mirrors a decided learning; left open it
+    counts as a stale draft for good."""
+    if not row.get("task_id"):
+        return
+    try:
+        brain_db.complete_task(row["task_id"], f"Persona learning {row['status']}.")
+    except ValueError as exc:  # already closed, cancelled or deleted
+        _log.debug("persona: task %s not closed: %s", row["task_id"], exc)
+
+
 def approve(brain_db, profile_name, learning_id, render_fn):
-    row = brain_db.get_learning(learning_id)
-    if not row:
-        raise ValueError("learning not found")
-    if row["profile"] != profile_name:
-        raise ValueError("learning not found")
-    # Re-approving an approved row still re-renders: it is how an operator
-    # retries after a render that failed to write.
-    if row["status"] != "approved":
-        brain_db.set_learning_status(learning_id, "approved")
-    approved = brain_db.list_learnings(profile=profile_name, status="approved")
-    rendered = render_fn(approved)
-    out = dict(brain_db.get_learning(learning_id))
-    # Per-target write results, so a render that wrote nothing is visible.
-    out["render"] = rendered
-    return out
-
-
-def reject(brain_db, profile_name, learning_id, render_fn=None):
-    row = brain_db.get_learning(learning_id)
-    if not row or row["profile"] != profile_name:
-        raise ValueError("learning not found")
-    # An approved row's content is baked into the rendered files, so
-    # rejecting it re-renders the surviving set. Rejecting an already
-    # rejected row re-renders too, as the retry for a failed write.
-    needs_render = row["status"] in ("approved", "rejected")
-    out = dict(brain_db.set_learning_status(learning_id, "rejected"))
-    if needs_render and render_fn is not None:
+    with RENDER_LOCK:
+        row = brain_db.get_learning(learning_id)
+        if not row or row["profile"] != profile_name:
+            raise ValueError("learning not found")
+        # Re-approving an approved row still re-renders: it is how an operator
+        # retries after a render that failed to write.
+        if row["status"] != "approved":
+            brain_db.set_learning_status(learning_id, "approved")
+        out = dict(brain_db.get_learning(learning_id))
+        _close_task(brain_db, out)
+        # Per-target write results, so a render that wrote nothing is visible.
         out["render"] = render_fn(
             brain_db.list_learnings(profile=profile_name, status="approved")
         )
-    return out
+        return out
+
+
+def reject(brain_db, profile_name, learning_id, render_fn=None):
+    with RENDER_LOCK:
+        row = brain_db.get_learning(learning_id)
+        if not row or row["profile"] != profile_name:
+            raise ValueError("learning not found")
+        # An approved row's content is baked into the rendered files, so
+        # rejecting it re-renders the surviving set. Rejecting an already
+        # rejected row re-renders too, as the retry for a failed write.
+        needs_render = row["status"] in ("approved", "rejected")
+        out = dict(brain_db.set_learning_status(learning_id, "rejected"))
+        _close_task(brain_db, out)
+        if needs_render and render_fn is not None:
+            out["render"] = render_fn(
+                brain_db.list_learnings(profile=profile_name, status="approved")
+            )
+        return out
 
 
 def export_overlay(brain_db, profile_name, existing=None):

@@ -8,11 +8,11 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import generators
 import github_search
 import reddit_search
 import research
 from errors import UpstreamError
+from generators import pulse
 from reddit_search import SearchHealth
 
 _REAL_CLIENT = httpx.AsyncClient
@@ -116,11 +116,11 @@ class TestRedditBlockPage:
     @pytest.mark.asyncio
     async def test_hot_pulse_calls_it_an_outage(self, monkeypatch, brain_db):
         self._reddit(monkeypatch, BLOCK_PAGES[1])
-        monkeypatch.setattr(generators, "_LAST_HOT_PULSE_DELIVERY_AT", None)
-        monkeypatch.setattr(generators, "_is_quiet_hours", lambda *a: False)
+        monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
+        monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: False)
         brain_db.upsert_project("p", "o", "r", topics=["plugin"], subreddits=["a"])
         brain_db.upsert_schedule("hot_pulse", "H", "hot_pulse", "0 * * * *")
-        await generators.hot_pulse_generator(brain_db)
+        await pulse.hot_pulse_generator(brain_db)
         status = brain_db.get_schedule("hot_pulse")["last_status"]
         assert status.startswith("reddit outage")
 

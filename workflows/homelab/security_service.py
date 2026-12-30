@@ -22,6 +22,7 @@ from . import security, service, sources
 from .codes import Cancelled, ConfirmationCodes, InvalidCode, Throttled
 from .config import HomelabConfig
 from .models import WatchState
+from .parse import escape_markdown
 
 CODE_TTL = timedelta(minutes=5)
 MAX_PENDING = 5
@@ -172,11 +173,13 @@ async def propose(
         out["next"] = "Nothing changed. Propose again with dry_run=false to get a code."
         return out
     code = _codes.issue(the_plan, now)
-    # The summary is built from validated, length-capped values and fixed text.
+    # Escaped here and nowhere else: unescaped, the underscores of an entity
+    # id read as italics and the owner approves a name that is not the one
+    # the code applies to.
     with telegram.private():
         sent = await service._send(
             notify,
-            f"ClawRange monitoring change: {the_plan['summary']}\n"
+            f"ClawRange monitoring change: {escape_markdown(the_plan['summary'])}\n"
             f"To apply it, give Claude this code within 5 minutes: {code}\n"
             "Ignore this if you did not ask for it.",
         )

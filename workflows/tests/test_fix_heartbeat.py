@@ -15,7 +15,7 @@ import pytest
 import chat_commands
 import digest
 import heartbeat
-import llm_proxy
+import llm
 import research_router
 import watchdog
 from brain_db import BrainDB
@@ -32,9 +32,7 @@ def db(brain_db):
 def quiet(monkeypatch):
     """A heartbeat with known balance, no proactive layers due and no
     Telegram: only the behaviour under test runs."""
-    monkeypatch.setattr(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
-    )
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=50.0))
     now = time.monotonic()
     heartbeat._proactive_state["stale_tasks"] = now
     heartbeat._proactive_state["llm_thinking"] = now
@@ -97,7 +95,7 @@ class TestWebKeywordsWordBoundary:
 class TestLlmUnavailable:
     def test_work_task_raises_when_llm_unreachable(self, brain_db):
         with (
-            patch.object(llm_proxy, "_llm_call", AsyncMock(return_value=None)),
+            patch.object(llm, "_llm_call", AsyncMock(return_value=None)),
             patch.object(heartbeat, "_build_work_prompt", AsyncMock(return_value="P")),
         ):
             with pytest.raises(heartbeat.LLMUnavailable) as info:
@@ -107,7 +105,7 @@ class TestLlmUnavailable:
     @pytest.mark.usefixtures("quiet")
     def test_outage_repends_task_with_one_digest_line(self, db, brain_db):
         task = db.create_task("Summarize standup notes", source="user")
-        with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value=None)):
+        with patch.object(llm, "_llm_call", AsyncMock(return_value=None)):
             beat(brain_db=brain_db)
             beat(brain_db=brain_db)
         after = db.get_task(task["id"])
@@ -119,7 +117,7 @@ class TestLlmUnavailable:
     @pytest.mark.usefixtures("quiet")
     def test_outage_gives_up_after_retry_limit(self, db, brain_db):
         task = db.create_task("Summarize standup notes")
-        with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value=None)):
+        with patch.object(llm, "_llm_call", AsyncMock(return_value=None)):
             for _ in range(heartbeat.LLM_RETRY_LIMIT):
                 beat(brain_db=brain_db)
         after = db.get_task(task["id"])
@@ -129,9 +127,9 @@ class TestLlmUnavailable:
     @pytest.mark.usefixtures("quiet")
     def test_recovery_completes_and_resets_counter(self, db, brain_db):
         task = db.create_task("Summarize standup notes")
-        with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value=None)):
+        with patch.object(llm, "_llm_call", AsyncMock(return_value=None)):
             beat(brain_db=brain_db)
-        with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value="done")):
+        with patch.object(llm, "_llm_call", AsyncMock(return_value="done")):
             beat(brain_db=brain_db)
         assert db.get_task(task["id"])["status"] == "completed"
         assert task["id"] not in heartbeat._llm_retry_counts
@@ -279,7 +277,7 @@ class TestStaleNudgeDedup:
     def _scan(self, *, brain_db):
         # Bypass the 30-minute timer so each heartbeat runs the stale scan.
         heartbeat._proactive_state.pop("stale_tasks", None)
-        with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value="Looked.")):
+        with patch.object(llm, "_llm_call", AsyncMock(return_value="Looked.")):
             beat(brain_db=brain_db)
 
     def test_three_heartbeats_create_one_nudge(self, db, brain_db):
@@ -319,8 +317,8 @@ class TestStaleNudgeClosesWithLiveQueue:
         draft = db.create_task("[DRAFT] income: weekly strategy review")
         for t in (tome, draft):
             _backdate(db, t["id"], "created_at", 5)
-        llm = AsyncMock(return_value="First, let me check the queue")
-        with patch.object(llm_proxy, "_llm_call", llm):
+        model = AsyncMock(return_value="First, let me check the queue")
+        with patch.object(llm, "_llm_call", model):
             heartbeat._proactive_state.pop("stale_tasks", None)
             beat(brain_db=brain_db)  # creates the nudge
             beat(brain_db=brain_db)  # works it
@@ -331,7 +329,7 @@ class TestStaleNudgeClosesWithLiveQueue:
         assert "tome bridge" in tome_part and tome["id"] in tome_part
         assert draft["id"] in you_part
         assert "clawrange-tome-bridge" in result  # where to look
-        llm.assert_not_awaited()
+        model.assert_not_awaited()
 
     def test_nudge_lists_heartbeat_owned_work_separately(self, db):
         """GIVEN a stale task the heartbeat itself owns (it was skipped,
@@ -365,7 +363,7 @@ class TestAlertDedup:
         db.claim_task(done["id"])
         db.complete_task(done["id"], "ok")
         monkeypatch.setattr(
-            llm_proxy,
+            llm,
             "_circuit_open",
             lambda name, probe=True: name in {"openrouter-free", "claude-sub"},
         )
@@ -373,6 +371,23 @@ class TestAlertDedup:
         descs = [t["description"] for t in db.list_tasks()]
         assert descs.count("Investigate tier recovery: claude-sub") == 1
         assert descs.count("Investigate tier recovery: openrouter-free") == 1
+
+
+class TestTierRecoveryNote:
+    TASK = "Investigate tier recovery: claude-sub"
+
+    def test_recovered_only_after_a_success(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr(llm.time, "monotonic", lambda: now[0])
+        for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+            llm._fail("claude-sub", "HTTP 502")
+        assert "TRIPPED" in heartbeat._status_alert_result(self.TASK, 50.0)
+        now[0] += 600
+        note = heartbeat._status_alert_result(self.TASK, 50.0)
+        assert "recovered" not in note
+        assert "not tried again since it failed (HTTP 502)" in note
+        llm._record_success("claude-sub")
+        assert "recovered" in heartbeat._status_alert_result(self.TASK, 50.0)
 
 
 # ─── #30: unknown balance raises one alert ────────────────────────
@@ -384,10 +399,10 @@ class TestUnknownBalanceAlert:
         monkeypatch.setenv("HEARTBEAT_LLM_SUGGEST", "0")
         monkeypatch.setenv("OPENROUTER_API_KEY", "k")
         monkeypatch.setattr(
-            llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=None)
+            llm, "_check_openrouter_balance", AsyncMock(return_value=None)
         )
         monkeypatch.setattr(
-            llm_proxy, "_balance_status", {"ok_at": None, "error": "HTTP 503"}
+            llm, "_balance_status", {"ok_at": None, "error": "HTTP 503"}
         )
         # Unreadable for longer than the alert threshold.
         monkeypatch.setattr(
@@ -427,7 +442,7 @@ class TestUnknownBalanceAlert:
         with patch.object(heartbeat, "_next_heartbeat_task", return_value=None):
             beat(brain_db=brain_db)
             monkeypatch.setattr(
-                llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=1.0)
+                llm, "_check_openrouter_balance", AsyncMock(return_value=1.0)
             )
             beat(brain_db=brain_db)
         assert any(
@@ -495,6 +510,8 @@ class TestWatchdogRecovery:
         # 08:05 next day: inside the grace period, still no heartbeat.
         assert _check(_chicago(8, 5, day=16), notify) is None
         assert _state(wd)["alerting"] is True
+        for minute in (10, 15):
+            assert _check(_chicago(8, minute, day=16), notify) is None
         # Still dead after the grace: re-alert (yesterday's alert is old).
         assert _check(_chicago(8, 20, day=16), notify) == "realerted"
 
@@ -556,10 +573,9 @@ class TestWatchdogAlertDelivery:
         assert _check(_chicago(10), notify) == "alerted"
         notify.assert_awaited_once()
         assert "no heartbeat for 60m" in notify.await_args.args[0]
-        assert _state(wd) == {
-            "alerting": True,
-            "last_alert_ts": _chicago(10).timestamp(),
-        }
+        state = _state(wd)
+        assert state["alerting"] is True
+        assert state["last_alert_ts"] == _chicago(10).timestamp()
 
     def test_failed_alert_is_logged_and_retried(self, wd, caplog):
         _seen(wd, ts=_chicago(9).timestamp(), done_ts=_chicago(9).timestamp())
@@ -698,7 +714,7 @@ class TestModuleLoggers:
     def test_module_has_its_own_logger(self, module, name):
         assert module.logger.name == name
         source = Path(module.__file__).read_text()
-        assert "llm_proxy.logger" not in source
+        assert "llm.logger" not in source
         assert "print(" not in source
 
     def test_heartbeat_suggestion_logs_under_heartbeat(
@@ -708,7 +724,7 @@ class TestModuleLoggers:
             heartbeat, "_build_thinking_prompt", lambda s, c="", brain_db=None: "p"
         )
         monkeypatch.setattr(
-            llm_proxy, "_llm_call", AsyncMock(return_value="Draft a caching post")
+            llm, "_llm_call", AsyncMock(return_value="Draft a caching post")
         )
         with caplog.at_level(logging.INFO, logger="clawrange.heartbeat"):
             assert asyncio.run(
@@ -717,3 +733,27 @@ class TestModuleLoggers:
         assert [r.name for r in caplog.records if "suggested" in r.getMessage()] == [
             "clawrange.heartbeat"
         ]
+
+
+# ─── Limits from the environment ──────────────────────────────────
+
+
+class TestLimitsFromTheEnvironment:
+    @pytest.mark.parametrize("value", ["0", "-1", "", "x"])
+    def test_a_limit_that_is_no_limit_falls_back(self, monkeypatch, value):
+        monkeypatch.setenv("HEARTBEAT_WORK_DEADLINE", value)
+        assert heartbeat._positive_env("HEARTBEAT_WORK_DEADLINE", 90.0) == 90.0
+
+    def test_a_positive_limit_is_used(self, monkeypatch):
+        monkeypatch.setenv("HEARTBEAT_WORK_DEADLINE", "0.5")
+        assert heartbeat._positive_env("HEARTBEAT_WORK_DEADLINE", 90.0) == 0.5
+
+    @pytest.mark.usefixtures("quiet")
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_a_task_just_claimed_is_not_reaped(self, db, monkeypatch, value):
+        monkeypatch.setenv("HEARTBEAT_ACTIVE_REAP_HOURS", value)
+        task = db.create_task("work in progress")
+        db.claim_task(task["id"])
+        _backdate(db, task["id"], "claimed_at", 1)
+        heartbeat._reap_stale_active(db)
+        assert db.get_task(task["id"])["status"] == "active"

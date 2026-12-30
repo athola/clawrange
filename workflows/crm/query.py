@@ -135,7 +135,8 @@ def _extract_json(text: str) -> dict:
 
 
 async def _default_llm(prompt: str) -> str:
-    from llm_proxy import _llm_call
+    # Local: llm imports tenant_profile, which imports this module (cycle).
+    from llm import _llm_call
 
     return await _llm_call(prompt, max_tokens=300) or ""
 

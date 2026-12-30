@@ -3,9 +3,9 @@
 A heartbeat message never reaches a provider. The handler works the next
 pending task, or invents a grounded one, and reports through the digest.
 Heartbeat-only state (proactive timers, the focus rotation index) and the
-task-result helpers live here. The LLM call, balance and circuit helpers stay
-in `llm_proxy` and are read there at call time, so patches on them keep
-working and this module never touches `llm_proxy` at import time.
+task-result helpers live here. The LLM call, balance and circuit helpers
+live in `llm` and are read there at call time. Never import `llm_proxy` or
+`chat_commands` here: both sit on top of this module.
 """
 
 import asyncio
@@ -20,7 +20,7 @@ from pathlib import Path
 from fastapi.responses import JSONResponse
 
 import digest
-import llm_proxy
+import llm
 import research_router
 import telegram
 import tenant_profile
@@ -61,10 +61,10 @@ _SOUL_MD_PATH = Path(
 # operator approves via /persona/*, and `[DRAFT] income:` is claimed by the
 # operator. `[DRAFT] Comment draft` tasks stay heartbeat-owned: they ask the
 # LLM worker to write the draft that the operator then reviews.
-_TOME_TASK = r"research:tome:|\[research:tome\]|research via tome:"
 _OPERATOR_TASK = r"\[DRAFT\]\s*persona\b|\[DRAFT\]\s*income:"
-_FOREIGN_TASK = re.compile(rf"^\s*({_TOME_TASK}|{_OPERATOR_TASK})", re.IGNORECASE)
-_TOME_TASK_RE = re.compile(rf"^\s*({_TOME_TASK})", re.IGNORECASE)
+_FOREIGN_TASK = re.compile(
+    rf"^\s*({research_router.TOME_TASK}|{_OPERATOR_TASK})", re.IGNORECASE
+)
 
 # Digest lines quote at most this much of a task description; the full
 # text stays on the task (GET /task/{id}).
@@ -152,7 +152,7 @@ def _extract_keywords(text: str) -> set[str]:
 # ─── Task Results Blocked on the Operator ────────────────────────
 
 # A task the model cannot finish without the operator comes back as a long, tidy
-# markdown essay. llm_proxy._is_non_answer() cannot see it: that one only fires
+# markdown essay. reply_filters._is_non_answer() cannot see it: that one only fires
 # under 300 chars and these run past 1000.
 #
 # Match the status declaration in the HEADER, not a request for input
@@ -528,7 +528,7 @@ async def _llm_suggest_task(
     subjects: list[str], context: str = "", *, brain_db
 ) -> str | None:
     """Ask the LLM for one proactive task suggestion."""
-    text = await llm_proxy._llm_call(
+    text = await llm._llm_call(
         _build_thinking_prompt(subjects, context, brain_db=brain_db), max_tokens=100
     )
     if text:
@@ -543,12 +543,12 @@ async def _gather_system_state(brain_db) -> str:
     """Collect current system state for task context."""
     tier_lines = [
         f"  {t['name']}: {t['status']} — {t['description']}"
-        for t in llm_proxy.tier_snapshot()
+        for t in llm.tier_snapshot()
     ]
 
     # Refresh the cache, then describe it (unknown is never shown as a number).
-    await llm_proxy._check_openrouter_balance()
-    balance = llm_proxy.describe_balance()
+    await llm._check_openrouter_balance()
+    balance = llm.describe_balance()
 
     # Task queue summary
     all_tasks = brain_db.list_tasks()
@@ -562,10 +562,10 @@ async def _gather_system_state(brain_db) -> str:
         "CURRENT SYSTEM STATE:\n"
         "Tiers:\n" + "\n".join(tier_lines) + "\n"
         f"OpenRouter balance: {balance} "
-        f"(floor: ${llm_proxy.OPENROUTER_BALANCE_FLOOR:.2f}). "
+        f"(floor: ${llm.OPENROUTER_BALANCE_FLOOR:.2f}). "
         "claude-sub is a separate provider (the Claude subscription) with "
         "its own quota and is not affected by this balance.\n"
-        f"Last tier used: {llm_proxy._last_tier_used or 'none'}\n"
+        f"Last tier used: {llm._last_tier_used or 'none'}\n"
         f"Task queue: {pending} pending, {active} active, {done} done"
     )
 
@@ -722,17 +722,15 @@ async def _llm_work_task(description: str, brain_db) -> str:
     if needs_web:
         logger.info("task needs web search: %r", description[:80])
     max_tok = 1500 if needs_web else 500
-    result = await llm_proxy._llm_call(prompt, max_tokens=max_tok, web_search=needs_web)
-    if not result and needs_web and not await llm_proxy.search_allowed():
+    result = await llm._llm_call(prompt, max_tokens=max_tok, web_search=needs_web)
+    if not result and needs_web and not await llm.search_allowed():
         logger.info("search held by the balance floor; working without web data")
         prompt = await _build_work_prompt(description, brain_db=brain_db)
-        result = await llm_proxy._llm_call(prompt, max_tokens=500)
+        result = await llm._llm_call(prompt, max_tokens=500)
         if result:
             result = f"{SEARCH_HELD_NOTE}\n\n{result}"
     if not result:
-        raise LLMUnavailable(
-            llm_proxy.describe_last_failure() or "no LLM tier answered"
-        )
+        raise LLMUnavailable(llm.describe_last_failure() or "no LLM tier answered")
     logger.info("LLM worked task: %r", result[:100])
     return result
 
@@ -760,7 +758,7 @@ def _balance_unknown_for(remaining: float | None) -> float:
     failing = (
         remaining is None
         and bool(os.getenv("OPENROUTER_API_KEY"))
-        and bool(llm_proxy._balance_status.get("error"))
+        and bool(llm._balance_status.get("error"))
     )
     if not failing:
         _balance_unknown_since = None
@@ -811,7 +809,7 @@ def _stale_queue_result(all_tasks: list[dict]) -> str:
         desc = t["description"][:DESCRIPTION_PREVIEW_CHARS]
         return f"#{t['id']} ({age_txt}) {desc}"
 
-    tome = [t for t in stale if _TOME_TASK_RE.match(t["description"])]
+    tome = [t for t in stale if research_router.TOME_TASK_RE.match(t["description"])]
     yours = [
         t for t in stale if t not in tome and _FOREIGN_TASK.match(t["description"])
     ]
@@ -848,28 +846,31 @@ def _is_status_alert(description: str) -> bool:
 
 def _status_alert_result(description: str, remaining: float | None) -> str:
     """Factual closing note for a status-alert task, from live state."""
-    balance = (
-        f"${remaining:.2f}" if remaining is not None else llm_proxy.describe_balance()
-    )
+    balance = f"${remaining:.2f}" if remaining is not None else llm.describe_balance()
     if remaining is None:
         routing = (
             "free tiers active; paid and search held until the balance can be read"
         )
     elif remaining <= 0:
         routing = "openrouter skipped (depleted), claude-sub carrying traffic"
-    elif remaining <= llm_proxy.OPENROUTER_BALANCE_FLOOR:
+    elif remaining <= llm.OPENROUTER_BALANCE_FLOOR:
         routing = "free tiers active; paid and search held by the balance floor"
     else:
         routing = "openrouter active"
     lowered = description.lower()
     if lowered.startswith(_TIER_RECOVERY_PREFIX.lower()):
         name = description.split(":", 1)[1].strip()
-        if llm_proxy._circuit_open(name, probe=False):
+        if llm._circuit_open(name, probe=False):
             state = "TRIPPED (circuit open)"
+        elif llm._awaiting_retry(name):
+            # The cooldown passed; no call has succeeded since.
+            state = "not tried again since it failed"
+            if cause := llm._tier_failure_reason.get(name):
+                state += f" ({cause})"
         else:
             state = "recovered (circuit closed)"
         return f"Tier {name}: {state}. OpenRouter balance: {balance}."
-    floor = f"${llm_proxy.OPENROUTER_BALANCE_FLOOR:.0f}"
+    floor = f"${llm.OPENROUTER_BALANCE_FLOOR:.0f}"
     return f"Live status: OpenRouter balance {balance} (floor {floor}); {routing}."
 
 
@@ -884,7 +885,7 @@ def _positive_env(name: str, default: float) -> float:
 
 # Total ceiling for one heartbeat task's work, in seconds (env
 # HEARTBEAT_WORK_DEADLINE). OpenClaw's client times out the heartbeat request
-# (see llm_proxy.LLM_CALL_DEADLINE), so stay well under it.
+# (see llm.LLM_CALL_DEADLINE), so stay well under it.
 HEARTBEAT_WORK_DEADLINE_DEFAULT = 90.0
 
 # Heartbeats a task may be re-queued for an LLM outage before it fails
@@ -1062,7 +1063,7 @@ async def _proactive_scan(
             t = brain_db.create_task(desc, priority=2)
             tasks_created.append(t)
 
-    if remaining is not None and remaining < llm_proxy.OPENROUTER_BALANCE_FLOOR:
+    if remaining is not None and remaining < llm.OPENROUTER_BALANCE_FLOOR:
         desc = f"{_LOW_BALANCE_PREFIX} ${remaining:.2f} remaining"
         # Any alert in the last 24h counts, completed or not. The old
         # pending-only dedup re-created the alert every cycle once the
@@ -1074,7 +1075,7 @@ async def _proactive_scan(
     if unknown_for >= BALANCE_UNKNOWN_ALERT_SECS:
         # A balance that cannot be read is not a healthy balance: say
         # so once a day instead of silently skipping the floor check.
-        lookup_error = llm_proxy._balance_status.get("error")
+        lookup_error = llm._balance_status.get("error")
         if not _has_recent_prefix(all_tasks, _BALANCE_UNKNOWN_PREFIX):
             desc = (
                 f"{_BALANCE_UNKNOWN_PREFIX} OpenRouter credits lookup "
@@ -1129,7 +1130,7 @@ async def _flush_digest(
         remaining,
         tripped,
         waiting=_waiting_on_you_lines(all_tasks),
-        balance=llm_proxy.describe_balance(),
+        balance=llm.describe_balance(),
     )
     # Items go straight to Telegram — one message each — before the
     # response returns, so they land ahead of the relayed summary.
@@ -1192,11 +1193,11 @@ async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
     # ── 1. Tier status ──────────────────────────────────────────
     tripped = [
         tier["name"]
-        for tier in llm_proxy.CONFIG["tiers"]
-        if llm_proxy._circuit_open(tier["name"], probe=False)
+        for tier in llm.CONFIG["tiers"]
+        if llm._circuit_open(tier["name"], probe=False)
     ]
 
-    remaining = await llm_proxy._check_openrouter_balance()
+    remaining = await llm._check_openrouter_balance()
     unknown_for = _balance_unknown_for(remaining)
 
     _reap_stale_active(brain_db)
@@ -1253,7 +1254,7 @@ async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
         if digest._digest_due()
         else ""
     ) or QUIET_REPLY
-    resp = llm_proxy._synthetic_response(text)
+    resp = llm._synthetic_response(text)
     # Reached only when the cycle ran to the end; the watchdog alerts when
     # heartbeats keep arriving without this stamp moving.
     digest.record_heartbeat_done()

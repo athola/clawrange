@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 import persona_learning as pl
 from errors import UpstreamError
-from generators import persona_reflect_generator
+from generators.reflection import persona_reflect_generator
 from persona import (
     compose_identity,
     compose_persona,
@@ -100,7 +100,8 @@ def create_persona_router(brain_db, profile_provider, render_targets_fn) -> APIR
 
     @router.post("/persona/render")
     def render():
-        return {"targets": _render(_approved())}
+        with pl.RENDER_LOCK:
+            return {"targets": _render(_approved())}
 
     @router.get("/persona/identity")
     def identity():

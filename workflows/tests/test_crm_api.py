@@ -8,14 +8,19 @@ everything runs offline.
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from connectors import run_connector
+from connectors.base import ConnectorBusy
 from crm.sqlite_adapter import SQLiteCRM
 from crm_api import create_crm_router
-from tests.helpers import LEADS_CSV, crm_profile
+from tests.helpers import LEADS_CSV, crm_profile, lead_spec
 
 
 @pytest.fixture()
@@ -141,17 +146,45 @@ def test_sync_failure_hides_upstream_detail(tmp_path):
     assert "SECRET" not in r.text
 
 
-def test_concurrent_sync_of_same_connector_is_rejected(tmp_path, monkeypatch):
-    import crm_api
-
+def test_a_connector_syncs_once_at_a_time(tmp_path):
+    """GIVEN a sync that is still fetching, as the hourly job runs it
+    WHEN the API or a second job starts the same connector
+    THEN it is refused, another connector runs, and the lock is released."""
     crm = SQLiteCRM(str(tmp_path / "crm.db"))
     crm.init()
+    fetching, release = threading.Event(), threading.Event()
+
+    def slow(request):
+        fetching.set()
+        assert release.wait(10)
+        return httpx.Response(200, text=LEADS_CSV)
+
+    def client(handler):
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    fast = client(lambda r: httpx.Response(200, text=LEADS_CSV))
     app = FastAPI()
-    app.include_router(create_crm_router(crm_profile(), crm, http_client=None))
-    lock = crm_api._connector_lock("portal-leads")
-    lock.acquire()
-    try:
-        r = TestClient(app).post("/crm/sync/portal-leads")
-    finally:
-        lock.release()
-    assert r.status_code == 409
+    app.include_router(create_crm_router(crm_profile(), crm, http_client=fast))
+    api = TestClient(app)
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(run_connector, lead_spec(), crm, http_client=client(slow))
+        try:
+            assert fetching.wait(10)
+            assert api.post("/crm/sync/portal-leads").status_code == 409
+            with pytest.raises(ConnectorBusy, match="already syncing"):
+                run_connector(lead_spec(), crm, http_client=fast)
+            other = {**lead_spec(), "id": "other"}
+            assert run_connector(other, crm, http_client=fast)["written"] == 2
+        finally:
+            release.set()
+        assert job.result(10)["written"] == 2
+    assert api.post("/crm/sync/portal-leads").status_code == 200
+
+
+def test_a_failed_sync_does_not_keep_the_connector_busy(tmp_path):
+    crm = SQLiteCRM(str(tmp_path / "crm.db"))
+    crm.init()
+    http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    for _ in range(2):
+        with pytest.raises(httpx.HTTPStatusError):
+            run_connector(lead_spec(), crm, http_client=http)

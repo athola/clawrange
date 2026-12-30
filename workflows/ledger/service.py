@@ -34,6 +34,8 @@ NOT_CONFIGURED = "The ledger is not configured (no `ledger` block in the profile
 
 _MONTH_RE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])", re.ASCII)
 _INT_RE = re.compile(r"\d{1,9}", re.ASCII)
+# Dashes of any kind (phone keyboards turn "--" into a long one) before a word.
+_OPTION_RE = re.compile(r"[-\u2010-\u2015\u2212]+[A-Za-z]")
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,20 @@ def _pop_flag(tokens: list[str], flag: str) -> str | None:
     value = tokens[i + 1]
     del tokens[i : i + 2]
     return value
+
+
+def _pop_flags(tokens: list[str], *flags: str) -> list[str | None]:
+    """The value of each flag, removed from ``tokens``. Any other word that
+    looks like an option is refused: as note text it would leave a permanent
+    entry with the wrong date or category."""
+    values = [_pop_flag(tokens, flag) for flag in flags]
+    for word in [*(v for v in values if v), *tokens]:
+        if _OPTION_RE.match(word):
+            raise LedgerError(
+                f"cannot read option '{word}'; use {' or '.join(flags)} once,"
+                " then a space and the value (in a note, put a space after a dash)"
+            )
+    return values
 
 
 def _entry_line(row: dict[str, Any]) -> str:
@@ -112,8 +128,7 @@ def totals_lines(totals: dict[str, dict], currency: str) -> list[str]:
 
 
 def _add(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
-    when = _pop_flag(tokens, "--date")
-    category = _pop_flag(tokens, "--cat")
+    when, category = _pop_flags(tokens, "--date", "--cat")
     if len(tokens) < 3:
         return USAGE
     amount, kind, alias, *rest = tokens
@@ -135,7 +150,7 @@ def _add(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
 
 
 def _hours(db, cfg: LedgerConfig, tokens: list[str], today: date) -> str:
-    when = _pop_flag(tokens, "--date")
+    (when,) = _pop_flags(tokens, "--date")
     if len(tokens) < 2:
         return USAGE
     qty, alias, *rest = tokens

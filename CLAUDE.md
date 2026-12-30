@@ -12,7 +12,9 @@ Tailscale and Caddy gateway.
 
 - `docker-compose.yml`: OpenClaw and workflows orchestration
 - `docker-compose.prod.yml`: production overrides (Tailscale binding)
-- `docker-compose.connector.yml`: the optional Claude connector container
+- `docker-compose.connector.yml`: the optional Claude connector container,
+  run as the owner of `data/connector` (`CONNECTOR_USER`, set by
+  `make connector-start`)
 - `openclaw/`: assistant config: `soul.md` (persona) and `soul-ops.md`
   (ops agent), both rendered and gitignored (`make persona PROFILE=<name>`;
   ops comes from `soul-ops.template.md` plus the profile's `assistant.ops`
@@ -29,7 +31,9 @@ Tailscale and Caddy gateway.
   not config; upgrade an older state dir with `doctor --fix` first, see
   `docs/DEPLOYMENT_GUIDE.md`),
   `config/openclaw.json` (rendered over the live config on start by
-  `render-config.js`: agents, Telegram binding, tool policy; no heartbeat
+  `render-config.js`: agents, Telegram binding, tool policy; agents and
+  model providers follow the template, so ones added by hand to the live
+  file are removed on start and named in the log; no heartbeat
   keys, which 2026.11.5+ rejects; keeps dreaming, self-learning and
   cross-conversation recall off; the proxy `apiKey` is an env SecretRef,
   never the token, and `tools.fs.workspaceOnly` keeps agents' file tools in
@@ -45,13 +49,15 @@ Tailscale and Caddy gateway.
     tests import `app`: chat commands and the heartbeat get the brain,
     profile and scheduler from `llm_proxy` off `request.app.state`
   - `tasks_api.py`: `TaskCreate`/`TaskResult`, shared by `/task` and `!task`
-  - `auth.py`: app-wide bearer auth (`PROXY_AUTH_TOKEN`), fails closed on
+  - `auth.py`: app-wide bearer auth; owns `PROXY_AUTH_TOKEN`; fails closed on
     an empty token or the old `generate-a-token-here` placeholder; only
     `GET /healthz`, `GET /healthz/{research,crm,persona,homelab}`, `GET /tier` and
     `GET /sched[/{id}]` are public
   - `http_auth.py`: `auth_headers`, the one builder that turns a
     profile's `auth` block into outbound request headers (connector
     sources and the REST CRM adapter)
+  - `http_body.py`: `json_object`, the JSON-object request body reader
+    shared by the routers
   - `clock.py`: `utcnow_iso`, the timestamp format every store writes
   - `errors.py`: `describe` (names an exception's type, for logs) and
     `http_reason` (URL-free fetch failure), plus `UpstreamError`, raised
@@ -69,12 +75,20 @@ Tailscale and Caddy gateway.
     and the no-vector fallback (overall and per query tag) against
     `baseline.json`. Real-brain mode keeps its golden set under
     `data/retrieval/` (gitignored)
-  - `llm_proxy.py`: OpenAI-compatible chat and embeddings routes, tiered
-    routing (a `preferred` tier, the `claude-sub` subscription, answers
-    alone first unless rate-limited; chat then races the free tiers,
-    background `_llm_call` tries them in order), web-search routing to the OpenRouter `:online` tier,
-    anti-hallucination guard, balance circuit breaker; dispatches chat
-    commands and heartbeats to the modules below
+  - `llm_proxy.py`: the top layer, imported only by `app.py`: OpenAI-compatible
+    chat and embeddings routes, `/commands/run`, message parsing, history
+    filtering, anti-hallucination guard and the chat race (a `preferred`
+    tier, the `claude-sub` subscription, answers alone first unless
+    rate-limited; then the free tiers race); dispatches chat commands and
+    heartbeats to the modules below
+  - `llm.py`: the provider layer: models.json tiers, circuit breaker, balance
+    guard (a balance not read for an hour counts as unknown and holds paid
+    chat and search), failure notes, background `_llm_call` (tiers in order)
+    and web search on the OpenRouter `:online` tier. Holds all tier state;
+    patch its names here. Never imports `llm_proxy`, `heartbeat` or
+    `chat_commands` (`tests/test_import_layers.py`)
+  - `provider_errors.py`, `reply_filters.py`: pure helpers: rate-limit, reset
+    and failure-cause parsing; reply sanitising, garbled and non-answer checks
   - `chat_commands.py`: `/tier`, `!help`, `!task`, `!home`, `!net`, `!persona` (alias
     `!learn`), `/ledger`, `/sched`, `/scan` and `/projects` chat commands
     handled inside the proxy
@@ -86,26 +100,32 @@ Tailscale and Caddy gateway.
     selection and settling, stale-active reaping, proactive scan, thinking
     prompts, soul.md loading) plus the heartbeat-only helpers and state
     moved out of `llm_proxy`; reads the LLM, balance and breaker helpers
-    from `llm_proxy` at call time. A task `active` longer than
+    from `llm` at call time. A task `active` longer than
     `HEARTBEAT_ACTIVE_REAP_HOURS` (default 6) is failed; a task that hits
     an LLM outage goes back to pending and is failed on its 6th outage
     cycle (`LLM_RETRY_LIMIT`), its digest line naming each tier's cause
-    from `llm_proxy.describe_last_failure()`. The `Stale queue:` nudge
+    from `llm.describe_last_failure()`. The `Stale queue:` nudge
     closes from the live queue, never the LLM
   - `digest.py`: hourly heartbeat digest buffer, message planner and the
     heartbeat stamps the watchdog reads. Heartbeat and digest log through
     the `clawrange.*` loggers (`clawrange.heartbeat`, `clawrange.digest`)
   - `research_router.py`: routes heartbeat tasks to the marketing scanners
     and the research orchestrator
-  - `scheduler.py`, `generators.py`: APScheduler jobs and generators
+  - `scheduler.py`: APScheduler jobs. `generators/`: what they run, one
+    module per topic; `__init__.py` holds only the `GENERATORS` registry.
+    `common.py` (status rows, delivery wording) and `post_picks.py` (Reddit
+    picks) are shared, called as `common.name`; `pulse.py` owns the hot
+    pulse's throttle and quiet-hours state. Import everything but
+    `GENERATORS` from its topic module
   - `watchdog.py`: heartbeat watchdog — alerts Telegram directly when
-    OpenClaw heartbeats stall during active hours
+    OpenClaw heartbeats stall during active hours. Time it was not running
+    itself (the machine slept) is not counted as a stall
   - `reddit_search.py`, `github_search.py`: marketing scanners. Reddit
     without all four `REDDIT_*` credentials is retired (`retired()`):
     no request, reported as retired, never as an outage;
     `REDDIT_PUBLIC_FALLBACK=1` restores the keyless path (TR-028)
   - `reddit_web.py`: Reddit threads through the proxy's site-limited web
-    search (`llm_proxy.search_citations`, Parallel engine). The hot pulse
+    search (`llm.search_citations`, Parallel engine). The hot pulse
     uses it while Reddit is retired; freshness comes from post ids
     measured against a clock estimate of today's newest id, from a stored
     mark that only rises (TR-029)
@@ -115,7 +135,9 @@ Tailscale and Caddy gateway.
     `private()`/`notify_private` keep a message off the log (homelab
     confirmation codes). `alerts_api.py` serves `GET /alerts`
   - `alert_catchup.py`: every 5 minutes, sums up messages Telegram never
-    took in one message once it is reachable (TR-033); `connectivity.py`:
+    took in one message once it is reachable (TR-033); a failed report is
+    settled once its `catch_up` schedule delivers a new one before its next
+    regular fire. `connectivity.py`:
     the "is this machine online" probe the homelab watch asks before
     calling Home Assistant or Kuma unreachable
   - `tenant_profile.py`: declarative profile loader/validator/env-resolver
@@ -169,7 +191,7 @@ Tailscale and Caddy gateway.
     track. Fills land at the next bar's raw open. The weekly review gets
     per-track aggregates only, and paper events never count as ledger
     activity
-  - `tests/`: pytest suite (app, brain, llm_proxy, marketing, telegram,
+  - `tests/`: pytest suite (app, brain, llm, llm_proxy, marketing, telegram,
     profile, persona, persona_api, persona_learning, connectors, crm,
     crm_api, lifespan)
 - `deerflow/`: DeerFlow research agent config (optional, OpenRouter)
@@ -190,7 +212,9 @@ Tailscale and Caddy gateway.
   git submodules
 - `scripts/`: Bash scripts for lifecycle and testing. `grant.sh` copies one
   file into `data/openclaw-grants`, the only host files OpenClaw can read
-  (TR-024)
+  (TR-024). `check_env.sh` refuses a `.env` line the shell would run or fail
+  on, and warns about a value it would change, by line and name, before start and every make target that reads
+  `.env`
 - `tests/`: Python validation suite (`validate_stack.py`)
 - `docs/`: testbed and deployment guides, the multi-tenant, homelab
   (`homelab-guide.md`) and research/marketing operator guides,
@@ -235,7 +259,9 @@ Tailscale and Caddy gateway.
 ## Common Commands
 
 ```bash
-make start            # bring up OpenClaw and workflows
+make setup            # hooks and a new .env with both tokens generated
+make start            # build the image (falls back to the existing one), bring up OpenClaw and workflows
+make restart          # dev stack only; brings back a connector that was running
 make start-full       # include DeerFlow
 make start-prod       # bind to 127.0.0.1 and Tailscale IP only
 make test             # run validation suite
@@ -275,7 +301,7 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   process serves; `status` is `ok` or `degraded`, `problems` names the
   broken parts (`db`, `vector_search`, `scheduler`, `profile`), plus
   `brain` (page and vector counts, `vector_search`), `scheduler` and
-  `profile` blocks. Anonymous callers get the problem names but no error
+  `profile` blocks (`profile` also covers a failed seed). Anonymous callers get the problem names but no error
   text; a bearer-token request gets the detail. A maintenance job whose
   last run crashed counts as a `scheduler` problem until it next succeeds
   (`scheduler.failing_jobs`, bearer only) and adds one digest line a day.
@@ -301,7 +327,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   `GET/POST .../links`, `DELETE .../links/{link_id}`, `GET/POST .../tags`,
   `DELETE .../tags/{tag_name}`, `GET .../versions`, `GET .../chunks`,
   `GET .../graph`. See `workflows/brain.py`. Slugs may contain `/`
-  (`client/acme`); search `mode` is `hybrid` (default), `keyword` or
+  (`client/acme`) but not end in a sub-resource name
+  (or `/links/<x>`, `/tags/<x>`); search `mode` is `hybrid` (default), `keyword` or
   `vector`; graph `depth` defaults to 2, capped at 5, and
   at most 500 pages come back (`truncated` says when more were left out). No embeddings route lives
   here: the backfill job writes page vectors, and `POST /v1/embeddings`
@@ -317,7 +344,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `PATCH /sched/{id}` takes `cron`, `kwargs` (an object) and `paused`, alone
   or together: the edit is applied first, the pause or resume last. A bad
   edit is 400 and changes nothing, an unknown field is 422, an unknown id is
-  404. A cron with both day-of-month and day-of-week needs both to match
+  404. A cron with both day-of-month and day-of-week needs both to match.
+  A schedule missing a required kwarg or one that can never fire is 400
 - `POST /scan/reddit`, `POST /scan/github`, `POST /scan/web`: a scan whose
   upstream failed returns 502 with the reason, never an empty 200; a
   retired Reddit returns 503 with the reason
@@ -387,7 +415,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET  /crm/templates`: list available query templates
 - `GET  /crm/leads?status=&limit=`: list leads
 - `POST /crm/sync/{connector_id}`: run a connector now → counts; 502 when rows
-  were fetched and none could be kept
+  were fetched and none could be kept, 409 while that connector is already
+  syncing (API or schedule)
 - `GET  /healthz/crm`: CRM adapter health (`status`, `adapter`, `leads`
   only; never the DB path or REST base URL), connectors and templates;
   503 when the adapter reports an error
@@ -507,8 +536,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - New chat commands go in `workflows/commands/` as a module imported by
   `commands/__init__.py`, plus a `customCommands` entry in `openclaw.json`
   (a test compares the two). Do not add them to `chat_commands.py`.
-- New scheduled generators go in `workflows/generators.py` and must be
-  added to the `GENERATORS` registry.
+- New scheduled generators go in the matching topic module of
+  `workflows/generators/` (or a new one) and must be added to the
+  `GENERATORS` registry in `generators/__init__.py`.
 - New connector kinds go in `workflows/connectors/` and must be registered
   in `connectors/__init__.py` AND mirrored in `tenant_profile.KNOWN_*_KINDS`
   so a profile fails validation at load time, not at first cron fire.

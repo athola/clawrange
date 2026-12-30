@@ -9,25 +9,29 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 import auth
 import embeddings
 import github_search
-import llm_proxy
+import llm
 import reddit_search
 import reddit_web
 import research
+import research_router
 import scheduler as scheduler_mod
 import telegram
 import tenant_profile
 from alerts_api import router as alerts_router
-from brain import create_brain_router
+from brain import Limit, create_brain_router
 from brain_db import BrainDB, TaskStatus
 from crm import get_adapter
 from crm_api import create_crm_router
-from errors import UpstreamError
-from generators import seed_from_profile
+from errors import UpstreamError, describe
+from generators.seeding import seed_from_profile
 from homelab_api import create_homelab_router
 from llm_proxy import router as llm_router
 from persona import render_all
@@ -101,7 +105,9 @@ def init_profile(
     the resolved profile. A profile-load failure (e.g. a misspelled
     ``CLAWRANGE_PROFILE``) does not crash boot: it logs at ERROR, sets
     ``app.state.profile_error`` (``/healthz`` then reports degraded) and leaves
-    the baseline (no seeds, no CRM) untouched. ``http_client`` is injectable so
+    the baseline (no seeds, no CRM) untouched. A failure while seeding is
+    reported the same way and the rest of the profile still loads: the API
+    that can repair the row must come up. ``http_client`` is injectable so
     the connector-sync route can be tested offline.
     """
     app.state.profile_error = None
@@ -121,7 +127,11 @@ def init_profile(
             return None
 
     app.state.profile = profile
-    seed_from_profile(brain_db, profile)
+    try:
+        seed_from_profile(brain_db, profile)
+    except Exception as exc:
+        app.state.profile_error = f"{profile.name}: seeding failed: {describe(exc)}"
+        logger.exception("init_profile: seeding %s failed", profile.name)
 
     # Render the persona only when no soul.md is present, so hand-edits and
     # the marketing verbatim soul are never clobbered on restart. Rendered
@@ -160,7 +170,7 @@ def init_profile(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    auth.warn_if_unset(llm_proxy.PROXY_AUTH_TOKEN)
+    auth.warn_if_unset(auth.PROXY_AUTH_TOKEN)
     brain_db = app.state.brain_db
     # Every message workflows sends to Telegram is also recorded for the
     # connector (TR-030).
@@ -377,13 +387,13 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
 
 @router.get("/tier")
 async def tier_status():
-    tiers = llm_proxy.tier_snapshot()
-    await llm_proxy._check_openrouter_balance()  # refresh the cache
+    tiers = llm.tier_snapshot()
+    await llm._check_openrouter_balance()  # refresh the cache
     return {
         "tiers": tiers,
-        "last_used": llm_proxy._last_tier_used or "none",
-        "balance_remaining": llm_proxy.describe_balance(),
-        "balance_floor": f"${llm_proxy.OPENROUTER_BALANCE_FLOOR:.2f}",
+        "last_used": llm._last_tier_used or "none",
+        "balance_remaining": llm.describe_balance(),
+        "balance_floor": f"${llm.OPENROUTER_BALANCE_FLOOR:.2f}",
         "paid_auto_fallback": "off",
     }
 
@@ -392,13 +402,13 @@ async def tier_status():
 async def tier_notify():
     """Send tier status to Telegram — hit this endpoint to get status in chat."""
     lines = ["*Tier Status*\n"]
-    lines += [f"  [{t['status']}] {t['name']}" for t in llm_proxy.tier_snapshot()]
+    lines += [f"  [{t['status']}] {t['name']}" for t in llm.tier_snapshot()]
 
-    await llm_proxy._check_openrouter_balance()  # refresh the cache
-    floor = llm_proxy.OPENROUTER_BALANCE_FLOOR
-    lines.append(f"\nBalance: {llm_proxy.describe_balance()} (floor: ${floor:.2f})")
-    lines.append(f"Last used: {llm_proxy._last_tier_used or 'none'}")
-    lines.append("Paid fallback: off (send !paid or !claude to enable)")
+    await llm._check_openrouter_balance()  # refresh the cache
+    floor = llm.OPENROUTER_BALANCE_FLOOR
+    lines.append(f"\nBalance: {llm.describe_balance()} (floor: ${floor:.2f})")
+    lines.append(f"Last used: {llm._last_tier_used or 'none'}")
+    lines.append("Paid fallback: off (add !paid at the end of a message to use it)")
 
     text = "\n".join(lines)
     with telegram.alert_source("tier"):
@@ -647,7 +657,7 @@ class RedditScan(BaseModel):
     topic: str = ""
     subreddits: list[str] | None = None
     project_slug: str | None = None
-    since: str = "7d"
+    since: str = Field(default="7d", pattern=reddit_search.SINCE_PATTERN)
     limit: int = Field(default=25, ge=1)
     deliver_to_telegram: bool = True
 
@@ -718,7 +728,12 @@ async def scan_github(body: GithubScan, brain_db: Brain):
         traffic = await github_search.get_self_traffic(
             project["owner"], project["repo"]
         )
-        return {"traffic": traffic.model_dump() if traffic else None}
+        if traffic is None:
+            reason = await research_router.traffic_unavailable(
+                project["owner"], project["repo"]
+            )
+            raise HTTPException(status_code=502, detail=reason)
+        return {"traffic": traffic.model_dump()}
 
     topic = body.topic
     if not topic:
@@ -755,7 +770,7 @@ async def scan_web(body: WebScan):
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
 
-    result = await llm_proxy._llm_call(prompt, max_tokens=1500, web_search=True)
+    result = await llm._llm_call(prompt, max_tokens=1500, web_search=True)
     if not result:
         raise _bad_gateway("web search", "no tier returned a result")
     return {"result": result, "query": prompt}
@@ -774,7 +789,7 @@ class ResearchRequest(BaseModel):
     channels: list[research.ResearchChannel] | None = None
     subreddits: list[SubredditName] | None = None
     limit: int = Field(default=10, ge=1)
-    since: str = "30d"
+    since: str = Field(default="30d", pattern=reddit_search.SINCE_PATTERN)
     min_stars: int = 50
 
 
@@ -845,7 +860,7 @@ def healthz_research():
 
 
 @router.get("/research/sessions")
-def list_research_sessions(brain_db: Brain, limit: int = 25):
+def list_research_sessions(brain_db: Brain, limit: Limit = 25):
     """List recent research sessions, newest first."""
     sessions = brain_db.list_research_sessions(limit=limit)
     return {"sessions": sessions, "total": len(sessions)}
@@ -858,6 +873,36 @@ def get_research_session(session_id: str, brain_db: Brain):
     if not session:
         raise HTTPException(status_code=404, detail="Research session not found")
     return session
+
+
+# ─── Text That Cannot Be Stored ───────────────────────────────────
+
+
+async def _refuse_half_character(request: Request, exc: Exception) -> JSONResponse:
+    """422 for a JSON body holding half an emoji (a lone UTF-16 surrogate).
+
+    Text cut by length in JavaScript ends in one. It cannot be encoded, so
+    neither SQLite nor a response takes it. Raised by anything else, the
+    error stays a server error.
+    """
+    # Starlette's cached body. Reading it here instead would wait for ever on
+    # a request whose body was never sent, or is already consumed.
+    body = getattr(request, "_json", None)
+    try:
+        json.dumps(body, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        detail = "text holds half a character (a lone surrogate, often a cut emoji)"
+        return JSONResponse(status_code=422, content={"detail": detail})
+    raise exc
+
+
+async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
+    """FastAPI's 422, which repeats the input and so can fail on it too."""
+    assert isinstance(exc, RequestValidationError)
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError as encode_exc:
+        return await _refuse_half_character(request, encode_exc)
 
 
 # ─── App Factory ──────────────────────────────────────────────────
@@ -883,6 +928,8 @@ def create_app(brain_db: BrainDB | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    app.add_exception_handler(UnicodeEncodeError, _refuse_half_character)
+    app.add_exception_handler(RequestValidationError, _validation_error)
     db = brain_db if brain_db is not None else open_brain()
     app.state.brain_db = db
 

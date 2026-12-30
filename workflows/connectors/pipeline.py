@@ -4,18 +4,39 @@
 in order against the supplied CRM adapter, and returns
 ``{fetched, kept, written}`` counts. ``http_client`` is injectable so the
 source stage can be driven by an ``httpx.MockTransport`` in tests.
+
+One connector runs once at a time, whoever starts it: two runs against a REST
+CRM would both miss a new lead and both create it. The second one raises
+``ConnectorBusy`` instead of waiting, so no caller can block or deadlock.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 
-from .base import NothingKept
+from .base import ConnectorBusy, NothingKept
 
 logger = logging.getLogger("clawrange.connectors.pipeline")
 
 
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
 def run_connector(spec: dict, crm, *, http_client=None) -> dict:
+    connector_id = str(spec.get("id", "?"))
+    with _locks_guard:
+        lock = _locks.setdefault(connector_id, threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise ConnectorBusy(f"connector '{connector_id}' is already syncing")
+    try:
+        return _run(spec, crm, http_client)
+    finally:
+        lock.release()
+
+
+def _run(spec: dict, crm, http_client) -> dict:
     from . import SINKS, SOURCES, TRANSFORMS
 
     src_spec = spec.get("source") or {}

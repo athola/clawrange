@@ -305,29 +305,31 @@ async def _feed_search(
 # ─── Time Filter Parsing ────────────────────────────────────────────
 
 
-# Duration -> (Reddit time_filter bucket, hours for the precise client-side
-# cutoff). Reddit has no sub-hour time_filter, so 5m/15m request the 'hour'
-# bucket and the caller post-filters by created_utc.
-_SINCE: dict[str, tuple[str, float]] = {
-    "5m": ("hour", 5 / 60),
-    "15m": ("hour", 15 / 60),
-    "1h": ("hour", 1),
-    "24h": ("day", 24),
-    "7d": ("week", 168),
-    "30d": ("month", 720),
-    "365d": ("year", 8760),
-}
-_SINCE_DEFAULT = _SINCE["7d"]
+# Reddit's time_filter buckets, by the hours each covers. The caller's exact
+# window is applied client-side, so the search asks for the smallest bucket
+# that holds it.
+_BUCKETS = ((1, "hour"), (24, "day"), (168, "week"), (720, "month"), (8760, "year"))
+SINCE_PATTERN = r"^([1-9][0-9]{0,3})([mhd])$"
+_SINCE = re.compile(SINCE_PATTERN)
+_UNIT_HOURS = {"m": 1 / 60, "h": 1.0, "d": 24.0}
+
+
+def _parse_since_hours(since: str) -> float:
+    """Duration ("15m", "24h", "90d"; m is minutes) -> hours.
+
+    Raises ValueError for anything else: reading an unknown value as a week
+    would answer a different question without saying so.
+    """
+    match = _SINCE.fullmatch(since)
+    if not match:
+        raise ValueError(f"since must look like 15m, 24h or 30d, not {since[:20]!r}")
+    return int(match[1]) * _UNIT_HOURS[match[2]]
 
 
 def _parse_since(since: str) -> str:
     """Duration string -> asyncpraw/Reddit time_filter value."""
-    return _SINCE.get(since, _SINCE_DEFAULT)[0]
-
-
-def _parse_since_hours(since: str) -> float:
-    """Duration string -> hours for client-side filtering."""
-    return _SINCE.get(since, _SINCE_DEFAULT)[1]
+    hours = _parse_since_hours(since)
+    return next((name for top, name in _BUCKETS if hours <= top), "all")
 
 
 def _cutoff(since: str) -> datetime:
