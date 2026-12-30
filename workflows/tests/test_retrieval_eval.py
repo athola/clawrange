@@ -220,8 +220,32 @@ class TestFixtureGate:
         cfg = next(c for c in rev.DEFAULT_MATRIX if c.name == name)
         current = rev.evaluate(corpus, cases, [cfg], cache)[name]
         base = baseline["configs"][name]
-        failures = rev.gate(base["mean"], current.mean, base["by_tag"], current.by_tag)
+        failures = rev.gate(
+            base["mean"],
+            current.mean,
+            base["by_tag"],
+            current.by_tag,
+            baseline_queries=baseline.get("queries"),
+            queries=len(current.per_query),
+        )
         assert failures == [], failures
+
+    @pytest.mark.parametrize("stored", [72, None])
+    def test_a_changed_golden_set_is_named_as_that(self, stored):
+        """A removed case moves the means, though no search got worse, and a
+        file without a count cannot vouch for its means."""
+        base = {m: 0.9861 for m in rev.METRICS}
+        now = {m: 0.9859 for m in rev.METRICS}
+        failures = rev.gate(base, now, baseline_queries=stored, queries=71)
+        assert len(failures) == 1
+        assert "golden set changed" in failures[0] and "71" in failures[0]
+        # Better means do not hide it either.
+        assert rev.gate(now, base, baseline_queries=stored, queries=71) == failures
+
+    def test_a_small_fall_shows_two_different_numbers(self):
+        base = {m: 0.9861 for m in rev.METRICS}
+        now = dict(base, **{"hit@3": 0.9859})
+        assert rev.gate(base, now) == ["hit@3 fell from 0.9861 to 0.9859"]
 
     def test_one_query_regression_fails_the_gate(self):
         base = {m: 0.5 for m in rev.METRICS}
@@ -235,7 +259,7 @@ class TestFixtureGate:
         better = dict(base, **{"hit@1": 0.6})
         tags = {"lexical": {"hit@1": 0.9}, "semantic": {"hit@1": 0.7}}
         failures = rev.gate(base, better, base_tags, tags)
-        assert failures == ["lexical hit@1 fell from 1.000 to 0.900"]
+        assert failures == ["lexical hit@1 fell from 1.0000 to 0.9000"]
 
     def test_production_config_mirrors_real_defaults(self):
         """The gate copies production's knobs into SearchConfig; if the real
@@ -556,6 +580,44 @@ class TestMain:
         out = capsys.readouterr().out
         assert "production" in out and "no-vectors" in out
 
+    @pytest.mark.parametrize("dim", [512, 768])
+    def test_main_leaves_out_sizes_the_cache_is_too_small_for(
+        self, fixtures_copy, capsys, monkeypatch, dim
+    ):
+        """GIVEN vectors made with a small EMBED_DIM
+        WHEN main runs
+        THEN the larger sizes are named as left out and the rest is scored."""
+        names = ("production", "dim-512", "dim-1024")
+        monkeypatch.setattr(
+            rev, "DEFAULT_MATRIX", [c for c in rev.DEFAULT_MATRIX if c.name in names]
+        )
+        path = fixtures_copy / "vectors.json"
+        full = rev.VectorCache.load(str(path))
+        small = rev.VectorCache(str(path), full.model, dim)
+        corpus = rev.load_pages(str(fixtures_copy / "corpus.json"))
+        cases = rev.load_cases(str(fixtures_copy / "golden.json"))
+        for text in rev.texts_needed(corpus, cases, rev.DEFAULT_MATRIX):
+            small.put(text, rev.truncate(full.get(text), dim))
+        small.save()
+        assert rev.main(["--fixtures", str(fixtures_copy)]) == 0
+        out = capsys.readouterr().out
+        assert f"left out, larger than the cached {dim} dimensions: dim-1024" in out
+        assert "\ndim-512 " in out and "\ndim-1024 " not in out
+
+    def test_check_truncation_skips_sizes_above_the_cache(
+        self, fixtures_copy, capsys, monkeypatch
+    ):
+        full = rev.VectorCache.load(str(fixtures_copy / "vectors.json"))
+        asked = []
+        monkeypatch.setattr(
+            rev, "check_truncation", lambda c, t, dim: asked.append(dim) or 1.0
+        )
+        monkeypatch.setattr(rev.VectorCache, "load", lambda path: full)
+        monkeypatch.setattr(full, "dim", 768)
+        # The scores are not the point: stop at the cache misses.
+        rev.main(["--fixtures", str(fixtures_copy), "--check-truncation"])
+        assert asked == [512]
+
     def test_main_reports_cache_misses_and_fails(self, fixtures_copy, capsys):
         """GIVEN a vector cache missing every text
         WHEN main runs
@@ -579,6 +641,7 @@ class TestMain:
         assert set(body["configs"]) == set(rev.GATED_CONFIGS)
         with open(os.path.join(FIXTURES, "baseline.json")) as f:
             committed = json.load(f)
+        assert body["queries"] == committed["queries"]
         for name in rev.GATED_CONFIGS:
             written = body["configs"][name]["mean"]
             assert rev.gate(committed["configs"][name]["mean"], written) == []
@@ -655,6 +718,7 @@ class TestMain:
         monkeypatch.setattr(
             rev, "DEFAULT_MATRIX", [rev.SearchConfig("production", dim=4)]
         )
+        monkeypatch.setattr(rev, "TRUNCATION_DIMS", (2,))
         argv = [
             "--brain",
             str(brain),
@@ -667,6 +731,6 @@ class TestMain:
         ]
         assert rev.main(argv) == 0
         out = capsys.readouterr().out
-        assert "embedded" in out and "truncated-vs-native cosine at 512" in out
+        assert "embedded" in out and "truncated-vs-native cosine at 2" in out
         assert "2 pages, 1 queries" in out
         assert vectors.exists()

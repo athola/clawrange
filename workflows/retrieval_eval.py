@@ -501,6 +501,9 @@ def gate(
     current: dict[str, float],
     baseline_tags: dict[str, dict[str, float]] | None = None,
     current_tags: dict[str, dict[str, float]] | None = None,
+    *,
+    baseline_queries: int | None = None,
+    queries: int | None = None,
 ) -> list[str]:
     """Return one message per gated metric that fell below the baseline.
 
@@ -508,15 +511,24 @@ def gate(
     on semantic questions cannot hide a loss on lexical ones. A deliberate
     trade is made by rewriting baseline.json with --write-baseline in the
     same change.
+
+    Means over different golden sets say nothing about the search, so another
+    number of queries is the only thing reported then.
     """
+    if queries != baseline_queries:
+        return [
+            f"golden set changed: {queries} queries, the baseline has "
+            f"{baseline_queries}; check the scores and rewrite it with "
+            "--write-baseline"
+        ]
     failures = []
     for m in GATED_METRICS:
         if current[m] < baseline[m] - GATE_EPSILON:
-            failures.append(f"{m} fell from {baseline[m]:.3f} to {current[m]:.3f}")
+            failures.append(f"{m} fell from {baseline[m]:.4f} to {current[m]:.4f}")
     for tag, base in sorted((baseline_tags or {}).items()):
         now = (current_tags or {}).get(tag, {}).get("hit@1", 0.0)
         if now < base["hit@1"] - GATE_EPSILON:
-            failures.append(f"{tag} hit@1 fell from {base['hit@1']:.3f} to {now:.3f}")
+            failures.append(f"{tag} hit@1 fell from {base['hit@1']:.4f} to {now:.4f}")
     return failures
 
 
@@ -583,6 +595,34 @@ def format_report(report: dict[str, Result], baseline: str = "production") -> st
     return "\n".join(lines)
 
 
+TRUNCATION_DIMS = (512, 1024)  # the sizes --check-truncation compares
+
+
+def _fitting_configs(dim: int) -> list[SearchConfig]:
+    """The matrix without the sizes the cached vectors are too small for:
+    truncation only goes down."""
+    configs = [c for c in DEFAULT_MATRIX if (c.dim or dim) <= dim]
+    if left_out := [c.name for c in DEFAULT_MATRIX if c not in configs]:
+        print(
+            f"left out, larger than the cached {dim} dimensions: {', '.join(left_out)}"
+        )
+    return configs
+
+
+def _write_baseline(fixtures: str, report: dict[str, Result]) -> None:
+    body = {
+        "queries": len(report["production"].per_query),
+        "configs": {
+            name: {"mean": report[name].mean, "by_tag": report[name].by_tag}
+            for name in GATED_CONFIGS
+        },
+    }
+    with open(os.path.join(fixtures, "baseline.json"), "w") as f:
+        json.dump(body, f, indent=2)
+        f.write("\n")
+    print("\nwrote baseline.json")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Offline retrieval evaluation.")
     ap.add_argument("--fixtures", default=FIXTURES)
@@ -631,11 +671,12 @@ def main(argv: list[str] | None = None) -> int:
         os.makedirs(os.path.dirname(vec_path) or ".", exist_ok=True)
         cache = VectorCache(vec_path, cfg.model, cfg.dim)
 
-    needed = texts_needed(pages, cases, DEFAULT_MATRIX)
+    configs = _fitting_configs(cache.dim)
+    needed = texts_needed(pages, cases, configs)
     if args.refresh:
         print(f"embedded {_refresh(cache, needed)} new texts")
     if args.check_truncation:
-        for dim in (512, 1024):
+        for dim in (d for d in TRUNCATION_DIMS if d <= cache.dim):
             cos = check_truncation(cache, cases[0].query, dim)
             print(f"truncated-vs-native cosine at {dim}: {cos:.4f}")
     missing = cache.missing(needed)
@@ -643,20 +684,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(missing)} texts have no cached vector; run with --refresh")
         return 1
 
-    report = evaluate(pages, cases, DEFAULT_MATRIX, cache)
+    report = evaluate(pages, cases, configs, cache)
     print(f"{len(pages)} pages, {len(cases)} queries, model {cache.model}\n")
     print(format_report(report))
     if args.write_baseline:
-        body = {
-            "configs": {
-                name: {"mean": report[name].mean, "by_tag": report[name].by_tag}
-                for name in GATED_CONFIGS
-            }
-        }
-        with open(os.path.join(args.fixtures, "baseline.json"), "w") as f:
-            json.dump(body, f, indent=2)
-            f.write("\n")
-        print("\nwrote baseline.json")
+        _write_baseline(args.fixtures, report)
     return 0
 
 
