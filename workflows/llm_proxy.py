@@ -1073,14 +1073,18 @@ async def _wait_for_reset(
             llm._circuit_state.pop(name, None)
 
 
+def _retry_advice(forced: bool) -> str:
+    """What to do about a missing answer; a forced tier was the user's choice."""
+    if forced:
+        return "Try again later."
+    return (
+        "Add !paid at the end of your message to use the paid tier, or try again later."
+    )
+
+
 def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
     """What the user reads when every tier called has failed."""
-    retry = (
-        "Try again later."
-        if forced
-        else "Add !paid at the end of your message to use the paid tier, or try "
-        "again later."
-    )
+    retry = _retry_advice(forced)
     if all(why.startswith("rate-limited") for why in raced.values()):
         return llm._synthetic_response(
             f"I'm temporarily on pause — the API tiers are rate-limited right now. "
@@ -1120,7 +1124,7 @@ async def _handle_non_streaming(
         return llm._synthetic_response(
             "I'm temporarily on pause — no LLM tiers are available right now"
             + (f" ({llm._failure_summary(failures)})" if failures else "")
-            + ". Try again later."
+            + f". {_retry_advice(forced)}"
         )
 
     called = [t["name"] for t in llm._preferred_first(available)]
@@ -1150,7 +1154,11 @@ async def _handle_non_streaming(
     if _attempt == 0 and (wait := _retry_wait(resets)) is not None:
         await _wait_for_reset(wait, resets, status_msg_id)
         return await _handle_non_streaming(
-            body, forced_tier, _attempt=1, status_msg_id=status_msg_id
+            body,
+            forced_tier,
+            _attempt=1,
+            status_msg_id=status_msg_id,
+            deferred=deferred,
         )
 
     print(f"[PROXY] all tiers exhausted: {failures}", flush=True)

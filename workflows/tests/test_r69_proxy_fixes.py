@@ -21,6 +21,7 @@ from tests.helpers import ok_reply
 FREE, SUB = "openrouter-free", "claude-sub"
 BODY = {"messages": [{"role": "user", "content": "hi"}]}
 GOOD = {"Authorization": "Bearer t"}
+DEFERRAL = "Let me do my full startup sequence first."
 REAL_CHECK = llm._check_openrouter_balance  # the fixture below fakes it
 
 
@@ -245,6 +246,45 @@ async def test_a_huge_reset_header_on_the_preferred_tier_still_races(monkeypatch
         },
     )
     assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
+
+
+# ─── What the user reads when nothing answered ───────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forced", [None, "openrouter-free"])
+async def test_no_tier_available_names_the_paid_way_out(monkeypatch, forced):
+    """As when every tier failed: !paid is offered unless a tier was forced."""
+    monkeypatch.setattr(llm_proxy, "_available_tiers", AsyncMock(return_value=([], {})))
+    reply = _text(await llm_proxy._handle_non_streaming(dict(BODY), forced))
+    assert "no LLM tiers are available" in reply
+    assert ("!paid" in reply) is (forced is None)
+    assert "ry again later." in reply
+
+
+def test_a_deferral_from_the_retry_survives_the_deadline(client, monkeypatch):
+    """The retry after a rate limit keeps its deferral for the caller, which
+    returns it when the deadline ends the wait for the other tier."""
+    seen = {"claude-sub": 0, "openrouter": 0}
+
+    async def fake(provider, models, body, api_key, deadline=None):
+        seen[provider] += 1
+        if seen[provider] == 1:
+            return _limited(retry_after="2")
+        if provider == "openrouter":
+            await asyncio.sleep(30)
+        return ok_reply(DEFERRAL)
+
+    assert reply_filters._is_non_answer(DEFERRAL)
+    monkeypatch.setattr(llm, "_call_provider", fake)
+    monkeypatch.setattr(llm_proxy, "REQUEST_DEADLINE", 3)
+    resp = client.post(
+        "/v1/chat/completions",
+        json=dict(BODY),
+        headers=GOOD,
+    )
+    assert seen == {"claude-sub": 2, "openrouter": 2}
+    assert resp.json()["choices"][0]["message"]["content"] == DEFERRAL
 
 
 # ─── finish_reason ───────────────────────────────────────────────────

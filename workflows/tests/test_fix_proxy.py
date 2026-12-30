@@ -251,7 +251,7 @@ class TestSearchGuard:
     def test_search_timeout_counts_as_failure(self, keys, monkeypatch):
         monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", 0.1)
 
-        async def hang(*args):
+        async def hang(*args, **kwargs):
             await asyncio.sleep(5)
 
         with patch_balance(50.0), patch.object(llm, "_call_provider", hang):
@@ -292,24 +292,29 @@ class TestBackgroundAttemptTimeout:
     def test_overall_deadline_records_the_inflight_tier(self, keys, monkeypatch):
         monkeypatch.setattr(llm, "LLM_CALL_DEADLINE", 0.2)
 
-        async def hang(*args):
+        async def hang(*args, **kwargs):
             await asyncio.sleep(5)
 
         with patch_balance(50.0), patch.object(llm, "_call_provider", hang):
             assert asyncio.run(llm._llm_call("q")) is None
-        assert llm._circuit_state["openrouter-free"]["failures"] == 1
+        assert llm._circuit_state["claude-sub"]["failures"] == 1
+        assert "openrouter-free" not in llm._circuit_state
 
     def test_chat_tier_timeout_records_failure(self, keys, monkeypatch):
         monkeypatch.setattr(llm, "PROVIDER_TIMEOUT", 0.1)
 
-        async def hang(*args):
+        async def hang(*args, **kwargs):
             await asyncio.sleep(2)
             return ok_reply()
 
         tier = llm.CONFIG["tiers"][1]
         with patch.object(llm, "_call_provider", hang):
-            resp, rl = asyncio.run(llm_proxy._try_single_tier(tier, BODY))
+            failures: dict[str, str] = {}
+            resp, rl = asyncio.run(
+                llm_proxy._try_single_tier(tier, BODY, failures=failures)
+            )
         assert resp is None and rl is None
+        assert failures == {tier["name"]: "no reply within 0.1s"}
         assert llm._circuit_state[tier["name"]]["failures"] == 1
 
 
