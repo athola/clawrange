@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import telegram
@@ -61,15 +61,16 @@ def _ledger_config(profile_name: str | None):
 
 
 def _last_income_review_at(brain_db) -> str:
-    """created_at of the newest income review task, else 7 days ago."""
+    """created_at of the newest income review that was done or is being
+    worked on, "" when there is none. A cancelled or failed one reviewed
+    nothing, so its entries are still to come."""
     stamps = [
         t["created_at"]
-        for t in brain_db.list_tasks()
+        for status in ("completed", "active")
+        for t in brain_db.list_tasks(status=status)
         if (t.get("description") or "").startswith(INCOME_REVIEW_DESC)
     ]
-    if stamps:
-        return max(stamps)
-    return (datetime.now(UTC) - timedelta(days=7)).isoformat()
+    return max(stamps, default="")
 
 
 async def income_review_generator(
@@ -115,20 +116,22 @@ async def income_review_generator(
         # TR-022: a review with nothing recorded is a nudge, decided here in
         # code, never an LLM draft. The task carries aggregates only.
         since = _last_income_review_at(brain_db)
+        when = f"since {since[:10]}" if since else "yet"
         if ledger_store.count_since(brain_db, since) == 0:
-            logger.info("income_review: no ledger entries since %s, nudging", since)
+            logger.info("income_review: no ledger entries %s, nudging", when)
             if not await telegram.notify(
-                f"No ledger entries since {since[:10]}. Log with /ledger add "
+                f"No ledger entries {when}. Log with /ledger add "
                 "<amount> income|expense <alias> (or /ledger hours <h> <alias>)."
             ):
                 logger.warning("income_review: telegram nudge failed")
-                record(f"FAILED telegram nudge (no ledger entries since {since[:10]})")
+                record(f"FAILED telegram nudge (no ledger entries {when})")
                 return
-            record(f"nudged: no ledger entries since {since[:10]}")
+            record(f"nudged: no ledger entries {when}")
             return
-        totals = ledger_store.totals(brain_db, since=since)
+        totals = ledger_store.totals(brain_db, since=since or None)
         lines = ledger_service.totals_lines(totals, cfg.currency)
-        description += f" Ledger since {since[:10]}: " + "; ".join(lines) + "."
+        covers = f" since {since[:10]}" if since else ", all entries"
+        description += f" Ledger{covers}: " + "; ".join(lines) + "."
     paper_lines = _paper_lines(brain_db, profile_name)
     if paper_lines:
         description += (
