@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import os
 
-import llm_proxy
+import llm
 import persona_learning as pl
 import tenant_profile
 from generators import common
@@ -42,7 +42,7 @@ async def persona_reflect_generator(
         "have not been given any conversation, so do not claim to have seen "
         "one. Reply with a single imperative sentence, or 'none'."
     )
-    reply = await llm_proxy._llm_call(prompt, max_tokens=80)
+    reply = await llm._llm_call(prompt, max_tokens=80)
     status = _queue_reflection(brain_db, profile_name, reply)
     common._record_status(brain_db, schedule_id, status)
     logger.info("persona_reflect: %s", status)

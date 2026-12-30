@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import llm_proxy
+import llm
 import research
 import research_router
 from research import Finding
@@ -33,9 +33,7 @@ def _finding(channel: str, url: str, title: str = "t", **kw) -> Finding:
 def web_reply(monkeypatch):
     """The real web-search path, with only the provider's HTTP call faked."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
-    monkeypatch.setattr(
-        llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
-    )
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=50.0))
     message = {
         "content": PROSE,
         "annotations": [
@@ -47,7 +45,7 @@ def web_reply(monkeypatch):
     async def call(*args, **kwargs):
         return httpx.Response(200, json={"choices": [{"message": message}]})
 
-    monkeypatch.setattr(llm_proxy, "_call_provider", call)
+    monkeypatch.setattr(llm, "_call_provider", call)
 
 
 class TestSourcesSurvive:

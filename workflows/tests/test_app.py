@@ -6,7 +6,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import llm_proxy
+import llm
 from brain_db import BrainDB
 from chat_commands import _extract_task_command
 from persona_api import create_persona_router
@@ -50,16 +50,16 @@ class TestTierStatus:
     THEN it returns tier list with status markers and balance info."""
 
     @patch(
-        "llm_proxy._check_openrouter_balance",
+        "llm._check_openrouter_balance",
         new_callable=AsyncMock,
         return_value=12.50,
     )
-    @patch("llm_proxy._last_tier_used", "claude-sub")
+    @patch("llm._last_tier_used", "claude-sub")
     def test_returns_tier_list(self, _mock_balance, monkeypatch, client):
-        # /tier renders llm_proxy.describe_balance(), which reads the cache
+        # /tier renders llm.describe_balance(), which reads the cache
         # the (mocked) balance check would have filled.
         monkeypatch.setenv("OPENROUTER_API_KEY", "k")
-        monkeypatch.setitem(llm_proxy._balance_cache, "remaining", 12.50)
+        monkeypatch.setitem(llm._balance_cache, "remaining", 12.50)
         r = client.get("/tier")
         assert r.status_code == 200
         data = r.json()
@@ -74,24 +74,20 @@ class TestTierStatus:
             assert "status" in tier
             assert "description" in tier
 
-    @patch(
-        "llm_proxy._check_openrouter_balance", new_callable=AsyncMock, return_value=None
-    )
-    @patch("llm_proxy._last_tier_used", None)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock, return_value=None)
+    @patch("llm._last_tier_used", None)
     def test_handles_unconfigured_balance(self, _mock_balance, client):
         r = client.get("/tier")
         data = r.json()
         assert data["balance_remaining"] == "not configured"
         assert data["last_used"] == "none"
 
-    @patch(
-        "llm_proxy._check_openrouter_balance", new_callable=AsyncMock, return_value=5.0
-    )
-    @patch("llm_proxy._last_tier_used", None)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock, return_value=5.0)
+    @patch("llm._last_tier_used", None)
     def test_tripped_tier_shows_tripped(self, _mock_balance, client):
         # Trip the circuit breaker for a tier
-        llm_proxy._circuit_state["openrouter-free"] = {
-            "failures": llm_proxy.CIRCUIT_FAILURE_THRESHOLD,
+        llm._circuit_state["openrouter-free"] = {
+            "failures": llm.CIRCUIT_FAILURE_THRESHOLD,
             "last_failure": __import__("time").monotonic(),
         }
         try:
@@ -99,7 +95,7 @@ class TestTierStatus:
             tiers = {t["name"]: t["status"] for t in r.json()["tiers"]}
             assert tiers.get("openrouter-free") == "TRIPPED"
         finally:
-            llm_proxy._circuit_state.clear()
+            llm._circuit_state.clear()
 
 
 # ─── Tier Notify ─────────────────────────────────────────────────
@@ -111,10 +107,8 @@ class TestTierNotify:
     THEN it formats a status message and sends it via Telegram."""
 
     @patch("app.notify", new_callable=AsyncMock, return_value=True)
-    @patch(
-        "llm_proxy._check_openrouter_balance", new_callable=AsyncMock, return_value=8.00
-    )
-    @patch("llm_proxy._last_tier_used", "claude-sub")
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock, return_value=8.00)
+    @patch("llm._last_tier_used", "claude-sub")
     def test_sends_notification(self, _mock_balance, mock_notify, client):
         r = client.post("/tier/notify")
         assert r.status_code == 200
@@ -125,10 +119,8 @@ class TestTierNotify:
         mock_notify.assert_called_once()
 
     @patch("app.notify", new_callable=AsyncMock, return_value=False)
-    @patch(
-        "llm_proxy._check_openrouter_balance", new_callable=AsyncMock, return_value=None
-    )
-    @patch("llm_proxy._last_tier_used", None)
+    @patch("llm._check_openrouter_balance", new_callable=AsyncMock, return_value=None)
+    @patch("llm._last_tier_used", None)
     def test_reports_failure_when_telegram_down(
         self, _mock_balance, mock_notify, client
     ):

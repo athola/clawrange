@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 import auth
 import embeddings
 import github_search
-import llm_proxy
+import llm
 import reddit_search
 import reddit_web
 import research
@@ -170,7 +170,7 @@ def init_profile(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    auth.warn_if_unset(llm_proxy.PROXY_AUTH_TOKEN)
+    auth.warn_if_unset(auth.PROXY_AUTH_TOKEN)
     brain_db = app.state.brain_db
     # Every message workflows sends to Telegram is also recorded for the
     # connector (TR-030).
@@ -387,13 +387,13 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
 
 @router.get("/tier")
 async def tier_status():
-    tiers = llm_proxy.tier_snapshot()
-    await llm_proxy._check_openrouter_balance()  # refresh the cache
+    tiers = llm.tier_snapshot()
+    await llm._check_openrouter_balance()  # refresh the cache
     return {
         "tiers": tiers,
-        "last_used": llm_proxy._last_tier_used or "none",
-        "balance_remaining": llm_proxy.describe_balance(),
-        "balance_floor": f"${llm_proxy.OPENROUTER_BALANCE_FLOOR:.2f}",
+        "last_used": llm._last_tier_used or "none",
+        "balance_remaining": llm.describe_balance(),
+        "balance_floor": f"${llm.OPENROUTER_BALANCE_FLOOR:.2f}",
         "paid_auto_fallback": "off",
     }
 
@@ -402,12 +402,12 @@ async def tier_status():
 async def tier_notify():
     """Send tier status to Telegram — hit this endpoint to get status in chat."""
     lines = ["*Tier Status*\n"]
-    lines += [f"  [{t['status']}] {t['name']}" for t in llm_proxy.tier_snapshot()]
+    lines += [f"  [{t['status']}] {t['name']}" for t in llm.tier_snapshot()]
 
-    await llm_proxy._check_openrouter_balance()  # refresh the cache
-    floor = llm_proxy.OPENROUTER_BALANCE_FLOOR
-    lines.append(f"\nBalance: {llm_proxy.describe_balance()} (floor: ${floor:.2f})")
-    lines.append(f"Last used: {llm_proxy._last_tier_used or 'none'}")
+    await llm._check_openrouter_balance()  # refresh the cache
+    floor = llm.OPENROUTER_BALANCE_FLOOR
+    lines.append(f"\nBalance: {llm.describe_balance()} (floor: ${floor:.2f})")
+    lines.append(f"Last used: {llm._last_tier_used or 'none'}")
     lines.append("Paid fallback: off (add !paid at the end of a message to use it)")
 
     text = "\n".join(lines)
@@ -770,7 +770,7 @@ async def scan_web(body: WebScan):
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
 
-    result = await llm_proxy._llm_call(prompt, max_tokens=1500, web_search=True)
+    result = await llm._llm_call(prompt, max_tokens=1500, web_search=True)
     if not result:
         raise _bad_gateway("web search", "no tier returned a result")
     return {"result": result, "query": prompt}

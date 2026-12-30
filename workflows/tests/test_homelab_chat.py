@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 import auth
 import chat_commands
+import llm
 import llm_proxy
 import telegram
 from app import create_app
@@ -60,7 +61,7 @@ class Recorder:
 @pytest.fixture()
 def rig(brain_db, monkeypatch):
     """An app with a homelab profile, canned observations and a fake Telegram."""
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     sink = Recorder()
     monkeypatch.setattr(telegram, "notify", sink)
     fetches = []
@@ -76,8 +77,8 @@ def rig(brain_db, monkeypatch):
         llm_calls.append(a)
         raise AssertionError("homelab commands must not call an LLM")
 
-    monkeypatch.setattr(llm_proxy, "_call_provider", no_llm)
-    monkeypatch.setattr(llm_proxy, "_llm_call", no_llm)
+    monkeypatch.setattr(llm, "_call_provider", no_llm)
+    monkeypatch.setattr(llm, "_llm_call", no_llm)
     ha_calls = []
 
     async def fake_ha(cfg, domain, name, entity_id, **kw):
@@ -408,8 +409,8 @@ def test_homelab_turns_are_dropped_from_forwarded_history(rig, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -440,8 +441,8 @@ def test_homelab_turns_in_list_content_are_dropped_too(rig, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -976,8 +977,8 @@ def test_todo_turns_are_dropped_from_forwarded_history(todo_rig, monkeypatch):
     caller = AsyncMock(
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
-    monkeypatch.setattr(llm_proxy, "_call_provider", caller)
-    monkeypatch.setattr(llm_proxy, "_background_notify", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_call_provider", caller)
+    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     messages = [
         {"role": "user", "content": "/todo buy a surprise ring\nbread"},

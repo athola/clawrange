@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from apscheduler.triggers.cron import CronTrigger
 
-import llm_proxy
+import llm
 import scheduler as sch
 from generators import common
 
@@ -86,7 +86,7 @@ def test_a_good_run_clears_an_earlier_error(db, monkeypatch, kind, status):
     async def no_llm(*a, **k):
         return "none"
 
-    monkeypatch.setattr(llm_proxy, "_llm_call", no_llm)
+    monkeypatch.setattr(llm, "_llm_call", no_llm)
     db.upsert_schedule("s", "S", kind, "0 9 * * *")
     db.update_schedule_status("s", "2026-01-01T00:00:00+00:00", "error: boom")
     row = _fire(db, "s")

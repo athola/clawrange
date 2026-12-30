@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-import llm_proxy
+import llm
 from errors import UpstreamError
 
 
@@ -2436,7 +2436,7 @@ class TestMarketingAPIEndpoints:
         assert resp.status_code == 400
 
     def test_scan_web(self, client, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "_llm_call", AsyncMock(return_value="found"))
+        monkeypatch.setattr(llm, "_llm_call", AsyncMock(return_value="found"))
         resp = client.post("/scan/web", json={"prompt": "test query"})
         assert resp.status_code == 200
         assert resp.json()["result"] == "found"

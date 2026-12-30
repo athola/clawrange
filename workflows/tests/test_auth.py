@@ -76,13 +76,13 @@ class TestBearerOk:
         assert auth.bearer_ok(None, "") is False
 
 
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "s3cret")
+@patch("auth.PROXY_AUTH_TOKEN", "s3cret")
 class TestRoutes:
     def test_health_open(self, real_auth):
         assert real_auth.get("/healthz").status_code == 200
 
     def test_tier_get_open(self, real_auth):
-        with patch("llm_proxy._check_openrouter_balance", return_value=None):
+        with patch("llm._check_openrouter_balance", return_value=None):
             assert real_auth.get("/tier").status_code == 200
 
     def test_sched_list_open(self, real_auth):
@@ -114,7 +114,7 @@ class TestRoutes:
         assert r.status_code == 401
 
 
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "")
+@patch("auth.PROXY_AUTH_TOKEN", "")
 class TestUnsetTokenFailsClosed:
     def test_protected_route_denied(self, real_auth):
         assert real_auth.get("/task").status_code == 401
@@ -142,7 +142,7 @@ class TestStartupWarning:
         assert caplog.text == ""
 
 
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "s3cret")
+@patch("auth.PROXY_AUTH_TOKEN", "s3cret")
 class TestPublicScheduleView:
     """The dashboard polls GET /sched without a token. It gets the shape it
     needs (id, name, kind, cron, paused, next fire, ok/failed) but never a
@@ -182,7 +182,7 @@ class TestPublicScheduleView:
         assert row["last_status"].startswith("FAILED telegram")
 
 
-@patch("llm_proxy.PROXY_AUTH_TOKEN", "s3cret")
+@patch("auth.PROXY_AUTH_TOKEN", "s3cret")
 class TestPublicHealthzView:
     """/healthz is public. Anonymous callers get the status, the problem
     names and the counts, never error text: a profile, scheduler or

@@ -250,7 +250,7 @@ class TestDealPolicyFromProfile:
 
     @pytest.mark.asyncio
     async def test_no_advisor_means_generic_prompt(self, monkeypatch):
-        import llm_proxy
+        import llm
 
         seen = {}
 
@@ -258,7 +258,7 @@ class TestDealPolicyFromProfile:
             seen["p"] = prompt
             return "ok"
 
-        monkeypatch.setattr(llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(llm, "_llm_call", fake_call)
         (t,) = deals.load_targets(self.BLOCK)
         d = deals.classify(deals.Listing("x", "1", "Widget", "", 50.0), t, None)
         assert d is not None
@@ -300,7 +300,7 @@ class TestOutreachPolicyFromProfile:
             seen["p"] = prompt
             return "ok"
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         project = {
             "slug": "p",
             "owner": "o",
@@ -355,7 +355,7 @@ class TestMarketAndAudienceFromProfile:
             prompts.append(prompt)
             return "- A | https://forum.test/a | fits"
 
-        monkeypatch.setattr(rundown.llm_proxy, "_llm_call", fake_call)
+        monkeypatch.setattr(rundown.llm, "_llm_call", fake_call)
         project = {
             "slug": "p",
             "owner": "o",

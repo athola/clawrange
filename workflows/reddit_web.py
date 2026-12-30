@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-import llm_proxy
+import llm
 from errors import UpstreamError
 from reddit_search import RedditPost
 
@@ -118,10 +118,10 @@ def load_mark(value: str | None) -> Mark:
 
 def configured() -> bool:
     """True when the proxy has a search tier and its API key is set."""
-    search_cfg = llm_proxy.CONFIG.get("search")
+    search_cfg = llm.CONFIG.get("search")
     if not search_cfg:
         return False
-    env_key = llm_proxy.CONFIG["providers"][search_cfg["provider"]]["env_key"]
+    env_key = llm.CONFIG["providers"][search_cfg["provider"]]["env_key"]
     return bool(os.getenv(env_key, ""))
 
 
@@ -232,7 +232,7 @@ async def search(
     subreddits: list[str],
     max_results: int = 10,
     *,
-    tier_name: str = llm_proxy.SITE_SEARCH_TIER,
+    tier_name: str = llm.SITE_SEARCH_TIER,
 ) -> WebSearchResult:
     """Reddit threads a web search finds for `query` in `subreddits`.
 
@@ -240,14 +240,14 @@ async def search(
     when it cited no page at all: the search was asked for Reddit pages
     and always returns some, so none means it is broken, not a quiet day.
     """
-    citations = await llm_proxy.search_citations(
+    citations = await llm.search_citations(
         f"Reddit threads: {query}",
         site_filters(subreddits),
         max_results,
         tier_name=tier_name,
     )
     if citations is None:
-        cause = llm_proxy.tier_failure(tier_name) or "no answer"
+        cause = llm.tier_failure(tier_name) or "no answer"
         raise UpstreamError(f"web search failed ({cause})")
     if not citations:
         raise UpstreamError("web search cited no pages")

@@ -37,14 +37,13 @@ from typing import Any, Literal
 
 import httpx
 
-import llm_proxy
+import llm
 import reddit_search
 import reddit_web
 import tenant_profile
 from errors import UpstreamError, describe
 from github_search import search_repos
 from reddit_search import search_subreddits
-from research_router import links_in
 
 logger = logging.getLogger("clawrange.research")
 
@@ -365,12 +364,12 @@ async def _fetch_reddit_web(topic: str, **kwargs: Any) -> list[Finding]:
     """
     now = reddit_web.utcnow()
     mark = reddit_web.load_mark(kwargs.get("reddit_mark"))
-    limit = max(1, min(int(kwargs.get("limit", 10)), llm_proxy.MAX_SITE_RESULTS))
+    limit = max(1, min(int(kwargs.get("limit", 10)), llm.MAX_SITE_RESULTS))
     result = await reddit_web.search(
         topic,
         kwargs.get("subreddits") or [],
         limit,
-        tier_name=llm_proxy.RESEARCH_SEARCH_TIER,
+        tier_name=llm.RESEARCH_SEARCH_TIER,
     )
     top = reddit_web.ceiling(mark, now)
     findings = []
@@ -551,6 +550,21 @@ async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
 _SUMMARY_CHARS = 1500
 
 
+_LINK = re.compile(r"https?://[^\s<>\"\[\]`]+")
+
+
+def links_in(text: str) -> list[str]:
+    """The distinct http(s) links in plain or Markdown text, in order."""
+    links: dict[str, None] = {}
+    for url in _LINK.findall(text):
+        url = url.rstrip(".,;:!?*_'")
+        # The ")" of a Markdown link, not one that belongs to the URL.
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1].rstrip(".,;:!?*_'")
+        links[url] = None
+    return list(links)
+
+
 def _summary(text: str) -> str:
     """A web-search answer cut to size without losing a source.
 
@@ -586,7 +600,7 @@ async def _fetch_triz(topic: str, **kwargs: Any) -> list[Finding]:
         "analogy in one sentence, and explain the bridge mapping in "
         "one sentence. Be specific."
     )
-    text = await llm_proxy._llm_call(prompt, max_tokens=600, web_search=True)
+    text = await llm._llm_call(prompt, max_tokens=600, web_search=True)
     if not text:
         raise UpstreamError("triz: web search tier returned nothing")
     return [
@@ -616,7 +630,7 @@ async def _fetch_web(topic: str, **kwargs: Any) -> list[Finding]:
         "Return a tight summary with the top 3 sources. For each, "
         "include the URL."
     )
-    text = await llm_proxy._llm_call(prompt, max_tokens=800, web_search=True)
+    text = await llm._llm_call(prompt, max_tokens=800, web_search=True)
     if not text:
         raise UpstreamError("web: web search tier returned nothing")
     return [

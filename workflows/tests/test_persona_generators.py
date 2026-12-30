@@ -10,27 +10,27 @@ from generators import reflection, seeding
 class TestPersonaReflectGenerator:
     @pytest.mark.asyncio
     async def test_none_response_queues_nothing(self, db):
-        with patch("llm_proxy._llm_call", new_callable=AsyncMock, return_value="none"):
+        with patch("llm._llm_call", new_callable=AsyncMock, return_value="none"):
             await reflection.persona_reflect_generator(db, profile_name="cos")
         assert db.list_learnings(profile="cos") == []
 
     @pytest.mark.asyncio
     async def test_none_with_period_and_case_queues_nothing(self, db):
         """Regression for 3920d1d: models answer 'None.' as often as 'none'."""
-        with patch("llm_proxy._llm_call", new_callable=AsyncMock, return_value="None."):
+        with patch("llm._llm_call", new_callable=AsyncMock, return_value="None."):
             await reflection.persona_reflect_generator(db, profile_name="cos")
         assert db.list_learnings(profile="cos") == []
 
     @pytest.mark.asyncio
     async def test_empty_response_queues_nothing(self, db):
-        with patch("llm_proxy._llm_call", new_callable=AsyncMock, return_value=None):
+        with patch("llm._llm_call", new_callable=AsyncMock, return_value=None):
             await reflection.persona_reflect_generator(db, profile_name="cos")
         assert db.list_learnings(profile="cos") == []
 
     @pytest.mark.asyncio
     async def test_real_suggestion_queues_reflect_proposal(self, db):
         with patch(
-            "llm_proxy._llm_call",
+            "llm._llm_call",
             new_callable=AsyncMock,
             return_value="Lead with the recommendation.",
         ):

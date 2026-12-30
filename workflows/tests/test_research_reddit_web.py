@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import llm_proxy
+import llm
 import reddit_search
 import reddit_web
 import research
@@ -76,7 +76,7 @@ class TestFetch:
                 {"url": "https://example.com/not-a-thread"},
             ]
         )
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
 
         found = await research._fetch_reddit("fastmcp")
 
@@ -102,7 +102,7 @@ class TestFetch:
             research.tenant_profile, "default_subreddits", lambda *a: ["ClaudeAI"]
         )
         search = AsyncMock(return_value=[_cite(NEW)])
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         await research._fetch_reddit("fastmcp")
         assert search.call_args[0][1] == ["reddit.com"]
         await research._fetch_reddit("fastmcp", subreddits=["mcp"])
@@ -119,7 +119,7 @@ class TestFetch:
         search = AsyncMock(
             return_value=[_cite(NEW), _cite(DAYS_3), _cite(OLD_2Y), _cite("abcde")]
         )
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         found = await research._fetch_reddit("t", since="24h", reddit_mark=MARK)
         assert [f.url.split("/")[-2] for f in found] == [NEW, DAYS_3, OLD_2Y, "abcde"]
 
@@ -128,7 +128,7 @@ class TestFetch:
         self, via_web, monkeypatch, clock
     ):
         search = AsyncMock(return_value=[_cite(NEW), _cite("zzzzzzz")])
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         found = await research._fetch_reddit("t", reddit_mark=MARK)
         assert [f.url.split("/")[-2] for f in found] == [NEW]
 
@@ -137,7 +137,7 @@ class TestFetch:
         """The age ranks a fresh thread above an old one (the recency bonus
         reads `year`), and tells the reader how old the evidence is."""
         search = AsyncMock(return_value=[_cite(OLD_2Y), _cite(DAYS_3)])
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         found = await research._fetch_reddit("t", reddit_mark=MARK)
         by_id = {f.url.split("/")[-2]: f for f in found}
         assert by_id[DAYS_3].metadata["age_days_estimated"] == pytest.approx(3, abs=0.2)
@@ -154,7 +154,7 @@ class TestFetch:
         the seed, whose id the clock has moved on from by 20 days, read
         slow (ESTIMATE_LEAN)."""
         search = AsyncMock(return_value=[_cite(reddit_web.SEED_MARK.id)])
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         [seeded] = await research._fetch_reddit("t")
         assert seeded.metadata["age_days_estimated"] == pytest.approx(
             20 * reddit_web.ESTIMATE_LEAN, abs=0.2
@@ -165,33 +165,31 @@ class TestFetch:
     @pytest.mark.asyncio
     async def test_limit_is_held_to_what_the_search_returns(self, via_web, monkeypatch):
         search = AsyncMock(return_value=[_cite(NEW)])
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         await research._fetch_reddit("t", limit=50)
-        assert search.call_args[0][2] == llm_proxy.MAX_SITE_RESULTS
+        assert search.call_args[0][2] == llm.MAX_SITE_RESULTS
 
     @pytest.mark.asyncio
     async def test_research_has_its_own_breaker(self, via_web, monkeypatch):
         """Research searches run on demand with no interval guard; their
         failures must not open the breaker the hot pulse reads."""
         search = AsyncMock(return_value=None)
-        monkeypatch.setattr(llm_proxy, "search_citations", search)
+        monkeypatch.setattr(llm, "search_citations", search)
         monkeypatch.setattr(
-            llm_proxy,
+            llm,
             "tier_failure",
             lambda tier: (
-                "research breaker open"
-                if tier == llm_proxy.RESEARCH_SEARCH_TIER
-                else None
+                "research breaker open" if tier == llm.RESEARCH_SEARCH_TIER else None
             ),
         )
         with pytest.raises(UpstreamError, match="research breaker open"):
             await research._fetch_reddit("t")
-        assert search.call_args.kwargs["tier_name"] == llm_proxy.RESEARCH_SEARCH_TIER
+        assert search.call_args.kwargs["tier_name"] == llm.RESEARCH_SEARCH_TIER
 
     @pytest.mark.asyncio
     async def test_does_not_hold_the_pulse(self, via_web, monkeypatch, brain_db):
         monkeypatch.setattr(
-            llm_proxy, "search_citations", AsyncMock(return_value=[_cite(NEW)])
+            llm, "search_citations", AsyncMock(return_value=[_cite(NEW)])
         )
         await research._fetch_reddit("t")
         assert brain_db.get_mark(reddit_web.LAST_SEARCH_MARK) is None
@@ -199,7 +197,7 @@ class TestFetch:
 
     @pytest.mark.asyncio
     async def test_a_failed_search_is_an_upstream_error(self, via_web, monkeypatch):
-        monkeypatch.setattr(llm_proxy, "search_citations", AsyncMock(return_value=None))
+        monkeypatch.setattr(llm, "search_citations", AsyncMock(return_value=None))
         with pytest.raises(UpstreamError, match="web search failed"):
             await research._fetch_reddit("t")
 
@@ -226,7 +224,7 @@ class TestOrchestrate:
     async def test_a_failed_reddit_search_is_its_own_error(self, via_web, monkeypatch):
         # The web summary still returns while the Reddit search's failure
         # shows under discourse.
-        monkeypatch.setattr(llm_proxy, "search_citations", AsyncMock(return_value=None))
+        monkeypatch.setattr(llm, "search_citations", AsyncMock(return_value=None))
 
         async def web(topic, **kw):
             return [
@@ -262,20 +260,20 @@ class TestBreakerKey:
             annotations_out.append({"url": "https://www.reddit.com/r/a/comments/x1/"})
             return "OK"
 
-        monkeypatch.setattr(llm_proxy, "_search_budget", budget)
-        monkeypatch.setattr(llm_proxy, "_background_attempt", attempt)
+        monkeypatch.setattr(llm, "_search_budget", budget)
+        monkeypatch.setattr(llm, "_background_attempt", attempt)
         monkeypatch.setitem(
-            llm_proxy.CONFIG, "search", {"provider": "openrouter", "models": ["m"]}
+            llm.CONFIG, "search", {"provider": "openrouter", "models": ["m"]}
         )
-        await llm_proxy.search_citations(
-            "q", ["reddit.com"], tier_name=llm_proxy.RESEARCH_SEARCH_TIER
+        await llm.search_citations(
+            "q", ["reddit.com"], tier_name=llm.RESEARCH_SEARCH_TIER
         )
-        await llm_proxy.search_citations("q", ["reddit.com"])
+        await llm.search_citations("q", ["reddit.com"])
         assert seen == [
-            ("budget", llm_proxy.RESEARCH_SEARCH_TIER),
-            ("attempt", llm_proxy.RESEARCH_SEARCH_TIER),
-            ("budget", llm_proxy.SITE_SEARCH_TIER),
-            ("attempt", llm_proxy.SITE_SEARCH_TIER),
+            ("budget", llm.RESEARCH_SEARCH_TIER),
+            ("attempt", llm.RESEARCH_SEARCH_TIER),
+            ("budget", llm.SITE_SEARCH_TIER),
+            ("attempt", llm.SITE_SEARCH_TIER),
         ]
 
 

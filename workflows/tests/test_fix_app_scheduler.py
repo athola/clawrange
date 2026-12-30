@@ -29,7 +29,6 @@ from fastapi.testclient import TestClient
 import app as app_module
 import auth
 import digest
-import llm_proxy
 import scheduler as sch
 from errors import UpstreamError
 from generators import GENERATORS, common, pulse
@@ -472,7 +471,7 @@ class TestJobLookupOnly:
 
 @pytest.fixture()
 def real_auth(monkeypatch, app):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", "s3cret")
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", "s3cret")
     saved = app.dependency_overrides.pop(auth.require_token, None)
     yield TestClient(app, raise_server_exceptions=False)
     if saved is not None:
@@ -565,7 +564,7 @@ class TestHealthz:
         )
         # Error detail is for authenticated callers (test_auth covers the
         # anonymous view).
-        monkeypatch.setattr(app_module.llm_proxy, "PROXY_AUTH_TOKEN", "t")
+        monkeypatch.setattr(app_module.auth, "PROXY_AUTH_TOKEN", "t")
         data = client.get("/healthz", headers={"Authorization": "Bearer t"}).json()
         assert data["brain"]["vector_search"] == {
             "enabled": False,
@@ -587,7 +586,7 @@ class TestHealthz:
         monkeypatch.setattr(
             app.state, "profile_error", "profile not found: x", raising=False
         )
-        monkeypatch.setattr(app_module.llm_proxy, "PROXY_AUTH_TOKEN", "t")
+        monkeypatch.setattr(app_module.auth, "PROXY_AUTH_TOKEN", "t")
         data = client.get("/healthz", headers={"Authorization": "Bearer t"}).json()
         assert data["profile"]["error"] == "profile not found: x"
         assert data["status"] == "degraded"
@@ -686,9 +685,7 @@ class TestUpstream502:
         assert r.status_code == 502
 
     def test_web_none_is_502(self, monkeypatch, client):
-        monkeypatch.setattr(
-            app_module.llm_proxy, "_llm_call", AsyncMock(return_value=None)
-        )
+        monkeypatch.setattr(app_module.llm, "_llm_call", AsyncMock(return_value=None))
         r = client.post("/scan/web", json={"prompt": "p"})
         assert r.status_code == 502
 
@@ -713,12 +710,12 @@ def test_github_repos_and_issues_share_response(monkeypatch, client):
 class TestBalanceDisplay:
     def test_tier_uses_describe_balance(self, monkeypatch, client):
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "_check_openrouter_balance",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "describe_balance",
             lambda: "unknown (lookup failed: HTTP 500)",
         )
@@ -727,12 +724,12 @@ class TestBalanceDisplay:
 
     def test_notify_uses_describe_balance_and_bang_paid(self, monkeypatch, client):
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "_check_openrouter_balance",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            app_module.llm_proxy,
+            app_module.llm,
             "describe_balance",
             lambda: "unknown (not checked yet)",
         )

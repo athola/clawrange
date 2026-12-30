@@ -9,6 +9,7 @@ import re
 
 import github_search
 import reddit_search
+import research
 import tenant_profile
 from brain_db import project_list
 from errors import UpstreamError
@@ -82,20 +83,9 @@ _RESEARCH_TARGET = re.compile(
 )
 
 
-_LINK = re.compile(r"https?://[^\s<>\"\[\]`]+")
-
-
-def links_in(text: str) -> list[str]:
-    """The distinct http(s) links in plain or Markdown text, in order."""
-    links: dict[str, None] = {}
-    for url in _LINK.findall(text):
-        url = url.rstrip(".,;:!?*_'")
-        # The ")" of a Markdown link, not one that belongs to the URL.
-        while url.endswith(")") and url.count(")") > url.count("("):
-            url = url[:-1].rstrip(".,;:!?*_'")
-        links[url] = None
-    return list(links)
-
+# How a task that waits for the operator's local tome session begins.
+TOME_TASK = r"research:tome:|\[research:tome\]|research via tome:"
+TOME_TASK_RE = re.compile(rf"^\s*({TOME_TASK})", re.IGNORECASE)
 
 # How the result of a routed research task begins, and one linked finding in
 # it. content_idea reads finished tasks back with these.
@@ -134,11 +124,6 @@ async def _try_research_task(description: str) -> str | None:
     # back.
     if description.strip().lower().startswith(("content idea for", "[draft]")):
         return None
-
-    # Function-local on purpose: research imports llm_proxy, which imports
-    # heartbeat and this module, so importing research at module scope
-    # here would be circular.
-    import research
 
     try:
         result = await research.orchestrate_research(

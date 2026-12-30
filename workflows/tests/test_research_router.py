@@ -141,7 +141,7 @@ async def test_a_scan_looks_past_the_ten_most_starred(brain_db, project, monkeyp
     ],
 )
 def test_links_that_touch_other_markup_stay_whole(text, links):
-    assert research_router.links_in(text) == links
+    assert research.links_in(text) == links
 
 
 @pytest.mark.asyncio

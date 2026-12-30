@@ -194,7 +194,7 @@ def _digest_take_ex(
     relays, keeping an independent channel for the actionable footer
     (open questions, tripped tiers, balance).
 
-    ``balance`` is the rendered balance line (llm_proxy.describe_balance);
+    ``balance`` is the rendered balance line (llm.describe_balance);
     without it the footer falls back to ``remaining`` and omits an unknown
     balance.
 

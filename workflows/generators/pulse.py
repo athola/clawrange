@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-import llm_proxy
+import llm
 import reddit_search
 import reddit_web
 import rundown
@@ -492,8 +492,8 @@ async def _collect_web_pulse_candidates(
                 f"min interval {min_interval_minutes}m"
             )
             return _WebPulse({}, note, failed_all=False, held=True)
-    if not await llm_proxy.search_allowed():
-        note = f"held by the balance floor (balance {llm_proxy.describe_balance()})"
+    if not await llm.search_allowed():
+        note = f"held by the balance floor (balance {llm.describe_balance()})"
         return _WebPulse({}, note, failed_all=False, held=True)
     # Stamped before the searches: a failed search is billed too.
     brain_db.set_mark(reddit_web.LAST_SEARCH_MARK, now.isoformat())

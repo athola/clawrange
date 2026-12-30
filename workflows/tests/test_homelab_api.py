@@ -7,7 +7,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import auth
-import llm_proxy
 import telegram
 import tenant_profile
 from app import create_app, init_profile
@@ -41,7 +40,7 @@ CENSUS = Census(
 
 @pytest.fixture()
 def api(brain_db, monkeypatch, tmp_path):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     app = create_app(brain_db=brain_db)
     # the real bearer check, not conftest's bypass
     init_profile(
@@ -163,7 +162,7 @@ def test_a_local_file_edit_reaches_the_api_without_a_restart(
 ):
     """The watch and /home re-read local_file on every use; on 2026-12-21 the
     routes kept the copy from startup (60 ignores against the watch's 34)."""
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     monkeypatch.setattr(
         sources, "observe", _ha_obs(EntityState("sensor.x", "unavailable", "X"))
     )
@@ -422,7 +421,7 @@ MONITORS = (Monitor("1", "Router", 1, 1.0), Monitor("2", "NAS", 0, 0.9))
 @pytest.fixture()
 def mute_api(brain_db, monkeypatch, tmp_path):
     """The homelab routes with HA and Kuma configured and a fake Telegram."""
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     block = {**BLOCK, "kuma": {"url": "https://192.0.2.6", "slug": "home"}}
     app = create_app(brain_db=brain_db)
     init_profile(
@@ -525,7 +524,7 @@ def test_mute_routes_want_a_json_object(mute_api):
 
 
 def test_mute_routes_need_a_configured_homelab(brain_db, monkeypatch, tmp_path):
-    monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", TOKEN)
+    monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
     app = create_app(brain_db=brain_db)
     init_profile(
         app,

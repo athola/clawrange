@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import re
 
-import heartbeat
+import research
 import research_router
 import tenant_profile
 from brain_db import project_list
@@ -38,14 +38,14 @@ def _task_finding(task: dict) -> dict | None:
     the task, not in a research session.
     """
     desc, result = task["description"], task.get("result") or ""
-    if tome := heartbeat._TOME_TASK_RE.match(desc):
+    if tome := research_router.TOME_TASK_RE.match(desc):
         topic = desc[tome.end() :].strip()
         lines = [ln for ln in result.splitlines() if len(_prose(ln).split()) > 2]
         if not lines:
             return None
-        cited = [ln for ln in lines if research_router.links_in(ln)]
+        cited = [ln for ln in lines if research.links_in(ln)]
         line = (cited or lines)[0]
-        links = research_router.links_in(line) or research_router.links_in(result)
+        links = research.links_in(line) or research.links_in(result)
         return {
             "topic": topic,
             "title": _prose(line),
