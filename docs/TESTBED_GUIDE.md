@@ -169,7 +169,11 @@ The persona comes from the active profile. To repoint the stack:
    reloaded into the heartbeat job's scratch on the next OpenClaw start).
    The cadence, active hours and delivery live on the automation job:
    `openclaw automations edit <job-id> --every 15m` inside the container
-   (`openclaw automations list --all` shows the id).
+   (`openclaw automations list --all` shows the id). Tell the watchdog too,
+   in `.env`, then `make restart`: `HEARTBEAT_WATCH_STALL_SECS` must be at
+   least 1.5 times the cadence (1350 for 15m; the default 900 fits 10m) and
+   `HEARTBEAT_WATCH_ACTIVE` must match the job's active hours. Otherwise it
+   reports a healthy stack as stalled.
 4. Re-run `make test` to confirm health, completion, and webhook
    canary still pass.
 
