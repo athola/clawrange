@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -481,6 +482,15 @@ def _proactive_mark(check_name: str) -> None:
     _proactive_state[check_name] = time.monotonic()
 
 
+def _recent(queue: list[dict], hours: int) -> Iterator[dict]:
+    """The tasks created in the last ``hours``, whatever their status."""
+    cutoff = datetime.now(UTC) - timedelta(hours=hours)
+    for t in queue:
+        created = _parse_task_time(t.get("created_at"))
+        if created is not None and created > cutoff:
+            yield t
+
+
 def _has_recent_task(queue: list[dict], keyword: str, hours: int = 24) -> bool:
     """Check if a semantically similar task exists in the last N hours.
 
@@ -488,18 +498,8 @@ def _has_recent_task(queue: list[dict], keyword: str, hours: int = 24) -> bool:
     (>=2 shared keywords, at least 30% of the smaller keyword set), the same
     one the "Waiting on you" footer uses, so the two never disagree.
     """
-    cutoff = datetime.now(UTC) - timedelta(hours=hours)
     candidate = {"description": keyword}
-    for t in queue:
-        try:
-            created = datetime.fromisoformat(t["created_at"])
-            if created <= cutoff:
-                continue
-        except (ValueError, KeyError):
-            continue
-        if _descriptions_overlap(candidate, t):
-            return True
-    return False
+    return any(_descriptions_overlap(candidate, t) for t in _recent(queue, hours))
 
 
 def _has_recent_prefix(
@@ -512,12 +512,8 @@ def _has_recent_prefix(
     distinct alerts ("tier recovery: claude-sub" matched the openrouter
     one) and missed the stale nudge, whose text starts with a count.
     """
-    cutoff = datetime.now(UTC) - timedelta(hours=hours)
     want = prefix.strip().lower()
-    for t in queue:
-        created = _parse_task_time(t.get("created_at"))
-        if created is None or created <= cutoff:
-            continue
+    for t in _recent(queue, hours):
         desc = (t.get("description") or "").strip().lower()
         if desc == want or (not exact and desc.startswith(want)):
             return True
@@ -1054,7 +1050,7 @@ async def _proactive_scan(
     tasks it created. ``profile`` grounds thinking in its deal targets."""
     tasks_created: list[dict] = []
 
-    # Layer 1: Infrastructure — every cycle
+    # Layer 1: Infrastructure — every idle cycle
     for name in tripped:
         desc = f"{_TIER_RECOVERY_PREFIX} {name}"
         # 24h dedup regardless of status — pending-only dedup had the
@@ -1200,8 +1196,9 @@ async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
     """Run heartbeat checks in Python instead of relying on the LLM.
 
     Three layers of initiative:
-    1. Infrastructure monitoring: tripped tiers, low or unreadable balance,
-       tasks stuck active (every cycle)
+    1. Infrastructure monitoring: tasks stuck active (every cycle); tripped
+       tiers, low or unreadable balance (every idle cycle, so not while a
+       task of the heartbeat's own is waiting)
     2. Task queue awareness: stale task nudges (every 30 min)
     3. LLM-powered thinking: self-directed task suggestions (every 15 min)
 

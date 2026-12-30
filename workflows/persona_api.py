@@ -18,6 +18,7 @@ from persona import (
     render_all,
     target_writable,
 )
+from scheduler import status_kind
 
 
 class Proposal(BaseModel):
@@ -46,7 +47,7 @@ def reflect_now(brain_db, profile_name) -> int:
     status = _run_reflection(brain_db, profile_name)
     # Flagged outcome-signal source; a no-op unless PERSONA_SIGNAL_LEARNING.
     pl.scan_signals(brain_db, profile_name)
-    if isinstance(status, str) and status.startswith("error"):
+    if isinstance(status, str) and status_kind(status) == "error":
         raise UpstreamError(status)
     return len(brain_db.list_learnings(profile=profile_name, status="pending"))
 

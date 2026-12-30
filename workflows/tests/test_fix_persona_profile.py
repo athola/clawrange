@@ -535,7 +535,9 @@ def test_copied_chief_of_staff_reflects_under_its_own_name(tmp_path):
     )
     p = load_profile("myassistant", profiles_dir=tmp_path)
     (reflect,) = [s for s in p.schedules if s["kind"] == "persona_reflect"]
-    assert reflect["kwargs"]["profile_name"] == "myassistant"
+    # Unset means the active profile. Stored on the row, the name would
+    # outlive a later switch to another copy.
+    assert "profile_name" not in (reflect.get("kwargs") or {})
 
 
 def _crm(template):

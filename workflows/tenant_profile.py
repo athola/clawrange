@@ -949,21 +949,6 @@ def operator_timezone(
     return tz
 
 
-# Generators that act on one profile's data take it as kwargs.profile_name.
-_PROFILE_SCOPED_KINDS = {"persona_reflect"}
-
-
-def _default_profile_name(raw: dict, name: str) -> None:
-    """Fill ``profile_name`` for profile-scoped schedules from the directory,
-    so a ``cp -r`` copy of a profile works under its own name."""
-    for s in (raw.get("seeds") or {}).get("schedules") or []:
-        if isinstance(s, dict) and s.get("kind") in _PROFILE_SCOPED_KINDS:
-            kwargs = s.get("kwargs") or {}
-            if isinstance(kwargs, dict):
-                kwargs.setdefault("profile_name", name)
-                s["kwargs"] = kwargs
-
-
 def load_profile(
     name: str | None = None,
     *,
@@ -992,7 +977,6 @@ def load_profile(
     if not isinstance(raw, dict):
         raise ProfileError(f"profile {name} is not a YAML mapping")
     raw = resolve_env(raw, env)
-    _default_profile_name(raw, name)
 
     profile = Profile(name=name, raw=raw)
     if validate_profile:

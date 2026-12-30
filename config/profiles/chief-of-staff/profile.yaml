@@ -47,8 +47,8 @@ assistant:
 seeds:
   projects: []
   schedules:
-    # persona_reflect's profile_name defaults to this profile's directory
-    # name, so a copy reflects under its own name.
+    # persona_reflect works for the active profile, so a copy reflects under
+    # its own name.
     - id: persona_reflect_daily
       name: "Daily persona reflection"
       kind: persona_reflect

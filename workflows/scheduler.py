@@ -30,11 +30,12 @@ from apscheduler.triggers.cron import CronTrigger
 
 import alert_catchup
 import digest
+import reddit_search
 import telegram
 import tenant_profile
 import watchdog
 from clock import local_label, utcnow
-from errors import describe
+from errors import UpstreamError, describe
 from generators import GENERATORS
 from generators.common import _record_status, _redact_urls
 from watchdog import register as register_watchdog
@@ -44,6 +45,8 @@ logger = logging.getLogger("clawrange.scheduler")
 StatusKind = Literal["ok", "delivery_failed", "error"]
 # At the start only: a queued title may say "outage" or "missed".
 _ERROR_STATUS_RE = re.compile(r"error|missed its |[\w ]+ outage,", re.IGNORECASE)
+# The shapes the generators write: a bare FAILED may be part of a queued topic.
+_UNDELIVERED_RE = re.compile(r"(?:^|; )FAILED telegram |; telegram FAILED \d+/\d+ msgs")
 
 
 def status_kind(text: str | None) -> StatusKind:
@@ -52,13 +55,13 @@ def status_kind(text: str | None) -> StatusKind:
     One reader for the /sched dashboard and the catch-up check. Errors are
     written as ``error: ...`` / ``error (...)``, a source outage as
     ``<source> outage, ...`` and a skipped fire as ``missed its ...``; a
-    Telegram delivery shortfall contains ``FAILED`` (``FAILED telegram 1/3``
-    or ``ok (...; telegram FAILED ...)``).
+    Telegram delivery shortfall reads ``FAILED telegram ...``, alone or after
+    ``; ``, or ``ok (...; telegram FAILED 0/1 msgs)``.
     """
     s = (text or "").strip()
     if _ERROR_STATUS_RE.match(s):
         return "error"
-    if "FAILED" in s:
+    if _UNDELIVERED_RE.search(s):
         return "delivery_failed"
     return "ok"
 
@@ -304,35 +307,55 @@ async def alert_catch_up_job(brain_db) -> None:
     await alert_catchup.catch_up(brain_db)
 
 
+# Backfill runs in a row that stored nothing before the job counts as failing:
+# half an hour, so a short provider outage stays quiet.
+EMBED_DRY_RUNS_ALERT = 3
+_embed_dry_runs = 0
+
+
 async def embed_backfill_job(brain_db) -> None:
-    """Embed brain chunks that lack a vector for the configured model."""
+    """Embed brain chunks that lack a vector for the configured model.
+
+    Raises UpstreamError once EMBED_DRY_RUNS_ALERT runs in a row had chunks
+    to embed and stored none, so /healthz and the digest report it.
+    """
+    global _embed_dry_runs
     import embeddings
 
     result = await embeddings.backfill(brain_db)
     if result.get("stored") or result.get("failed"):
         logger.info("maintenance: embedding backfill %s", result)
+    if result.get("stored") or not result.get("failed"):
+        _embed_dry_runs = 0
+        return
+    _embed_dry_runs += 1
+    if _embed_dry_runs >= EMBED_DRY_RUNS_ALERT:
+        raise UpstreamError(
+            f"no vectors for {result['failed']} page chunks in the last "
+            f"{_embed_dry_runs} runs; check OPENROUTER_API_KEY, EMBED_URL, "
+            "EMBED_MODEL and EMBED_DIM (the log has the provider's answer)"
+        )
 
 
 def register_maintenance(scheduler, brain_db) -> None:
     """Internal housekeeping jobs (not tenant schedules)."""
-    scheduler.add_job(
-        prune_scan_cache_job,
-        "cron",
-        hour=4,
-        minute=15,
-        id="maintenance_prune_scan_cache",
-        kwargs={"brain_db": brain_db},
-        replace_existing=True,
-    )
-    scheduler.add_job(
-        prune_alerts_job,
-        "cron",
-        hour=4,
-        minute=20,
-        id="maintenance_prune_alerts",
-        kwargs={"brain_db": brain_db},
-        replace_existing=True,
-    )
+    # Pruning twice does no harm, but a machine asleep or off at 04:15 would
+    # never prune: so any lateness is fine, and each start runs it once.
+    for minute, job_id, prune in (
+        (15, "maintenance_prune_scan_cache", prune_scan_cache_job),
+        (20, "maintenance_prune_alerts", prune_alerts_job),
+    ):
+        scheduler.add_job(
+            prune,
+            "cron",
+            hour=4,
+            minute=minute,
+            id=job_id,
+            kwargs={"brain_db": brain_db},
+            misfire_grace_time=None,
+            next_run_time=utcnow(),
+            replace_existing=True,
+        )
     scheduler.add_job(
         alert_catch_up_job,
         "interval",
@@ -676,6 +699,16 @@ def validate_schedule(kind: str, cron: str, kwargs: dict | None) -> None:
     )
     if missing:
         raise ValueError(f"{kind} needs kwargs: {missing}")
+    if kind == "hot_pulse" and "window" in kwargs:
+        # The run reads it only when Reddit itself is asked, so a bad one
+        # could stay unnoticed for months.
+        try:
+            reddit_search._parse_since_hours(kwargs["window"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"hot_pulse window must look like 15m, 24h or 30d, "
+                f"not {str(kwargs['window'])[:20]!r}"
+            ) from exc
 
 
 # A "*/N" cron step restarts at every hour, day or month boundary, so only

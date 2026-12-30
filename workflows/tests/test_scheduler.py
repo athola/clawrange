@@ -1,5 +1,6 @@
 """Scheduler: cron translation, pause/resume lifecycle, validation, catch-up."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -9,6 +10,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 import scheduler as sch
+from errors import UpstreamError
 
 
 def _fires(cron: str, start: datetime, n: int = 3) -> list[datetime]:
@@ -278,3 +280,33 @@ class TestEmbeddingBackfillJob:
         job = s.get_job("maintenance_embed_backfill")
         assert job is not None and "interval" in str(job.trigger)
         assert job.trigger.interval.total_seconds() == 600
+
+    def _results(self, monkeypatch, *results):
+        queue = list(results)
+
+        async def backfill(db):
+            return queue.pop(0)
+
+        monkeypatch.setattr("embeddings.backfill", backfill)
+        monkeypatch.setattr(sch, "_embed_dry_runs", 0)
+
+    def test_runs_that_never_store_a_vector_become_a_failure(self, db, monkeypatch):
+        """A rejected key would otherwise leave /healthz at ok for good."""
+        dead = {"stored": 0, "failed": 7}
+        self._results(monkeypatch, *[dead] * 4)
+        for _ in range(sch.EMBED_DRY_RUNS_ALERT - 1):
+            asyncio.run(sch.embed_backfill_job(db))
+        for _ in range(2):  # and stays one
+            with pytest.raises(UpstreamError, match="7 page chunks"):
+                asyncio.run(sch.embed_backfill_job(db))
+
+    @pytest.mark.parametrize(
+        "good", [{"stored": 3, "failed": 4}, {"stored": 0}, {"skipped": "no api key"}]
+    )
+    def test_a_run_with_progress_or_nothing_to_do_starts_the_count_again(
+        self, db, monkeypatch, good
+    ):
+        dead = {"stored": 0, "failed": 7}
+        self._results(monkeypatch, dead, dead, good, dead, dead)
+        for _ in range(5):
+            asyncio.run(sch.embed_backfill_job(db))

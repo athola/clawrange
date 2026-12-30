@@ -166,6 +166,7 @@ def _reset_proxy_globals(monkeypatch):
     import scheduler
 
     monkeypatch.setattr(scheduler, "_STATE", scheduler._new_state())
+    monkeypatch.setattr("embeddings._wrong_size", set())
     # The alert sink is set by the app lifespan: a test that crashed inside
     # one must not leave every later test writing into its brain.
     monkeypatch.setattr("telegram._alert_sink", None)

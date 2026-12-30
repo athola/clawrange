@@ -268,6 +268,19 @@ def split_sentences(text: str, limit: int = MAX_CHARS) -> list[str]:
     return [parts[0], *("… " + p for p in parts[1:])]
 
 
+def _missing_text(missing: list[tuple[int, str]], total: int) -> str:
+    """The alert-log row for the parts of a report that did not arrive.
+
+    The catch-up summary quotes only the start of a row, so several missing
+    parts are all named there.
+    """
+    lines = [f"(part {number} of {total}) {chunk}" for number, chunk in missing]
+    if len(missing) > 1:
+        *head, last = [str(number) for number, _ in missing]
+        lines.insert(0, f"(parts {', '.join(head)} and {last} of {total} missing)")
+    return "\n".join(lines)
+
+
 async def notify_long(
     text: str,
     attempts: int = 3,
@@ -286,7 +299,7 @@ async def notify_long(
     sleep = _sleep or asyncio.sleep
     chunks = split_text(text)
     arrived: list[str] = []
-    missing: list[str] = []
+    missing: list[tuple[int, str]] = []
     record = not _unrecorded.get()
     with private():
         for number, chunk in enumerate(chunks, 1):
@@ -297,10 +310,10 @@ async def notify_long(
                 if attempt < attempts - 1:
                     await sleep(backoff * (2**attempt))
             else:
-                missing.append(f"(part {number} of {len(chunks)}) {chunk}")
+                missing.append((number, chunk))
     if record and arrived and missing:
         await _record("\n".join(arrived), True)
-        await _record("\n".join(missing), False)
+        await _record(_missing_text(missing, len(chunks)), False)
     elif record:
         await _record(text, not missing)
     return len(arrived), len(chunks)
