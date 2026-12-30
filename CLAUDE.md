@@ -87,6 +87,11 @@ Tailscale and Caddy gateway.
     and web search on the OpenRouter `:online` tier. Holds all tier state;
     patch its names here. Never imports `llm_proxy`, `heartbeat` or
     `chat_commands` (`tests/test_import_layers.py`)
+  - `openclaw_envelope.py`: pure: the context OpenClaw writes around a chat
+    message (metadata, recent messages, Telegram quotes, summary requests).
+    `strip` leaves what the user typed, `without_private` drops private
+    replies it repeats (TR-022). Its fixture is OpenClaw's real output:
+    regenerate it when the image is bumped
   - `provider_errors.py`, `reply_filters.py`: pure helpers: rate-limit, reset
     and failure-cause parsing; reply sanitising, garbled and non-answer checks
   - `chat_commands.py`: `/tier`, `!help`, `!task`, `!home`, `!net`, `!persona` (alias

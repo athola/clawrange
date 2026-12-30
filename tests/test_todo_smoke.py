@@ -15,10 +15,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import openclaw_envelope
+
 # The proxy's own prefix stripper, so the stub cannot accept a ctx block the
 # real proxy would leave in place (an unfenced one did, 2026-11-26).
 from homelab.todo import split_items
-from llm_proxy import _OPENCLAW_META_RE
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "tests", "todo_smoke.sh")
@@ -37,7 +38,7 @@ class Stub:
 
     # ── proxy side ──
     def chat(self, content: str) -> str:
-        text = _OPENCLAW_META_RE.sub("", content).strip()
+        text = openclaw_envelope.strip(content).strip()
         if m := ADD.fullmatch(text):
             word, item = m.group(1), m.group(2).strip()
             if len(item) > 200 and self.bug != "oversize":
