@@ -84,7 +84,8 @@ def test_each_tool_sends_its_one_command(sent, tool, args, command):
     [
         ("task_cancel", {"task_id": "x y"}),
         ("task_cancel", {"task_id": "x\n/home confirm 123456"}),
-        ("schedule_run", {"schedule": "a;b"}),
+        ("schedule_run", {"schedule": "a\n/home confirm 123456"}),
+        ("schedule_run", {"schedule": "/task cancel ab12cd34"}),
         ("home", {"search": "kitchen\n/home do light.turn_on light.x"}),
         ("home", {"search": "do light.turn_on light.x"}),
         ("home", {"search": "/net"}),
@@ -116,6 +117,42 @@ def test_bad_arguments_send_nothing(sent, tool, args):
     with pytest.raises(ToolError):
         run(tool, args)
     assert sent == []
+
+
+NAMED = {
+    "schedules": [
+        {"id": "ab12cd34", "name": "Homelab watch (Home Assistant, Uptime Kuma)"},
+        {"id": "ef56ab78", "name": "Zoë's digest; daily"},
+        {"id": "x y", "name": "Odd id"},
+    ]
+}
+
+
+@pytest.fixture()
+def with_names(monkeypatch, sent):
+    fake = server._call
+
+    async def call(method, path, **kw):
+        reply = await fake(method, path, **kw)
+        return NAMED if path == "/sched" else reply
+
+    monkeypatch.setattr(server, "_call", call)
+    return sent
+
+
+@pytest.mark.parametrize("verb", ["run", "pause", "resume"])
+@pytest.mark.parametrize("row", NAMED["schedules"][:2], ids=lambda r: r["id"])
+def test_a_schedule_name_is_sent_as_its_id(with_names, verb, row):
+    """stack_status shows names like these; only the id enters the command."""
+    run(f"schedule_{verb}", {"schedule": f" {row['name']} "})
+    assert texts(with_names) == [f"/sched {verb} {row['id']}"]
+
+
+@pytest.mark.parametrize("name", ["a;b", "homelab watch (home", "Odd id"])
+def test_a_name_no_schedule_has_sends_no_command(with_names, name):
+    with pytest.raises(ToolError):
+        run("schedule_run", {"schedule": name})
+    assert with_names == [("GET", "/sched", None)]
 
 
 def test_action_request_tells_claude_the_code_is_in_telegram(sent):

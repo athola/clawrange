@@ -1,6 +1,8 @@
 """The docs and personas must agree with what the stack does."""
 
+import configparser
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,28 @@ def test_a_runbook_step_names_the_production_start_too(rel):
     assert steps
     for step in steps:
         assert "make start-prod" in step, step
+
+
+@pytest.mark.parametrize(
+    ("rel", "script"),
+    [
+        ("docs/DEPLOYMENT_GUIDE.md", "claude_bridge.py"),
+        ("docs/research-and-marketing.md", "tome_bridge.py"),
+    ],
+)
+def test_a_documented_unit_starts_at_boot_and_keeps_trying(rel, script):
+    """Without [Install], `systemctl --user enable` changes nothing. Without
+    RestartSec, five failures in about a second end the retries for good."""
+    blocks = re.findall(r"(?ms)^ *```ini\n(.*?)^ *```$", (ROOT / rel).read_text())
+    text = next(textwrap.dedent(b) for b in blocks if script in b)
+    unit = configparser.ConfigParser(interpolation=None)
+    unit.read_string(text)
+    assert unit["Install"]["WantedBy"] == "default.target"
+    assert unit["Unit"]["Description"]
+    assert script in unit["Service"]["ExecStart"]
+    assert unit["Service"]["Restart"] == "always"
+    # systemd's own limit is five starts in ten seconds.
+    assert int(unit["Service"]["RestartSec"]) * 5 > 10
 
 
 COMMAND_TEXTS = [

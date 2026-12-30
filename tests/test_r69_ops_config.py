@@ -105,6 +105,42 @@ def test_make_profile_still_renders_and_sets_env(make):
 
 
 @pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("KEY=secret", "KEY=secret\nCLAWRANGE_PROFILE=starter\n"),
+        ("KEY=secret\n", "KEY=secret\nCLAWRANGE_PROFILE=starter\n"),
+        ("", "CLAWRANGE_PROFILE=starter\n"),
+    ],
+)
+def test_make_profile_adds_a_line_of_its_own(make, before, after):
+    run, work = make
+    (work / ".env").write_text(before)
+    assert run("profile", "PROFILE=starter")[0].returncode == 0
+    assert (work / ".env").read_text() == after
+
+
+@pytest.mark.parametrize("target", ["tome-bridge", "tome-bridge-watch"])
+@pytest.mark.parametrize(
+    ("line", "env", "base"),
+    [
+        ("WORKFLOWS_PORT=5700", {}, "http://localhost:5700"),
+        ("", {}, "http://localhost:5678"),
+        ("WORKFLOWS_PORT=5700", {"WORKFLOWS_BASE": "http://box:1"}, "http://box:1"),
+    ],
+)
+def test_make_tome_bridge_asks_the_port_env_names(make, target, line, env, base):
+    """Another port would hand the proxy token to whatever listens there."""
+    run, work = make
+    seen = work / "seen"
+    uv = work.parent / "bin" / "uv"
+    uv.write_text(f'#!/bin/sh\necho "$WORKFLOWS_BASE $SECRET" > "{seen}"\n')
+    (work / ".env").write_text(f"PROXY_AUTH_TOKEN=t\nSECRET=s\n{line}\n")
+    proc, _ = run(target, **env)
+    assert proc.returncode == 0, proc.stderr
+    assert seen.read_text() == f"{base} \n"
+
+
+@pytest.mark.parametrize(
     "target", ["persona", "profile", "persona-export", "tome-bridge", "claude-bridge"]
 )
 def test_make_stops_on_an_env_value_the_shell_would_cut(make, target):
@@ -248,7 +284,10 @@ def test_the_telegram_id_hook_matches_json_over_several_lines():
 # ─── gitleaks ─────────────────────────────────────────────────────
 
 
-@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks missing")
+@pytest.mark.skipif(
+    shutil.which("gitleaks") is None and not os.environ.get("CI"),
+    reason="gitleaks missing",
+)
 def test_a_real_key_in_env_example_is_found(tmp_path):
     shutil.copy(ROOT / ".env.example", tmp_path / ".env.example")
 
@@ -278,6 +317,33 @@ def test_a_real_key_in_env_example_is_found(tmp_path):
 
 def _ci() -> dict:
     return yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+
+
+def test_ci_runs_the_tools_the_commit_gate_pins():
+    """A pin of its own in CI would drift from the one the hooks use."""
+    hooks = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())["repos"]
+    rev = next(r["rev"] for r in hooks if r["repo"].endswith("/gitleaks"))
+    job = _ci()["jobs"]["python-tests"]
+    step = next(s for s in job["steps"] if s.get("name") == "Install gitleaks")
+    assert step["env"]["GITLEAKS_VERSION"] == rev.removeprefix("v")
+    assert re.fullmatch(r"[0-9a-f]{64}", step["env"]["GITLEAKS_SHA256"])
+    assert "sha256sum -c" in step["run"]
+    runs = "\n".join(s.get("run", "") for s in job["steps"])
+    assert "uv run pre-commit run" in runs and "pre-commit==" not in runs
+
+
+def test_make_lint_reads_every_shell_script():
+    """The commit hook and CI do, so a gap here only delays the refusal."""
+    recipe = (ROOT / "Makefile").read_text().split("\nlint:")[1].split("\nformat:")[0]
+    tracked = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "*.sh"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert tracked
+    for folder in {str(Path(f).parent) for f in tracked}:
+        assert f" {folder}/*.sh" in recipe, folder
 
 
 def test_ci_token_can_only_read_and_is_not_left_in_the_checkout():

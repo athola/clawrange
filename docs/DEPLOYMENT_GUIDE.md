@@ -78,15 +78,26 @@ the whole `.env`:
 # ~/.config/clawrange/claude-bridge.env (mode 600), copied from .env:
 #   CLAUDE_BRIDGE_TOKEN=...
 #   DOCKER_HOST_IP=...
-# ~/.config/systemd/user/clawrange-claude-bridge.service, [Service]
+# ~/.config/systemd/user/clawrange-claude-bridge.service
+[Unit]
+Description=ClawRange Claude subscription bridge
+
+[Service]
 WorkingDirectory=%h/clawrange
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=%h/.config/clawrange/claude-bridge.env
 ExecStart=/usr/bin/python3 scripts/claude_bridge.py
 Restart=always
+# At boot DOCKER_HOST_IP may not exist until Docker is up. With the default
+# of 100 ms, systemd gives up after five tries.
+RestartSec=10
+
+[Install]
+WantedBy=default.target
 ```
 
-Then `systemctl --user enable --now clawrange-claude-bridge`. Rotating
+Then `systemctl --user daemon-reload` and
+`systemctl --user enable --now clawrange-claude-bridge`. Rotating
 `CLAUDE_BRIDGE_TOKEN` in `.env` means updating that file and restarting
 the unit; logs are in `journalctl --user -u clawrange-claude-bridge`.
 

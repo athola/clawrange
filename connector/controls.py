@@ -148,24 +148,39 @@ def _register_tasks(mcp: FastMCP, command: Command) -> None:
 
 
 # ── Schedules ───────────────────────────────────────────────────
-def _register_schedules(mcp: FastMCP, command: Command) -> None:
+async def _schedule_id(call: Call, schedule: str) -> str:
+    """What to name the schedule by in a command: an id, or a one-word name.
+
+    Shipped names hold spaces and punctuation. Those are looked up and
+    replaced by the id, so no such text ever enters a command.
+    """
+    text = _one_line(schedule, "schedule")
+    if _WORD.fullmatch(text):
+        return text
+    for row in (await call("GET", "/sched"))["schedules"]:
+        if row["name"] == text:
+            return _word(row["id"], "schedule id")
+    raise ToolError(f"No schedule named {text!r}: stack_status lists them")
+
+
+def _register_schedules(mcp: FastMCP, call: Call, command: Command) -> None:
     @mcp.tool(annotations=WRITE_OUT)
     async def schedule_run(schedule: ScheduleArg) -> str:
         """Run a schedule now instead of waiting for its next fire, e.g. the
         homelab report (Telegram /sched run). Its output goes where it
         always does, usually Telegram."""
-        return await command(f"/sched run {_word(schedule, 'schedule')}")
+        return await command(f"/sched run {await _schedule_id(call, schedule)}")
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def schedule_pause(schedule: ScheduleArg) -> str:
         """Pause a schedule until it is resumed (Telegram /sched pause). Ask
         the owner first: a paused homelab watch sends nothing at all."""
-        return await command(f"/sched pause {_word(schedule, 'schedule')}")
+        return await command(f"/sched pause {await _schedule_id(call, schedule)}")
 
     @mcp.tool(annotations=WRITE)
     async def schedule_resume(schedule: ScheduleArg) -> str:
         """Resume a paused schedule (Telegram /sched resume)."""
-        return await command(f"/sched resume {_word(schedule, 'schedule')}")
+        return await command(f"/sched resume {await _schedule_id(call, schedule)}")
 
 
 # ── Homelab: read ───────────────────────────────────────────────
@@ -292,7 +307,7 @@ def register(mcp: FastMCP, call: Call, enabled: set[str]) -> None:
 
     _register_general(mcp, command)
     _register_tasks(mcp, command)
-    _register_schedules(mcp, command)
+    _register_schedules(mcp, call, command)
     if "homelab" in enabled:
         _register_home_reads(mcp, command)
         _register_home_actions(mcp, command)

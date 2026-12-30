@@ -185,9 +185,9 @@ The bridge:
    as a subprocess (timeout default 1800s), and posts the output
    back via `/task/{id}/result`.
 4. Marks tasks `failed` with diagnostic on timeout (rc=124) or
-   non-zero exit. A topic over 300 characters or with control
-   characters is failed without running. When the `claude` CLI is
-   missing, tasks stay pending and a one-pass run exits 2.
+   non-zero exit. A task with no topic, or a topic over 300 characters
+   or with a line break or other control character, is failed without
+   running. When the `claude` CLI is missing, tasks stay pending and a one-pass run exits 2.
 
 The topic is queue text, so the bridged session is locked down: only
 the `WebSearch`, `WebFetch`, `Skill` and `Agent` tools exist and are
@@ -216,19 +216,30 @@ Setup options:
 - **Always-on**: run `make tome-bridge-watch` in a tmux/screen pane,
   or wire it into a systemd user unit / launchd job. A unit that runs
   the script directly gets no `.env`, so give it a file holding only
-  the token (mode 600) rather than `EnvironmentFile=` on `.env`:
+  what it needs (mode 600) rather than `EnvironmentFile=` on `.env`:
 
   ```ini
-  # ~/.config/systemd/user/clawrange-tome-bridge.service, [Service]
+  # ~/.config/systemd/user/clawrange-tome-bridge.service
+  [Unit]
+  Description=ClawRange tome research bridge
+
+  [Service]
   WorkingDirectory=%h/clawrange
   Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-  # Contains one line: PROXY_AUTH_TOKEN=<value from .env>
+  # Contains PROXY_AUTH_TOKEN=<value from .env>. If .env sets another
+  # WORKFLOWS_PORT, add WORKFLOWS_BASE=http://localhost:<port> as well.
   EnvironmentFile=%h/.config/clawrange/tome-bridge.env
   ExecStart=/usr/bin/python3 scripts/tome_bridge.py --watch --interval 60
   Restart=always
+  RestartSec=10
+
+  [Install]
+  WantedBy=default.target
   ```
 
-  Rotating `PROXY_AUTH_TOKEN` in `.env` means updating that file and
+  Then `systemctl --user daemon-reload` and
+  `systemctl --user enable --now clawrange-tome-bridge`; it starts
+  without a login only after `loginctl enable-linger $USER`. Rotating `PROXY_AUTH_TOKEN` in `.env` means updating that file and
   running `systemctl --user restart clawrange-tome-bridge`. Read the log
   with `journalctl --user -u clawrange-tome-bridge`.
 - **Per-task timeout**: `TOME_BRIDGE_TIMEOUT=600 make tome-bridge`.
