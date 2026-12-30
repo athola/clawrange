@@ -791,8 +791,13 @@ is not built.
   across months. The store lives on the brain connection (`BrainDB.conn`),
   not in a separate file. A `/ledger` line anywhere in a message is handled
   or refused in code: it never reaches the LLM, its history or the logs.
-  A leading metadata block that quotes a marked reply (a Telegram quote)
-  is dropped from user turns too.
+  Everything OpenClaw adds to a user turn is checked too
+  (`workflows/openclaw_envelope.py`): quotes, reply chains, recent
+  messages and summary requests lose their private messages. A quoted part
+  without a marker is matched against the private turns of the same
+  request. Once the original has left the request, such a part cannot be
+  recognized and is forwarded. The formats are OpenClaw's own, so compare
+  the fixture in `workflows/tests/fixtures/openclaw/` on every upgrade.
 - **Deferred**: paper-trading books (superseded: paper results got their
   own store, TR-023), bank adapters (bank CSV export, Plaid, SimpleFIN or
   Actual), monthly reconciliation, and accounting exports.

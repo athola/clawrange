@@ -245,6 +245,10 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- Commands sent as a Telegram reply (`/ledger`, `/task`, `/home`, `/todo`
+  and the rest) are answered by code again instead of going to a model.
+- An old `/ledger` line in a long session no longer makes the ledger's
+  usage text replace OpenClaw's summary of that session.
 - **Second review of #69: 104 findings.** The ones you might notice:
   - Chat: a short answer such as "First restart the router, then wait" is
     no longer thrown away as a non-answer. `/task` or `/persona` text that
@@ -394,7 +398,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   `(at)`. Before, a topic could name a local file and have it read into the
   prompt.
 - Quoting a ledger, homelab or to-do reply in Telegram no longer forwards
-  its text to a model when OpenClaw puts the quote in a metadata block.
+  its text to a model. The proxy now reads every form OpenClaw 2026.11.6
+  uses: the quoted message, a quoted part of it, reply chains, recent
+  messages, and the conversation it sends when it shortens a session.
 - Monitoring-change approvals on Telegram show entity ids exactly,
   underscores included.
 - An agent or provider removed from the OpenClaw template is removed from

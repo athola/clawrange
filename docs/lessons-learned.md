@@ -20,6 +20,7 @@ so the team replicates what worked and avoids what did not.
 | LL-005 | open | A shutdown guard checked ownership but not what it replaced | 2026-12-15 |
 | LL-006 | open | Two patching tools on one name left the fake in place | 2026-12-28 |
 | LL-007 | open | A limit on elapsed time trusted a clock that can step back | 2026-12-28 |
+| LL-008 | open | A privacy filter was tested on a guessed format | 2026-12-29 |
 
 ## Lessons
 
@@ -309,6 +310,43 @@ considered a negative answer.
 ## Archive
 
 Superseded or deprecated entries sink here; nothing is deleted (git keeps history).
+
+## LL-008: A privacy filter was tested on a guessed format
+
+- Status: open
+- Date: 2026-12-29
+- Phase: review
+- Category: testing
+- Owner: -
+- Links: PR #69; TR-022
+
+### What happened
+
+The fix that keeps quoted ledger replies from a model was reported as done
+with passing tests. Its tests used invented metadata blocks. OpenClaw's own
+output for a Telegram reply puts the quote outside those blocks, so the
+amounts still reached the model, and commands sent as a reply were missed.
+
+### What went well / where we got lucky
+
+The report said it had not been seen with a real reply, which prompted a
+check against OpenClaw's own formatting functions.
+
+### What did not work
+
+The code comment said the real label was not known, and the fix shipped
+anyway.
+
+### Root cause
+
+A format owned by another program was guessed when its code was in the
+container and could be run.
+
+### Recommendation / action item
+
+- Action: build fixtures for another program's format by running that
+  program, name its version in the file, and regenerate them on every
+  upgrade. Owner: -. Due: -. Status: open.
 
 <!-- ENTRY TEMPLATE: copy a block into the Lessons section above the Archive
 heading, assign the next LL-NNN id, and fill it in. The journal_append helper

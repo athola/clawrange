@@ -28,6 +28,7 @@ import chat_commands
 import embeddings
 import heartbeat
 import llm
+import openclaw_envelope
 import provider_errors
 import reply_filters
 import telegram
@@ -139,24 +140,6 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
     )
 
 
-# Regex to strip OpenClaw's metadata prefix from user messages.
-# Format: "<label> (untrusted metadata):\n```json\n{...}\n```\n<actual message>"
-# or, since OpenClaw 2026.11, "<label>: ⟦openclaw:ctx⟧\n```json...", where
-# 2026.11.6 also puts the timestamp envelope in front of the label. Several
-# blocks can stack (Conversation info, Sender, ...): all leading ones go.
-# A block ends at a fence that starts its own line: JSON has no raw newline
-# inside a string, so quoted text cannot fake that. Any "(untrusted ...)"
-# label counts: which one OpenClaw puts on a quoted reply is not known.
-# The possessive "*+" keeps a long run of blanks from being tried every way.
-_OPENCLAW_META_BLOCK = (
-    r"[^\n]*(?:\(untrusted[^()\n]*\)\s*:|:\s*⟦openclaw:[a-z_-]+⟧)"
-    r"\s*```json\s*\{.*?\}[ \t\r]*\n[ \t]*```\s*+"
-)
-_META_FLAGS = re.DOTALL | re.IGNORECASE
-_OPENCLAW_META_BLOCK_RE = re.compile(_OPENCLAW_META_BLOCK, _META_FLAGS)
-_OPENCLAW_META_RE = re.compile(rf"^\s*+(?:{_OPENCLAW_META_BLOCK})+", _META_FLAGS)
-
-
 # OpenClaw 2026.8+ appends a separate user message carrying runtime context
 # (temporal context, interrupted inputs) after the real one, and prefixes
 # the real text with a "[Sun 2026-11-15 22:21 UTC] " envelope.
@@ -202,9 +185,14 @@ def _user_texts(messages: list[dict]):
 
 
 def _get_last_user_message(messages: list[dict]) -> str:
-    """Text of the last real user message, stripped of OpenClaw envelopes."""
+    """Text of the last real user message, stripped of OpenClaw envelopes.
+
+    Empty for a summary request: an old command in the session it quotes
+    must not run again, or be answered in place of the summary."""
     for content in _user_texts(messages):
-        content = _OPENCLAW_META_RE.sub("", content)
+        if openclaw_envelope.is_summary(content):
+            return ""
+        content = openclaw_envelope.strip(content)
         content = _RUNTIME_LINE_RE.sub("", content.strip())
         content = _TIMESTAMP_ENVELOPE_RE.sub("", content)
         return _AUTOMATION_TAG_RE.sub("", content).strip()
@@ -800,33 +788,44 @@ def _is_poisoned(msg: dict) -> bool:
     )
 
 
-def _without_private_quotes(text: str) -> str:
-    """``text`` minus each leading metadata block that quotes a private reply.
-
-    Replying to a [ledger] or [homelab] message in Telegram can put its text
-    in the user turn's metadata; what the user typed stays.
-    """
-    meta = _OPENCLAW_META_RE.match(text)
-    if meta is None:
-        return text
-    kept = [
-        block
-        for block in _OPENCLAW_META_BLOCK_RE.findall(meta.group())
-        if not any(marker in block for marker in _REPLY_MARKERS)
-    ]
-    return "".join(kept) + text[meta.end() :]
+def _is_private(text: str) -> bool:
+    """A message, quoted somewhere, that no model may see: a reply under one
+    of _REPLY_MARKERS, or a /ledger or registered command."""
+    return (
+        any(marker in text for marker in _REPLY_MARKERS)
+        or chat_commands._extract_ledger_command(text) is not None
+        or REGISTRY.match(text) is not None
+    )
 
 
-def _forwardable_turn(msg: dict) -> dict:
+def _private_texts(messages: list[dict]) -> list[str]:
+    """Every private message in the request, also inside a session that
+    OpenClaw asks to be summarized."""
+    found = []
+    for msg in messages:
+        text = _content_text(msg.get("content"))
+        if msg.get("role") == "assistant":
+            found.append(text)
+        elif msg.get("role") == "user":
+            found.append(openclaw_envelope.strip(text))
+            found += [body for _, body in openclaw_envelope.summary_entries(text)]
+    return [text for text in found if _is_private(text)]
+
+
+def _forwardable_turn(msg: dict, secrets: list[str]) -> dict:
     """The message as a model may see it: a user turn loses private quotes."""
+
+    def clean(text: str) -> str:
+        return openclaw_envelope.without_private(text, _is_private, secrets)
+
     if msg.get("role") != "user":
         return msg
     content = msg.get("content")
     if isinstance(content, str):
-        return {**msg, "content": _without_private_quotes(content)}
+        return {**msg, "content": clean(content)}
     if isinstance(content, list):
         parts = [
-            {**part, "text": _without_private_quotes(part["text"])}
+            {**part, "text": clean(part["text"])}
             if isinstance(part, dict) and isinstance(part.get("text"), str)
             else part
             for part in content
@@ -839,8 +838,9 @@ def _forwardable_history(messages: list[dict]) -> list[dict]:
     """The chat history a model may see: no turn that code answered (money,
     lists, homelab names), none of its text quoted in a later turn, and no
     poisoned assistant turn."""
+    secrets = _private_texts(messages)
     return [
-        _forwardable_turn(m)
+        _forwardable_turn(m, secrets)
         for m in messages
         if not _is_code_answered(m) and not _is_poisoned(m)
     ]
