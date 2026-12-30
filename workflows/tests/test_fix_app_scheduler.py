@@ -421,7 +421,8 @@ class TestRunScheduleNow:
 def test_generators_take_schedule_id(name):
     gen = GENERATORS[name]
     assert "schedule_id" in inspect.signature(gen).parameters
-    src = inspect.getsource(gen)
+    # The whole module: the generators hand their steps to helpers.
+    src = inspect.getsource(inspect.getmodule(gen))
     assert not re.search(r"_record_status\(\s*brain_db,\s*\"", src), (
         f"{name} still records status under a hardcoded id"
     )

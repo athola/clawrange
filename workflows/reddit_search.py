@@ -512,14 +512,26 @@ async def _oauth_search(
     return results
 
 
+def _listing(resp: httpx.Response) -> list[dict]:
+    """The posts in a search.json reply; ValueError when it is not a listing."""
+    try:
+        children = (resp.json().get("data") or {}).get("children") or []
+        posts = [child.get("data") or {} for child in children]
+    except AttributeError as exc:  # null, a list or text where an object belongs
+        raise ValueError("not a Reddit listing") from exc
+    if not all(isinstance(post, dict) for post in posts):
+        raise ValueError("not a Reddit listing")
+    return posts
+
+
 async def _request_all_search(
     topic: str,
     sort: str,
     time_filter: str,
     limit: int,
     health: SearchHealth | None,
-) -> Any:
-    """The parsed search.json reply for all of Reddit; UpstreamError without one."""
+) -> list[dict]:
+    """The posts found in all of Reddit; UpstreamError without an answer."""
     user_agent = os.getenv("REDDIT_USER_AGENT", "clawrange-marketing-bot/0.1")
     async with httpx.AsyncClient(
         headers={"User-Agent": user_agent},
@@ -546,8 +558,10 @@ async def _request_all_search(
             logger.warning("Reddit all-search '%s' -> HTTP %d", topic, resp.status_code)
             raise UpstreamError(f"Reddit all-search: HTTP {resp.status_code}")
         try:
-            return resp.json()
+            return _listing(resp)
         except ValueError as exc:
+            if health is not None:
+                health.unreadable()
             logger.warning("Reddit all-search '%s': bad JSON: %s", topic, exc)
             raise UpstreamError(
                 f"Reddit all-search: bad JSON: {describe(exc)}"
@@ -597,9 +611,8 @@ async def search_all(
             health.skipped += 1
             return []
 
-    payload = await _request_all_search(topic, sort, time_filter, limit, health)
-    for child in payload.get("data", {}).get("children", []):
-        post = _post_from_json(child.get("data", {}) or {}, cutoff, seen_ids)
+    for data in await _request_all_search(topic, sort, time_filter, limit, health):
+        post = _post_from_json(data, cutoff, seen_ids)
         if post is not None:
             results.append(post)
 
@@ -658,7 +671,6 @@ class _KeylessSearch:
                 )
                 self.failed += 1
                 return
-            payload = resp.json()
         except Exception as exc:
             logger.warning(
                 "Reddit public search r/%s failed: %s", sub_name, describe(exc)
@@ -666,12 +678,17 @@ class _KeylessSearch:
             self.health.record("error")
             self.failed += 1
             return
+        try:
+            found = _listing(resp)
+        except ValueError as exc:
+            logger.warning("Reddit public search r/%s: %s", sub_name, describe(exc))
+            self.health.unreadable()
+            self.failed += 1
+            return
 
         self.looked += 1
-        for child in payload.get("data", {}).get("children", []):
-            post = _post_from_json(
-                child.get("data", {}) or {}, self.cutoff, self.seen_ids, sub_name
-            )
+        for data in found:
+            post = _post_from_json(data, self.cutoff, self.seen_ids, sub_name)
             if post is not None:
                 self.results.append(post)
 

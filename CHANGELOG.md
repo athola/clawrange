@@ -247,6 +247,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 - Commands sent as a Telegram reply (`/ledger`, `/task`, `/home`, `/todo`
   and the rest) are answered by code again instead of going to a model.
+- A Reddit reply that is not a list of posts counts as one failed request
+  and no longer loses the posts other subreddits returned.
 - An old `/ledger` line in a long session no longer makes the ledger's
   usage text replace OpenClaw's summary of that session.
 - **Second review of #69: 104 findings.** The ones you might notice:
