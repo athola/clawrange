@@ -16,6 +16,7 @@ replay from any date with nothing stored.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any
@@ -148,6 +149,38 @@ def _split_actions(
     return pre, post
 
 
+@dataclass
+class _Track:
+    """One track's replay: its fixed inputs, what each bar updates, and the
+    events so far."""
+
+    sleeve: SleeveSpec
+    cfg: PaperConfig
+    benchmark: bool
+    frame: Frame
+    first: int  # index of the first bar to process
+    state: State
+    filled: Target | None = None
+    pending: Target | None = None
+    registering: bool = False
+    history_cut: bool = False
+    # Distributions and splits of the last processed week which were not out yet.
+    late: dict[str, tuple[Action, ...]] = field(default_factory=dict)
+    out: list[dict[str, Any]] = field(default_factory=list)
+
+    def emit(self, bar_date: str, event: str, payload: dict[str, Any]) -> None:
+        sleeve = self.sleeve
+        self.out.append(
+            {
+                "track": sleeve.benchmark_track if self.benchmark else sleeve.track,
+                "rule_hash": sleeve.rule_hash,
+                "bar_date": bar_date,
+                "event": event,
+                "payload": payload,
+            }
+        )
+
+
 def plan(
     sleeve: SleeveSpec,
     cfg: PaperConfig,
@@ -159,111 +192,152 @@ def plan(
 ) -> list[dict[str, Any]]:
     """The events to append for one track. ``prior`` is the track's stored
     events (``store.events``); ``start`` is used only when it is empty."""
-    track = sleeve.benchmark_track if benchmark else sleeve.track
-    places = PLACES[sleeve.source]
-    out: list[dict[str, Any]] = []
-    late: dict[str, tuple[Action, ...]] = {}
-    history_cut = False
-
-    def emit(bar_date: str, event: str, payload: dict[str, Any]) -> None:
-        out.append(
-            {
-                "track": track,
-                "rule_hash": sleeve.rule_hash,
-                "bar_date": bar_date,
-                "event": event,
-                "payload": payload,
-            }
-        )
-
-    if not prior:
-        if start is None or start not in frame.dates:
-            raise ValueError("a new track needs a start that is a frame date")
-        first = frame.dates.index(start)
-        state = State(cash=Decimal(cfg.start_cash_cents).scaleb(-2))
-        filled: Target | None = None
-        pending: Target | None = None
-        emit(start, "register", _register(sleeve, cfg, benchmark, frame.dates[0]))
+    if prior:
+        track = _resume(sleeve, cfg, frame, prior, benchmark)
     else:
-        state, filled, pending, last = _rebuild(prior)
-        frame = _keep_stored_label(frame, last)
-        if last > frame.dates[-1]:
-            return []  # the source is behind what is stored; nothing to add
-        if last not in frame.dates:
-            # Without the last processed bar we cannot prove no week is skipped.
-            raise UpstreamError(f"price history no longer reaches {last}")
-        first = frame.dates.index(last) + 1
-        history_cut = not benchmark and _history_cut(frame, prior)
-        # Distributions and splits of that week which were not out yet.
-        late = {
-            a: tuple(act for act in bs[first - 1].actions if act.date > last)
-            for a, bs in frame.bars.items()
-        }
-        for asset, bs in frame.bars.items():
-            for bar in bs[first:]:
-                if bar.first_day <= last:
-                    raise UpstreamError(
-                        f"{asset}: bar {bar.date} overlaps the processed week {last}"
-                    )
+        track = _open(sleeve, cfg, frame, start, benchmark)
+    if track is None:
+        return []  # the source is behind what is stored; nothing to add
+    for i in range(track.first, len(track.frame.dates)):
+        _replay_bar(track, i)
+    return track.out
 
-    for i in range(first, len(frame.dates)):
-        day = frame.dates[i]
-        if history_cut and needs_older_bars(sleeve, frame, i):
-            # Stored as a plain week, the decision would never be made.
-            raise UpstreamError(
-                f"price history starts {frame.dates[0]}, too late to decide on {day}"
-            )
-        pre, post = _split_actions(frame, i)
-        if i == first:
-            pre = {a: late.get(a, ()) + acts for a, acts in pre.items()}
-        items: list[dict[str, Any]] = []
 
-        state, paid = apply_corporate(state, pre)
-        items += [{**it, "phase": "pre_fill"} for it in (paid or {}).get("items", [])]
-        if pending is not None:
-            opens = {a: bs[i].open for a, bs in frame.bars.items()}
-            state, trades = rebalance(
-                state, pending, opens, cost_bps=cfg.cost_bps, places=places
-            )
-            if trades:
-                emit(
-                    day,
-                    "fill",
-                    {
-                        "signal_date": frame.dates[i - 1],
-                        "price_day": next(iter(frame.bars.values()))[i].first_day,
-                        "target": pending,
-                        "trades": trades,
-                    },
+def _open(
+    sleeve: SleeveSpec,
+    cfg: PaperConfig,
+    frame: Frame,
+    start: str | None,
+    benchmark: bool,
+) -> _Track:
+    """A new track, registered on its start bar."""
+    if start is None or start not in frame.dates:
+        raise ValueError("a new track needs a start that is a frame date")
+    track = _Track(
+        sleeve=sleeve,
+        cfg=cfg,
+        benchmark=benchmark,
+        frame=frame,
+        first=frame.dates.index(start),
+        state=State(cash=Decimal(cfg.start_cash_cents).scaleb(-2)),
+        registering=True,
+    )
+    track.emit(start, "register", _register(sleeve, cfg, benchmark, frame.dates[0]))
+    return track
+
+
+def _resume(
+    sleeve: SleeveSpec,
+    cfg: PaperConfig,
+    frame: Frame,
+    prior: list[dict[str, Any]],
+    benchmark: bool,
+) -> _Track | None:
+    """A stored track, ready for the bar after its last one. None when the
+    frame ends before that bar."""
+    state, filled, pending, last = _rebuild(prior)
+    frame = _keep_stored_label(frame, last)
+    if last > frame.dates[-1]:
+        return None
+    if last not in frame.dates:
+        # Without the last processed bar we cannot prove no week is skipped.
+        raise UpstreamError(f"price history no longer reaches {last}")
+    first = frame.dates.index(last) + 1
+    history_cut = not benchmark and _history_cut(frame, prior)
+    late = {
+        a: tuple(act for act in bs[first - 1].actions if act.date > last)
+        for a, bs in frame.bars.items()
+    }
+    for asset, bs in frame.bars.items():
+        for bar in bs[first:]:
+            if bar.first_day <= last:
+                raise UpstreamError(
+                    f"{asset}: bar {bar.date} overlaps the processed week {last}"
                 )
-            filled, pending = pending, None
-        state, paid = apply_corporate(state, post)
-        items += [{**it, "phase": "post_fill"} for it in (paid or {}).get("items", [])]
-        if items:
-            emit(day, "distribution", {"items": items})
+    return _Track(
+        sleeve=sleeve,
+        cfg=cfg,
+        benchmark=benchmark,
+        frame=frame,
+        first=first,
+        state=state,
+        filled=filled,
+        pending=pending,
+        history_cut=history_cut,
+        late=late,
+    )
 
-        sig = _signal(sleeve, frame, i, benchmark, registering=not prior and i == first)
-        if sig is not None:
-            target, inputs = sig
-            changes = target != filled
-            emit(
-                day, "signal", {"target": target, "inputs": inputs, "changes": changes}
-            )
-            pending = target if changes else None
 
-        closes = {a: bs[i].close for a, bs in frame.bars.items()}
-        state, marked = mark(state, closes)
-        emit(
-            day,
-            "mark",
+def _replay_bar(track: _Track, i: int) -> None:
+    """Process bar ``i`` in the module's order and emit its events."""
+    sleeve, frame = track.sleeve, track.frame
+    day = frame.dates[i]
+    if track.history_cut and needs_older_bars(sleeve, frame, i):
+        # Stored as a plain week, the decision would never be made.
+        raise UpstreamError(
+            f"price history starts {frame.dates[0]}, too late to decide on {day}"
+        )
+    pre, post = _split_actions(frame, i)
+    if i == track.first:
+        pre = {a: track.late.get(a, ()) + acts for a, acts in pre.items()}
+    items: list[dict[str, Any]] = []
+
+    track.state, paid = apply_corporate(track.state, pre)
+    items += [{**it, "phase": "pre_fill"} for it in (paid or {}).get("items", [])]
+    if track.pending is not None:
+        _fill(track, i, track.pending)
+    track.state, paid = apply_corporate(track.state, post)
+    items += [{**it, "phase": "post_fill"} for it in (paid or {}).get("items", [])]
+    if items:
+        track.emit(day, "distribution", {"items": items})
+
+    registering = track.registering and i == track.first
+    sig = _signal(sleeve, frame, i, track.benchmark, registering=registering)
+    if sig is not None:
+        target, inputs = sig
+        changes = target != track.filled
+        track.emit(
+            day, "signal", {"target": target, "inputs": inputs, "changes": changes}
+        )
+        track.pending = target if changes else None
+
+    closes = {a: bs[i].close for a, bs in frame.bars.items()}
+    track.state, marked = mark(track.state, closes)
+    track.emit(
+        day,
+        "mark",
+        {
+            **marked,
+            "cash_cents": _cents(track.state.cash),
+            "holdings": dict(sorted(track.state.holdings.items())),
+            "filled": track.filled,
+        },
+    )
+
+
+def _fill(track: _Track, i: int, target: Target) -> None:
+    """Rebalance to the pending ``target`` at bar ``i``'s open."""
+    frame = track.frame
+    opens = {a: bs[i].open for a, bs in frame.bars.items()}
+    track.state, trades = rebalance(
+        track.state,
+        target,
+        opens,
+        cost_bps=track.cfg.cost_bps,
+        places=PLACES[track.sleeve.source],
+    )
+    if trades:
+        track.emit(
+            frame.dates[i],
+            "fill",
             {
-                **marked,
-                "cash_cents": _cents(state.cash),
-                "holdings": dict(sorted(state.holdings.items())),
-                "filled": filled,
+                "signal_date": frame.dates[i - 1],
+                "price_day": next(iter(frame.bars.values()))[i].first_day,
+                "target": target,
+                "trades": trades,
             },
         )
-    return out
+    track.filled, track.pending = target, None
 
 
 def _signal(
