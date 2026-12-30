@@ -1088,6 +1088,29 @@ class TestMain:
         assert bridge.stop(sig) == 0
         assert bridge.left() == []
 
+    def test_a_stop_while_it_says_it_listens_still_cleans_up(self, bridge, tmp_path):
+        """The signal lands right after the handlers are set, before the
+        server loop runs."""
+        early = tmp_path / "early.py"
+        early.write_text(
+            "import logging, os, runpy, signal, sys\n"
+            "def stop(record):\n"
+            "    if record.getMessage().startswith('listening on'):\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return True\n"
+            "logging.getLogger('claude_bridge').addFilter(stop)\n"
+            "runpy.run_path(sys.argv[1], run_name='__main__')\n"
+        )
+        done = subprocess.run(
+            [sys.executable, str(early), cb.__file__],
+            env=bridge.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert done.returncode == 0, done.stderr
+        assert "Traceback" not in done.stderr
+
     def test_a_queued_request_leaves_nothing_behind_a_stop(self, bridge):
         bridge.start()
         bridge.post()

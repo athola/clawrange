@@ -911,10 +911,11 @@ def main() -> int:
             signal.signal(sig, signal.SIG_IGN)
         raise KeyboardInterrupt
 
-    for sig in stops:
-        signal.signal(sig, _stop)
-    logger.info("listening on %s port %d", ", ".join(hosts), port)
+    # Set inside the try: a stop can land before the server loop runs.
     try:
+        for sig in stops:
+            signal.signal(sig, _stop)
+        logger.info("listening on %s port %d", ", ".join(hosts), port)
         servers[0].serve_forever()
     except KeyboardInterrupt:
         pass

@@ -84,10 +84,15 @@ def _impressions(db) -> int:
 )
 async def test_a_popular_pick_needs_real_points(brain_db, wire, scores, starred):
     brain_db.upsert_project(
-        "p", "o", "p", topics=[], subreddits=["x"], search_terms=["q1", "q2", "q3"]
+        "p",
+        "o",
+        "p",
+        topics=[],
+        subreddits=["quietsub"],
+        search_terms=["q1", "q2", "q3"],
     )
     for i, score in enumerate(scores):
-        post = _post(f"b{i}", "x")
+        post = _post(f"b{i}", "quietsub")
         post.title, post.score = f"other {i}", score
         wire.curated.append(post)
     await _digest(brain_db)
@@ -98,7 +103,7 @@ async def test_a_popular_pick_needs_real_points(brain_db, wire, scores, starred)
 
 @pytest.mark.asyncio
 async def test_the_coverage_report_escapes_names(brain_db, wire):
-    _project(brain_db, "my_tool", "x")
+    _project(brain_db, "my_tool", "quietsub")
     for sub in ("AI_Agents", "one_hit"):
         for _ in range(5 if sub == "AI_Agents" else 1):
             brain_db.record_subreddit_hit(sub, "my_tool")
