@@ -222,6 +222,53 @@ def validate_change(raw: Any) -> dict[str, Any]:
     return {"kind": kind}
 
 
+def _plan_kev_reviewed(
+    change: dict[str, Any], before: dict[str, Any], watch: WatchConfig
+) -> tuple[list[str], str]:
+    """The reviewed CVEs after ``change``, and its summary."""
+    cve = change["value"]
+    if change["op"] == "add":
+        if cve in watch.kev_reviewed or cve in before["kev_reviewed"]:
+            raise ValueError(f"{cve} is already marked reviewed")
+        if len(before["kev_reviewed"]) >= OVERRIDE_CAP:
+            raise ValueError(f"at most {OVERRIDE_CAP} CVEs can be marked here")
+        after = sorted({*before["kev_reviewed"], cve})
+        summary = (
+            f"Mark {cve} as reviewed: it is counted, never alerted. Only do "
+            "this once you have checked the running RouterOS is not affected."
+        )
+    else:
+        if cve not in before["kev_reviewed"]:
+            in_profile = cve in watch.kev_reviewed
+            raise ValueError(
+                f"{cve} was not marked reviewed here"
+                + ("; it is set in the profile's local_file" if in_profile else "")
+            )
+        after = [x for x in before["kev_reviewed"] if x != cve]
+        summary = f"Unmark {cve}: it is listed as to-check again."
+    return after, summary
+
+
+def _plan_ignore_entity(
+    change: dict[str, Any], before: dict[str, Any], watch: WatchConfig
+) -> tuple[list[str], str]:
+    """The ignored entities after ``change``, and its summary."""
+    entity = change["value"]
+    if change["op"] == "add":
+        if entity in watch.ignore_entities or entity in before["ignore_entities"]:
+            raise ValueError(f"{entity} is already ignored")
+        if len(before["ignore_entities"]) >= OVERRIDE_CAP:
+            raise ValueError(f"at most {OVERRIDE_CAP} entities can be ignored here")
+        after = sorted({*before["ignore_entities"], entity})
+        summary = f"Ignore {entity}: it will no longer alert when unavailable."
+    else:
+        if entity not in before["ignore_entities"]:
+            raise ValueError(f"{entity} was not ignored here")
+        after = [x for x in before["ignore_entities"] if x != entity]
+        summary = f"Stop ignoring {entity}: it alerts again."
+    return after, summary
+
+
 def plan_change(
     change: dict[str, Any],
     settings: Any,
@@ -242,44 +289,13 @@ def plan_change(
     kind = change["kind"]
     plan: dict[str, Any] = {"kind": kind, "change": change}
     if kind == "kev_reviewed":
-        cve = change["value"]
-        if change["op"] == "add":
-            if cve in watch.kev_reviewed or cve in before["kev_reviewed"]:
-                raise ValueError(f"{cve} is already marked reviewed")
-            if len(before["kev_reviewed"]) >= OVERRIDE_CAP:
-                raise ValueError(f"at most {OVERRIDE_CAP} CVEs can be marked here")
-            after["kev_reviewed"] = sorted({*before["kev_reviewed"], cve})
-            plan["summary"] = (
-                f"Mark {cve} as reviewed: it is counted, never alerted. Only do "
-                "this once you have checked the running RouterOS is not affected."
-            )
-        else:
-            if cve not in before["kev_reviewed"]:
-                in_profile = cve in watch.kev_reviewed
-                raise ValueError(
-                    f"{cve} was not marked reviewed here"
-                    + ("; it is set in the profile's local_file" if in_profile else "")
-                )
-            after["kev_reviewed"] = [x for x in before["kev_reviewed"] if x != cve]
-            plan["summary"] = f"Unmark {cve}: it is listed as to-check again."
+        after["kev_reviewed"], plan["summary"] = _plan_kev_reviewed(
+            change, before, watch
+        )
     elif kind == "ignore_entity":
-        entity = change["value"]
-        if change["op"] == "add":
-            if entity in watch.ignore_entities or entity in before["ignore_entities"]:
-                raise ValueError(f"{entity} is already ignored")
-            if len(before["ignore_entities"]) >= OVERRIDE_CAP:
-                raise ValueError(f"at most {OVERRIDE_CAP} entities can be ignored here")
-            after["ignore_entities"] = sorted({*before["ignore_entities"], entity})
-            plan["summary"] = (
-                f"Ignore {entity}: it will no longer alert when unavailable."
-            )
-        else:
-            if entity not in before["ignore_entities"]:
-                raise ValueError(f"{entity} was not ignored here")
-            after["ignore_entities"] = [
-                x for x in before["ignore_entities"] if x != entity
-            ]
-            plan["summary"] = f"Stop ignoring {entity}: it alerts again."
+        after["ignore_entities"], plan["summary"] = _plan_ignore_entity(
+            change, before, watch
+        )
     elif kind == "threshold":
         name, value = change["name"], change["value"]
         floor = getattr(watch, name)
