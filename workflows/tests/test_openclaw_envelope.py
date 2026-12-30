@@ -111,6 +111,22 @@ def test_a_summary_request_holds_no_private_turn():
         assert kept in seen
 
 
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "[Sun 2026-11-15 22:21 UTC] /ledger add 77 income zed",
+        "[cron:ab12 books] /ledger add 77 income zed",
+        "/ledger add 77 income zed\n\nRuntime: agent=main | session=x",
+        FORMS["reply"] + "[Sun 2026-11-15 22:21 UTC] /ledger add 77 income zed",
+    ],
+    ids=["timestamp", "automation", "runtime line", "reply and timestamp"],
+)
+def test_a_summary_drops_a_command_whatever_openclaw_put_around_it(sent):
+    text = SUMMARY.replace("[User]: thanks", f"[User]: {sent}\n\n[User]: thanks")
+    seen = _seen(_user(text))
+    assert "zed" not in seen and "thanks" in seen
+
+
 @pytest.mark.parametrize("old", ["/ledger month", "/task buy milk", "!paid hi"])
 def test_an_old_command_in_a_summary_request_is_not_run(old):
     """A /ledger line anywhere used to answer the whole request, so OpenClaw

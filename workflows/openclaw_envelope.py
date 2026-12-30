@@ -35,6 +35,19 @@ _LINES_RE = re.compile(_LINES, _FLAGS)
 _QUOTE_RE = re.compile(_QUOTE, _FLAGS)
 _LEADING_RE = re.compile(rf"\A\s*+(?:{_JSON}|{_LINES}|{_CURRENT})+", _FLAGS)
 
+# Since 2026.8 the text itself starts with "[Sun 2026-11-15 22:21 UTC] ".
+_TIMESTAMP_ENVELOPE_RE = re.compile(
+    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+    r"(?::\d{2})? [A-Za-z0-9_+/:-]+\]\s*"
+)
+# OpenClaw 2026.11.5+ automation jobs (the heartbeat among them) prefix the
+# job message with "[cron:<job-id> <job-name>] ". Without stripping it the
+# heartbeat marker never leads and heartbeats reach the model unintercepted.
+_AUTOMATION_TAG_RE = re.compile(r"^\[cron:[^\s\]]+(?: [^\]\n]*)?\]\s*")
+# First turn of a fresh session: "\n\nRuntime: agent=<id> | session=... | ...".
+# Any agent id matches.
+_RUNTIME_LINE_RE = re.compile(r"\n\s*runtime: agent=[^\n]*\s*$", re.IGNORECASE)
+
 # A line of a message window: "#41 2026-12-30 02:50:01 UTC [reply target] bot: …"
 _LINE_HEAD_RE = re.compile(r"^[^\n]*?: ")
 
@@ -51,8 +64,14 @@ Private = Callable[[str], bool]
 
 
 def strip(text: str) -> str:
-    """``text`` without the leading context: what the user typed."""
-    return _LEADING_RE.sub("", text, count=1)
+    """What the user typed: ``text`` without anything OpenClaw put around it.
+
+    The only place that decides this, so a command is known as one wherever
+    it stands: as the current message, in the history or in a summary."""
+    text = _LEADING_RE.sub("", text, count=1).strip()
+    text = _RUNTIME_LINE_RE.sub("", text)
+    text = _TIMESTAMP_ENVELOPE_RE.sub("", text)
+    return _AUTOMATION_TAG_RE.sub("", text).strip()
 
 
 def fold(text: str) -> str:
@@ -85,8 +104,10 @@ def without_private(text: str, private: Private, secrets: Iterable[str]) -> str:
 
     def hidden(body: str, shortest: int = _MIN_MATCH) -> bool:
         part = fold(body)
-        return private(body) or (
-            len(part) >= shortest and any(part in secret for secret in folded)
+        return (
+            private(body)
+            or private(strip(body))
+            or (len(part) >= shortest and any(part in secret for secret in folded))
         )
 
     if span := _summary_span(text):

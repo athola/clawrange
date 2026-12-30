@@ -142,20 +142,8 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
 
 
 # OpenClaw 2026.8+ appends a separate user message carrying runtime context
-# (temporal context, interrupted inputs) after the real one, and prefixes
-# the real text with a "[Sun 2026-11-15 22:21 UTC] " envelope.
+# (temporal context, interrupted inputs) after the real one.
 _RUNTIME_CONTEXT_PREFIX = "openclaw runtime context:"
-_TIMESTAMP_ENVELOPE_RE = re.compile(
-    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2}"
-    r"(?::\d{2})? [A-Za-z0-9_+/:-]+\]\s*"
-)
-# OpenClaw 2026.11.5+ automation jobs (the heartbeat among them) prefix the
-# job message with "[cron:<job-id> <job-name>] ". Without stripping it the
-# heartbeat marker never leads and heartbeats reach the model unintercepted.
-_AUTOMATION_TAG_RE = re.compile(r"^\[cron:[^\s\]]+(?: [^\]\n]*)?\]\s*")
-# First turn of a fresh session: "\n\nRuntime: agent=<id> | session=... | ...".
-# Any agent id matches.
-_RUNTIME_LINE_RE = re.compile(r"\n\s*runtime: agent=[^\n]*\s*$", re.IGNORECASE)
 
 
 def _content_text(content: object) -> str:
@@ -193,10 +181,7 @@ def _get_last_user_message(messages: list[dict]) -> str:
     for content in _user_texts(messages):
         if openclaw_envelope.is_summary(content):
             return ""
-        content = openclaw_envelope.strip(content)
-        content = _RUNTIME_LINE_RE.sub("", content.strip())
-        content = _TIMESTAMP_ENVELOPE_RE.sub("", content)
-        return _AUTOMATION_TAG_RE.sub("", content).strip()
+        return openclaw_envelope.strip(content)
     return ""
 
 
