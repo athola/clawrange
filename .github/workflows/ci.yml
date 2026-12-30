@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+  # Any base: a stacked pull request targets the branch below it, not main.
   pull_request:
-    branches: [main]
 
 # Every job only reads the repository.
 permissions:
