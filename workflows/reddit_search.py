@@ -366,6 +366,28 @@ def _post_from_json(
     )
 
 
+def _post_from_praw(post: Any, cutoff: datetime, seen: set[str]) -> RedditPost | None:
+    """An asyncpraw submission as a RedditPost; None if seen or too old."""
+    if post.id in seen:
+        return None
+    seen.add(post.id)
+
+    created = datetime.fromtimestamp(post.created_utc, tz=UTC)
+    if created < cutoff:
+        return None
+
+    return RedditPost(
+        id=post.id,
+        url=f"https://reddit.com/r/{post.subreddit}/comments/{post.id}",
+        title=post.title,
+        subreddit=str(post.subreddit),
+        score=post.score,
+        comments=post.num_comments,
+        created_utc=created.isoformat(),
+        snippet=_snippet(post.selftext),
+    )
+
+
 def _add_unique(results: list[RedditPost], seen: set[str], posts) -> None:
     for post in posts:
         if post.id not in seen:
@@ -413,6 +435,24 @@ async def search_subreddits(
             topic, subreddits, since, sort, limit_per_sub, health, feed_fallback
         )
 
+    return await _oauth_search(topic, subreddits, since, sort, limit_per_sub, health)
+
+
+def _raise_if_blind(looked: int, failed: int, health: SearchHealth) -> None:
+    """Raise when a call tried subreddits and could read none of them."""
+    if failed and not looked:
+        raise UpstreamError(f"Reddit search failed: {health.summary()}")
+
+
+async def _oauth_search(
+    topic: str,
+    subreddits: list[str],
+    since: str,
+    sort: str,
+    limit_per_sub: int,
+    health: SearchHealth | None = None,
+) -> list[RedditPost]:
+    """`search_subreddits` through Reddit's official API (script-app OAuth)."""
     health = health if health is not None else SearchHealth()
     health.mode = "oauth"
     try:
@@ -446,26 +486,9 @@ async def search_subreddits(
                 async for post in subreddit.search(
                     topic, sort=sort, time_filter=time_filter, limit=limit_per_sub
                 ):
-                    if post.id in seen_ids:
-                        continue
-                    seen_ids.add(post.id)
-
-                    created = datetime.fromtimestamp(post.created_utc, tz=UTC)
-                    if created < cutoff:
-                        continue
-
-                    results.append(
-                        RedditPost(
-                            id=post.id,
-                            url=f"https://reddit.com/r/{post.subreddit}/comments/{post.id}",
-                            title=post.title,
-                            subreddit=str(post.subreddit),
-                            score=post.score,
-                            comments=post.num_comments,
-                            created_utc=created.isoformat(),
-                            snippet=_snippet(post.selftext),
-                        )
-                    )
+                    found = _post_from_praw(post, cutoff, seen_ids)
+                    if found is not None:
+                        results.append(found)
                 health.record(200)
                 looked += 1
             except Exception as exc:
@@ -489,10 +512,46 @@ async def search_subreddits(
     return results
 
 
-def _raise_if_blind(looked: int, failed: int, health: SearchHealth) -> None:
-    """Raise when a call tried subreddits and could read none of them."""
-    if failed and not looked:
-        raise UpstreamError(f"Reddit search failed: {health.summary()}")
+async def _request_all_search(
+    topic: str,
+    sort: str,
+    time_filter: str,
+    limit: int,
+    health: SearchHealth | None,
+) -> Any:
+    """The parsed search.json reply for all of Reddit; UpstreamError without one."""
+    user_agent = os.getenv("REDDIT_USER_AGENT", "clawrange-marketing-bot/0.1")
+    async with httpx.AsyncClient(
+        headers={"User-Agent": user_agent},
+        timeout=HTTP_TIMEOUT_S,
+    ) as client:
+        try:
+            resp = await client.get(
+                "https://www.reddit.com/search.json",
+                params={
+                    "q": topic,
+                    "sort": sort,
+                    "t": time_filter,
+                    "limit": str(limit),
+                },
+            )
+            if health is not None:
+                health.record(resp.status_code)
+        except Exception as exc:
+            logger.warning("Reddit all-search '%s' failed: %s", topic, describe(exc))
+            if health is not None:
+                health.record("error")
+            raise UpstreamError(f"Reddit all-search failed: {describe(exc)}") from exc
+        if resp.status_code != 200:
+            logger.warning("Reddit all-search '%s' -> HTTP %d", topic, resp.status_code)
+            raise UpstreamError(f"Reddit all-search: HTTP {resp.status_code}")
+        try:
+            return resp.json()
+        except ValueError as exc:
+            logger.warning("Reddit all-search '%s': bad JSON: %s", topic, exc)
+            raise UpstreamError(
+                f"Reddit all-search: bad JSON: {describe(exc)}"
+            ) from exc
 
 
 async def search_all(
@@ -522,7 +581,6 @@ async def search_all(
         if health is not None:
             health.mode = "retired"
         return []
-    user_agent = os.getenv("REDDIT_USER_AGENT", "clawrange-marketing-bot/0.1")
     time_filter = _parse_since(since)
     cutoff = _cutoff(since)
 
@@ -539,38 +597,7 @@ async def search_all(
             health.skipped += 1
             return []
 
-    async with httpx.AsyncClient(
-        headers={"User-Agent": user_agent},
-        timeout=HTTP_TIMEOUT_S,
-    ) as client:
-        try:
-            resp = await client.get(
-                "https://www.reddit.com/search.json",
-                params={
-                    "q": topic,
-                    "sort": sort,
-                    "t": time_filter,
-                    "limit": str(limit),
-                },
-            )
-            if health is not None:
-                health.record(resp.status_code)
-        except Exception as exc:
-            logger.warning("Reddit all-search '%s' failed: %s", topic, describe(exc))
-            if health is not None:
-                health.record("error")
-            raise UpstreamError(f"Reddit all-search failed: {describe(exc)}") from exc
-        if resp.status_code != 200:
-            logger.warning("Reddit all-search '%s' -> HTTP %d", topic, resp.status_code)
-            raise UpstreamError(f"Reddit all-search: HTTP {resp.status_code}")
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            logger.warning("Reddit all-search '%s': bad JSON: %s", topic, exc)
-            raise UpstreamError(
-                f"Reddit all-search: bad JSON: {describe(exc)}"
-            ) from exc
-
+    payload = await _request_all_search(topic, sort, time_filter, limit, health)
     for child in payload.get("data", {}).get("children", []):
         post = _post_from_json(child.get("data", {}) or {}, cutoff, seen_ids)
         if post is not None:
@@ -578,6 +605,75 @@ async def search_all(
 
     results.sort(key=lambda p: p.score, reverse=True)
     return results
+
+
+@dataclass
+class _KeylessSearch:
+    """One `_public_search` call: what it looks for and what it has found."""
+
+    client: httpx.AsyncClient
+    topic: str
+    cutoff: datetime
+    health: SearchHealth
+    results: list[RedditPost] = field(default_factory=list)
+    seen_ids: set[str] = field(default_factory=set)
+    # Per call, not per run: one health spans many calls.
+    looked: int = 0
+    failed: int = 0
+
+    async def read_feed(self, sub_name: str) -> None:
+        """Add the subreddit's matching posts from its Atom feed."""
+        feed = await _feed_search(
+            self.client, sub_name, self.topic, self.cutoff, self.health
+        )
+        if feed is None:
+            self.failed += 1
+        else:
+            self.looked += 1
+            _add_unique(self.results, self.seen_ids, feed)
+
+    async def read_json(
+        self, sub_name: str, params: dict[str, str], feed_fallback: bool
+    ) -> None:
+        """Add the subreddit's posts from search.json, or from its feed when
+        that is refused and `feed_fallback` allows the switch."""
+        url = f"https://www.reddit.com/r/{sub_name}/search.json"
+        try:
+            resp = await self.client.get(url, params=params)
+            self.health.record(resp.status_code)
+            if resp.status_code == 403 and feed_fallback:
+                # Keyless JSON refused: switch the run to feeds and
+                # stop probing JSON, which only feeds the block streak.
+                logger.info("Reddit JSON refused; switching to feeds")
+                self.health.feed_mode, self.health.mode = True, "rss"
+                self.health._block_streak = 0
+                await self.read_feed(sub_name)
+                return
+            if resp.status_code != 200:
+                logger.warning(
+                    "Reddit public search r/%s '%s' -> HTTP %d",
+                    sub_name,
+                    self.topic,
+                    resp.status_code,
+                )
+                self.failed += 1
+                return
+            payload = resp.json()
+        except Exception as exc:
+            logger.warning(
+                "Reddit public search r/%s failed: %s", sub_name, describe(exc)
+            )
+            self.health.record("error")
+            self.failed += 1
+            return
+
+        self.looked += 1
+        for child in payload.get("data", {}).get("children", []):
+            post = _post_from_json(
+                child.get("data", {}) or {}, self.cutoff, self.seen_ids, sub_name
+            )
+            if post is not None:
+                self.results.append(post)
 
 
 async def _public_search(
@@ -604,80 +700,31 @@ async def _public_search(
     time_filter = _parse_since(since)
     cutoff = _cutoff(since)
 
-    seen_ids: set[str] = set()
-    results: list[RedditPost] = []
     health = health if health is not None else SearchHealth()
     if not health.feed_mode:
         health.mode = "public"
-    # Per call, not per run: one health spans many calls.
-    looked = failed = 0
-
-    async def from_feed(sub_name: str) -> None:
-        nonlocal looked, failed
-        feed = await _feed_search(client, sub_name, topic, cutoff, health)
-        if feed is None:
-            failed += 1
-        else:
-            looked += 1
-            _add_unique(results, seen_ids, feed)
 
     async with httpx.AsyncClient(
         headers={"User-Agent": user_agent},
         timeout=HTTP_TIMEOUT_S,
     ) as client:
+        search = _KeylessSearch(client, topic, cutoff, health)
+        params = {
+            "q": topic,
+            "restrict_sr": "1",
+            "sort": sort,
+            "t": time_filter,
+            "limit": str(limit_per_sub),
+        }
         for sub_name in subreddits:
             if health.feed_mode:
-                await from_feed(sub_name)
-                continue
-            if health.tripped:
+                await search.read_feed(sub_name)
+            elif health.tripped:
                 health.skipped += 1
-                failed += 1
-                continue
-            url = f"https://www.reddit.com/r/{sub_name}/search.json"
-            params = {
-                "q": topic,
-                "restrict_sr": "1",
-                "sort": sort,
-                "t": time_filter,
-                "limit": str(limit_per_sub),
-            }
-            try:
-                resp = await client.get(url, params=params)
-                health.record(resp.status_code)
-                if resp.status_code == 403 and feed_fallback:
-                    # Keyless JSON refused: switch the run to feeds and
-                    # stop probing JSON, which only feeds the block streak.
-                    logger.info("Reddit JSON refused; switching to feeds")
-                    health.feed_mode, health.mode = True, "rss"
-                    health._block_streak = 0
-                    await from_feed(sub_name)
-                    continue
-                if resp.status_code != 200:
-                    logger.warning(
-                        "Reddit public search r/%s '%s' -> HTTP %d",
-                        sub_name,
-                        topic,
-                        resp.status_code,
-                    )
-                    failed += 1
-                    continue
-                payload = resp.json()
-            except Exception as exc:
-                logger.warning(
-                    "Reddit public search r/%s failed: %s", sub_name, describe(exc)
-                )
-                health.record("error")
-                failed += 1
-                continue
+                search.failed += 1
+            else:
+                await search.read_json(sub_name, params, feed_fallback)
 
-            looked += 1
-            for child in payload.get("data", {}).get("children", []):
-                post = _post_from_json(
-                    child.get("data", {}) or {}, cutoff, seen_ids, sub_name
-                )
-                if post is not None:
-                    results.append(post)
-
-    _raise_if_blind(looked, failed, health)
-    results.sort(key=lambda p: p.score, reverse=True)
-    return results
+    _raise_if_blind(search.looked, search.failed, health)
+    search.results.sort(key=lambda p: p.score, reverse=True)
+    return search.results
