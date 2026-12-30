@@ -521,6 +521,25 @@ def test_code_is_single_use():
         store.redeem(code, NOW)
 
 
+def test_a_used_code_sent_again_is_no_guess_at_another():
+    """A client retrying after a lost reply must not cancel other changes."""
+    store = _store(attempts=3)
+    first, second = store.issue("a", NOW), store.issue("b", NOW)
+    assert store.redeem(first, NOW) == "a"
+    for _ in range(5):
+        with pytest.raises(codes_mod.InvalidCode, match="already used"):
+            store.redeem(first, NOW + timedelta(minutes=1))
+    assert store.redeem(second, NOW) == "b"
+
+
+def test_a_code_that_never_reached_the_owner_counts_as_a_guess():
+    store = _store(attempts=1)
+    lost, _ = store.issue("a", NOW), store.issue("b", NOW)
+    store.discard(lost)
+    with pytest.raises(codes_mod.InvalidCode, match="cancelled"):
+        store.redeem(lost, NOW)
+
+
 def test_oldest_code_is_evicted_past_max_pending():
     store = _store(max_pending=5)
     issued = [store.issue(i, NOW) for i in range(6)]
@@ -966,6 +985,34 @@ def test_plan_opens_with_safe_mode_and_names_the_vpn_path():
     assert "list=LAN" in mac["check_first"]
     for step in plan["steps"]:
         assert "Safe Mode" in step["caution"] or step["id"] == "update-routeros"
+
+
+def test_every_step_in_safe_mode_says_how_to_keep_the_change():
+    """RouterOS undoes everything when a session ends inside Safe Mode."""
+    obs = _obs(census=replace(_obs().census, mgmt_ports=(22, 23, 53)))
+    summary = security.security_summary(obs, _state(), WatchConfig())
+    plan = security.hardening_plan(summary)
+    assert "Ctrl+X again" in plan["how"] and "100 changes" in plan["how"]
+    steps = {s["id"]: s for s in plan["steps"]}
+    assert len(steps) == 5
+    update = steps.pop("update-routeros")
+    assert "finish" not in update
+    # It reboots, which would undo every step still inside Safe Mode.
+    assert update["caution"].startswith("Release Safe Mode before this step")
+    for step in steps.values():
+        assert "Turn on Safe Mode first" in step["caution"]
+        finish = step["finish"]
+        assert finish.index("second session") < finish.index("Ctrl+X again")
+        assert "undoes" in finish
+
+
+def test_a_census_dated_ahead_asks_for_the_scanner_clock():
+    obs = _obs()
+    late = replace(obs, errors={**obs.errors, "census.clock": "dated 10h ahead"})
+    out = security.security_summary(late, _state(), WatchConfig())
+    (found,) = [f for f in out["findings"] if f["key"] == "census:part:clock"]
+    assert found["level"] == "warn" and "clock" in found["text"]
+    assert "could not be read" not in found["text"]
 
 
 def test_update_rollback_is_a_command():

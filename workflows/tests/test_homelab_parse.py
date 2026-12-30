@@ -56,6 +56,44 @@ def test_tables_split_and_flags_and_two_digit_index():
     assert len(arp) == 4
 
 
+@pytest.mark.parametrize(
+    "commented",
+    [
+        # RouterOS 7: the comment has a line of its own, above the row.
+        " ;;; office printer, 2nd floor\r\n"
+        " 0    192.0.2.10    00:00:5E:00:53:01  printer-1     \r\n",
+        # Older layout: the comment follows the index, the row comes after.
+        " 0    ;;; office printer, 2nd floor\r\n"
+        "      192.0.2.10    00:00:5E:00:53:01  printer-1     \r\n",
+        # The same with a second comment line and other padding.
+        " 0  ;;; office printer\r\n"
+        "    ;;; 2nd floor\r\n"
+        "   192.0.2.10    00:00:5E:00:53:01  printer-1\r\n",
+    ],
+    ids=["own line", "index line", "index line, unaligned"],
+)
+def test_a_lease_with_a_comment_is_kept(commented):
+    head, _, rest = LEASES.partition(" 0    192.0.2.10")
+    raw = head + commented + rest[rest.index("\r\n") + 2 :]
+    assert _rows(raw)[0] == _rows(LEASES)[0]
+    assert devices_from_census(raw + ARP) == devices_from_census(LEASES + ARP)
+
+
+def test_a_commented_index_line_keeps_its_flags_and_never_eats_the_next_row():
+    raw = (
+        " #    ADDRESS       MAC-ADDRESS        HOST-NAME\n"
+        " 0 D  ;;; spare\n"
+        "      192.0.2.10    00:00:5E:00:53:01  printer-1\n"
+        " 1    ;;; no data follows\n"
+        " 2    192.0.2.12    00:00:5E:00:53:03  tv\n"
+    )
+    (rows,) = _rows(raw)
+    assert [(r["#"], r["flags"], r["HOST-NAME"]) for r in rows] == [
+        ("0", "D", "printer-1"),
+        ("2", "", "tv"),
+    ]
+
+
 def test_blank_hostname_cell_is_empty_string():
     leases = _rows(LEASES)[0]
     assert leases[1]["HOST-NAME"] == ""

@@ -40,8 +40,11 @@ CANONICAL_FIELDS = (
     "reverses_id",
 )
 
-# ASCII only: Unicode digits and look-alike letters must not parse.
-_AMOUNT_RE = re.compile(r"\$?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?", re.ASCII)
+# ASCII only: Unicode digits and look-alike letters must not parse. Bounded:
+# int() raises on thousands of digits.
+_AMOUNT_RE = re.compile(
+    r"\$?(\d{1,3}(?:,\d{3}){1,4}|\d{1,12})(?:\.(\d{1,2}))?", re.ASCII
+)
 _HOURS_RE = re.compile(r"\d{1,2}(?:\.\d{1,2})?", re.ASCII)
 _SLUG_RE = re.compile(r"[a-z0-9-]{1,32}", re.ASCII)
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)

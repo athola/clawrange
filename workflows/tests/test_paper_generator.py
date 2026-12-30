@@ -98,7 +98,7 @@ async def test_paper_activity_alone_still_nudges(paper_env, brain_db, monkeypatc
     monkeypatch.setattr(service, "summary_lines", lambda db, cfg: ["line"])
     await money.income_review_generator(brain_db)
     assert pending_descs(brain_db=brain_db) == []
-    assert "No ledger entries since" in paper_env["sent"][-1]
+    assert "No ledger entries yet" in paper_env["sent"][-1]
 
 
 @pytest.mark.asyncio

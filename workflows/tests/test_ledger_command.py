@@ -87,6 +87,11 @@ def test_hours_undo_list_month_verify(rig):
     assert "ok" in rig.say("/ledger verify").lower()
 
 
+def test_undo_takes_the_id_as_the_replies_show_it(rig):
+    assert "Recorded #1" in rig.say("/ledger add 100 income acme")
+    assert "(reverses #1)" in rig.say("/ledger undo #1")
+
+
 def test_errors_are_plain_messages(rig):
     assert "cap" in rig.say("/ledger add 9999 income acme")
     assert "alias" in rig.say("/ledger add 5 income Acme")

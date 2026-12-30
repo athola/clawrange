@@ -51,14 +51,13 @@ OUTBOX_UNREADABLE_ALERT = (
     "homelab outbox was unreadable; alerts waiting to be sent may be lost"
 )
 
-ISSUED_MEMORY = timedelta(minutes=10)
-ISSUED_CAP = 50
+SETTINGS_UNREADABLE_ALERT = (
+    "your confirmed monitoring changes were unreadable and are not in use; the "
+    "profile's own settings apply until you make the changes again"
+)
 
 _watch_lock = asyncio.Lock()
 _pending = actions.new_codes()
-# Codes this process really issued (code -> when), so a replayed or late code
-# is told apart from a guess and counts no attempt against pending actions.
-_issued: dict[str, datetime] = {}
 
 
 def _short(text: str) -> str:
@@ -123,6 +122,20 @@ def _load_state_checked(brain_db) -> tuple[WatchState, bool]:
     return WatchState.from_dict(value), False
 
 
+def _settings_alert(brain_db) -> str | None:
+    """What to tell the owner when the stored overrides became unreadable.
+
+    Once, not on every pass: the health record remembers it. The damaged row
+    stays as it is until the next confirmed change replaces it.
+    """
+    if not brain_db.homelab_load("settings")[1]:
+        return None
+    if as_dict(brain_db.homelab_get("health")).get("settings_unreadable"):
+        return None
+    logger.error("homelab: stored monitoring settings are unreadable; not in use")
+    return SETTINGS_UNREADABLE_ALERT
+
+
 async def live_observation(cfg: HomelabConfig, now: datetime | None = None):
     return await sources.observe(cfg, now or utcnow())
 
@@ -157,6 +170,7 @@ def _health_record(
         "last_run": now.isoformat(),
         "census_when": census_when,
         "census_parts": parts if obs.census is not None else stored.get("census_parts"),
+        "settings_unreadable": brain_db.homelab_load("settings")[1],
     }
 
 
@@ -208,6 +222,31 @@ def _outbox_lines(brain_db) -> list[str]:
         logger.error("homelab: stored outbox is unreadable; starting it empty")
         return [OUTBOX_UNREADABLE_ALERT]
     return [str(x) for x in as_dict(value).get("lines", [])]
+
+
+async def _deliver(
+    brain_db, lines: list[str], notify: Notify
+) -> tuple[bool | None, int]:
+    """Send one message of stored ``lines``: (delivered, alerts left out).
+
+    What was not sent stays in the outbox, capped only when Telegram did not
+    take the message: its first lines are the most urgent ones of the pass.
+    """
+    if not lines:
+        return None, 0
+    text, rest = _compose(lines)
+    if await _send(notify, text):
+        brain_db.homelab_put("outbox", {"lines": rest})
+        return True, 0
+    kept, dropped, fell_off = _cap_outbox(lines)
+    if dropped:
+        logger.warning("homelab: outbox full, dropped %d older alert(s)", dropped)
+        # Before the outbox forgets them: a crash in between repeats an alert
+        # rather than losing it.
+        for line in fell_off:
+            brain_db.record_alert(OVERFLOW_SOURCE, line, False)
+        brain_db.homelab_put("outbox", {"lines": kept})
+    return False, dropped
 
 
 OFFLINE_KEY = "offline"
@@ -329,16 +368,12 @@ async def run_watch(
         else:
             texts = [_offline_text(off, cfg) for off in held] + texts
             held = []
+        if settings_alert := _settings_alert(brain_db):
+            texts.insert(0, settings_alert)
         if unreadable:
             texts.insert(0, STATE_UNREADABLE_ALERT)
         queued = _outbox_lines(brain_db)
-        lines, dropped, fell_off = _cap_outbox(queued + texts)
-        if dropped:
-            logger.warning("homelab: outbox full, dropped %d older alert(s)", dropped)
-        # Before the outbox forgets them: a crash in between repeats an alert
-        # rather than losing it.
-        for line in fell_off:
-            brain_db.record_alert(OVERFLOW_SOURCE, line, False)
+        lines = queued + texts
         brain_db.homelab_put_many(
             {
                 "watch": new_state.to_dict(),
@@ -347,12 +382,7 @@ async def run_watch(
                 OFFLINE_KEY: _offline_row(offline, held),
             }
         )
-        delivered: bool | None = None
-        if lines:
-            text, rest = _compose(lines)
-            delivered = await _send(notify, text)
-            if delivered:
-                brain_db.homelab_put("outbox", {"lines": rest})
+        delivered, dropped = await _deliver(brain_db, lines, notify)
     return {
         "status": "ok",
         "alerts": len(texts),
@@ -380,8 +410,9 @@ _mutes_lock = asyncio.Lock()
 
 def _stored_mutes(brain_db, now: datetime) -> dict[str, Any]:
     """The live mutes: ``targets`` (mute key -> {until, label}),
-    ``quiet_until`` and ``quiet_since``. Expired and malformed entries are
-    dropped."""
+    ``quiet_until``, and when the current or last quiet stretch began and
+    ended (``quiet_since``, ``quiet_ended``). Expired and malformed entries
+    are dropped."""
     raw = as_dict(brain_db.homelab_get(MUTES_KEY))
     targets: dict[str, dict[str, str]] = {}
     for key, entry in as_dict(raw.get("targets")).items():
@@ -394,12 +425,37 @@ def _stored_mutes(brain_db, now: datetime) -> dict[str, Any]:
             }
     quiet = parse_time(raw.get("quiet_until"))
     since = parse_time(raw.get("quiet_since"))
+    ended = parse_time(raw.get("quiet_ended")) or quiet
     on = quiet is not None and quiet > now
     return {
         "targets": targets,
         "quiet_until": quiet.isoformat() if on and quiet else None,
-        "quiet_since": (since or now).isoformat() if on else None,
+        "quiet_since": (since or now).isoformat() if on or since else None,
+        "quiet_ended": ended.isoformat() if ended and not on else None,
     }
+
+
+def _quiet_start(brain_db, mutes: dict[str, Any], now: datetime) -> datetime:
+    """When the four hours of a quiet stretch asked for now began.
+
+    Ending quiet mode and asking again goes on with the same stretch until a
+    watch pass ran in between: only a pass sends the alerts quiet mode held
+    back. A watch that stopped must not refuse quiet mode for ever.
+    """
+    since = parse_time(mutes["quiet_since"])
+    ended = parse_time(mutes["quiet_ended"])
+    if since is None:
+        return now
+    if mutes["quiet_until"]:
+        return since
+    last_run = parse_time(as_dict(brain_db.homelab_get("health")).get("last_run"))
+    if (
+        ended is None
+        or (last_run is not None and last_run > ended)
+        or now - ended > HEALTH_STALE_AFTER
+    ):
+        return now
+    return since
 
 
 def active_mutes(brain_db, now: datetime) -> frozenset[str]:
@@ -567,25 +623,30 @@ async def snooze(
 async def quiet(brain_db, minutes: Any, now: datetime | None = None) -> dict[str, Any]:
     """Quiet mode: no new watch alerts for ``minutes`` (a reboot); 0 ends
     it. It may be extended, but never past QUIET_MAX_MINUTES from when it
-    started, so a repeated request cannot keep the watch silent."""
+    started, so a repeated request cannot keep the watch silent
+    (``_quiet_start``)."""
     now = now or utcnow()
     minutes = _check_minutes(minutes, QUIET_MAX_MINUTES)
     async with _mutes_lock:
         mutes = _stored_mutes(brain_db, now)
         if not minutes:
-            mutes["quiet_until"] = mutes["quiet_since"] = None
+            if mutes["quiet_until"]:
+                mutes["quiet_ended"] = now.isoformat()
+            mutes["quiet_until"] = None
         else:
-            since = parse_time(mutes["quiet_since"]) or now
+            since = _quiet_start(brain_db, mutes, now)
             until = now + timedelta(minutes=minutes)
             limit = since + timedelta(minutes=QUIET_MAX_MINUTES)
             if until > limit:
                 raise ValueError(
                     f"Quiet mode can last {QUIET_MAX_MINUTES} minutes from when "
-                    f"it started ({since.isoformat()}); end it first to start "
-                    "a new one."
+                    f"it started ({since.isoformat()}). A new one can start "
+                    "after the next watch pass with quiet mode off (every 5 "
+                    "minutes)."
                 )
             mutes["quiet_until"] = until.isoformat()
             mutes["quiet_since"] = since.isoformat()
+            mutes["quiet_ended"] = None
         brain_db.homelab_put(MUTES_KEY, mutes)
     return {"quiet_until": mutes["quiet_until"]}
 
@@ -649,6 +710,8 @@ def health(
     if cfg.configured:
         if _load_offline(brain_db)[0]:
             problems.append("offline")
+        if brain_db.homelab_load("settings")[1]:
+            problems.append("settings_unreadable")
         last_run = rec.get("last_run")
         if _age_exceeds(last_run, now, HEALTH_STALE_AFTER):
             problems.append("watch_stalled")
@@ -711,14 +774,6 @@ def render_net_full(
 # ─── Actions ────────────────────────────────────────────────────────
 
 
-def _remember_issued(code: str, now: datetime) -> None:
-    for old in [c for c, t in _issued.items() if now - t > ISSUED_MEMORY]:
-        del _issued[old]
-    _issued[code] = now
-    while len(_issued) > ISSUED_CAP:
-        _issued.pop(next(iter(_issued)))
-
-
 async def request_action(
     cfg: HomelabConfig,
     service: str,
@@ -756,7 +811,6 @@ async def request_action(
             "(more than %d pending)",
             actions.MAX_PENDING,
         )
-    _remember_issued(code, now)
     # service and entity_id passed authorize, so they are [a-z0-9_.] only:
     # nothing attacker-chosen reaches the message. private() holds whatever
     # notifier the caller passed: a code anyone could read in the alert log
@@ -769,7 +823,6 @@ async def request_action(
         )
     if not sent:
         _pending.discard(code)
-        _issued.pop(code, None)
         return "Could not send the confirmation code to Telegram; nothing was run."
     return (
         f"Confirmation code sent to Telegram separately for {safe_label(service)} "
@@ -799,14 +852,6 @@ async def confirm_action(
     pending a wrong code counts for nothing (TR-032 changed TR-018's global
     lockout, which any caller could trip).
     """
-    issued = _issued.get(code) if isinstance(code, str) else None
-    if (
-        issued is not None
-        and now - issued <= ISSUED_MEMORY
-        and not _pending.live(code, now)
-    ):
-        # A real code, replayed or late: a mistake, not a guess.
-        return "That code was already used or has expired."
     try:
         redeemed = _pending.redeem(code, now)
     except Cancelled as exc:

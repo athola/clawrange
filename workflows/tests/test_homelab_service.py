@@ -8,9 +8,9 @@ import pytest
 import alert_catchup
 import telegram
 from errors import UpstreamError
-from homelab import actions, service, sources
+from homelab import actions, findings, service, sources
 from homelab.config import HomelabConfig
-from homelab.models import Census, Device, EntityState, Observation
+from homelab.models import Census, Device, EntityState, Observation, WatchState
 
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 TOKEN = "s3cr3t-token-value"
@@ -472,6 +472,25 @@ async def test_alerts_and_state_are_stored_before_the_send(brain_db, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_large_pass_goes_out_whole_while_telegram_works(brain_db, monkeypatch):
+    """The first lines are the most urgent: a source down, unreadable state."""
+    known = [device("00:00:5E:00:53:01")]
+    many = [findings.Alert("census", str(i), f"alert {i:02}") for i in range(30)]
+    script(monkeypatch, census_obs(*known), census_obs(*known))
+    monkeypatch.setattr(
+        findings, "evaluate", lambda state, *a, **k: (WatchState(), many)
+    )
+    sink = Sink()
+    out = await service.run_watch(brain_db, CENSUS_CFG, now=T0, notify=sink)
+    assert out["delivered"] is True and out["dropped"] == 0
+    assert [a.text for a in many if a.text not in sink.sent[0]] == []
+    # Not sent, the same pass is capped and what fell off is on the alert log.
+    out = await service.run_watch(brain_db, CENSUS_CFG, now=T0, notify=Sink(ok=False))
+    assert out["dropped"] == 11
+    assert len(brain_db.homelab_get("outbox")["lines"]) == service.OUTBOX_CAP
+
+
+@pytest.mark.asyncio
 async def test_outbox_overflow_keeps_a_note_and_counts(brain_db, monkeypatch, caplog):
     brain_db.homelab_put("outbox", {"lines": [f"old {i}" for i in range(30)]})
     script(monkeypatch, census_obs(device("00:00:5E:00:53:01")))
@@ -538,6 +557,40 @@ async def test_unreadable_state_alerts_once_and_relearns(brain_db, monkeypatch, 
     sink2 = Sink()
     out = await service.run_watch(brain_db, CENSUS_CFG, now=T0, notify=sink2)
     assert out["alerts"] == 0 and sink2.sent == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_overrides_alert_once_and_show_in_health(
+    brain_db, monkeypatch, caplog
+):
+    """The profile's values apply again, which can bring back alerts the owner
+    had turned off or loosen a threshold: say so."""
+    known = census_obs(device("00:00:5E:00:53:01"))
+    script(monkeypatch, known, known, known, known)
+
+    async def run():
+        sink = Sink()
+        await service.run_watch(brain_db, CENSUS_CFG, now=T0, notify=sink)
+        health = service.health(brain_db, CENSUS_CFG, detail=False, now=T0)
+        return sink.sent, "settings_unreadable" in health["problems"]
+
+    def store(value):
+        brain_db._conn.execute(
+            "INSERT OR REPLACE INTO homelab_state VALUES ('settings', ?, 'x')", (value,)
+        )
+
+    store("{bad")
+    with caplog.at_level("ERROR", logger="clawrange.homelab"):
+        sent, bad = await run()
+    assert bad and len(sent) == 1 and "monitoring changes" in sent[0]
+    assert "settings" in caplog.text
+    assert await run() == ([], True)  # told once, still a problem
+    assert brain_db.homelab_load("settings") == (None, True)  # kept to look at
+    brain_db.homelab_put("settings", {})
+    assert await run() == ([], False)
+    store("[]")
+    sent, bad = await run()
+    assert bad and len(sent) == 1  # damaged again
 
 
 @pytest.mark.asyncio

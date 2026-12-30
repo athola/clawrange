@@ -64,7 +64,7 @@ def test_floats_rejected_and_decimals_stored_as_text(brain_db):
 def test_tracks_lists_registered(brain_db):
     store.insert_events(brain_db, [_ev("2026-01-01", "register", spec={})])
     assert store.tracks(brain_db) == [
-        {"track": "t@abc", "rule_hash": "h" * 64, "start": "2026-01-01"}
+        {"id": 1, "track": "t@abc", "rule_hash": "h" * 64, "start": "2026-01-01"}
     ]
 
 

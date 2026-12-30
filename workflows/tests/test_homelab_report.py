@@ -193,6 +193,12 @@ def test_net_summary():
     assert "vulnerable" not in text.lower()
 
 
+def test_net_never_shows_a_negative_age():
+    ahead = full_obs(census=census(when=NOW + timedelta(hours=10)))
+    out = render_net(ahead, WatchState())
+    assert out.splitlines()[0] == "Census: dated 10.0h in the future"
+
+
 def test_net_port_drift_and_missing_optional_files():
     drift = full_obs(census=census(mgmt_ports=(22, 80)))
     assert "baseline 22, 53, 8291" in render_net(drift, state())

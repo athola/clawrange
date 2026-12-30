@@ -24,7 +24,8 @@ def test_parse_amount_to_minor_units(text, minor):
 
 @pytest.mark.parametrize(
     "text",
-    ["1.234", "-5", "nan", "inf", "", "abc", "1e3", "0", "1,2,3.4.5", "$", "١٢"],
+    ["1.234", "-5", "nan", "inf", "", "abc", "1e3", "0", "1,2,3.4.5", "$", "١٢"]
+    + ["9" * 5000, "1" + ",000" * 2000],  # past Python's own limit for int()
 )
 def test_parse_amount_rejects(text):
     with pytest.raises(LedgerError):

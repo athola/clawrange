@@ -180,6 +180,10 @@ async def test_add_todo_failure_raises_without_token():
         ("shop", "milk; eggs", ["milk", "eggs"]),
         ("shop", "milk,", ["milk"]),  # a trailing separator is not an item
         ("shop", " , ;", []),
+        # A comma between two digits belongs to the number.
+        ("shop", "1,5 l milk, eggs", ["1,5 l milk", "eggs"]),
+        ("shop", "rice 1,000 g;6 eggs,2 limes", ["rice 1,000 g", "6 eggs", "2 limes"]),
+        ("shop", "cola 7, 2 limes", ["cola 7", "2 limes"]),
         ("todo", "call mum, ask about Sunday", ["call mum, ask about Sunday"]),
         ("todo", "file taxes; renew passport", ["file taxes", "renew passport"]),
         ("todo", "one item", ["one item"]),
@@ -201,7 +205,7 @@ def test_split_items(word, text, expected):
         ("todo", "```\n◦ a\n```", ["a"]),  # a pasted code fence is not an item
         (
             "todo",
-            "◦ open one\n✓ done one\n✔ done\n☑ done\n[x] done\n[ ] open two",
+            "◦ open one\n✓ done one\n✔ done\n☑ done\n✅ done\n[x] done\n[ ] open two",
             ["open one", "open two"],
         ),  # ticked items are already done
         ("shop", "milk, eggs\n◦ bread", ["milk", "eggs", "bread"]),

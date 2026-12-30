@@ -2,24 +2,32 @@
 the next events to append. No I/O.
 
 Per bar, in order: fill-day corporate actions (pre-fill quantity, the
-ex-date rule), the pending fill at the bar's open, the week's later
-actions, the signal on the close, then the mark. Each bar writes at most
-one event of each kind, matching ``UNIQUE(track, bar_date, event)``.
+ex-date rule), the fill at the bar's open, the week's later actions, the
+signal on the close, then the mark. Each bar writes at most one event of
+each kind, matching ``UNIQUE(track, bar_date, event)``.
 
-State is rebuilt only from the last ``mark`` (every processed bar has
-one). A target is pending only when the signal on that last bar changed
-it, so a fill always lands on the bar right after its signal (AC-4.2).
-Incremental, never a recompute: a restated price never rewrites a stored
-decision (TR-023). ``plan`` takes the start bar so the A10 backtest can
-replay from any date with nothing stored.
+A bar fills to the newest signal that was stored before the bar opened,
+so no fill is priced before its decision was on record (AC-4.2). For an
+ETF sleeve run at the weekend that is the next bar. A crypto week opens
+the moment the last one closes, before any run can store a signal on it,
+so its fill is one bar later. Signals planned in this pass never fill in
+it: every bar here has opened already. The result therefore depends only
+on the bars and on when each signal was stored, not on how many passes
+the bars came in. A missed run stores its signal late and so fills late.
+
+State is rebuilt from the last ``mark`` (every processed bar has one)
+and the stored signals. Incremental, never a recompute: a restated price
+never rewrites a stored decision (TR-023).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from errors import UpstreamError
 from paper.fills import State, Target, apply_corporate, mark, rebalance
@@ -34,6 +42,11 @@ from paper.models import (
 from paper.rules import Frame, needs_older_bars, signal_for
 
 PLACES = {"kraken": 8, "tiingo": 6}
+# When a bar's first day opens, so when its open price is first known.
+_OPENS = {
+    "kraken": time(0, tzinfo=UTC),
+    "tiingo": time(9, 30, tzinfo=ZoneInfo("America/New_York")),
+}
 
 
 def align(bars: dict[str, list[Bar]]) -> Frame:
@@ -64,14 +77,23 @@ def _cents(cash: Decimal) -> int:
     return int(scaled)
 
 
-def _target(raw: dict[str, str] | None) -> Target | None:
-    return None if raw is None else {a: Fraction(w) for a, w in raw.items()}
+def _weights(raw: dict[str, str]) -> Target:
+    return {a: Fraction(w) for a, w in raw.items()}
+
+
+@dataclass(frozen=True)
+class Signal:
+    """One decision. ``stored_at`` is None until the store has written it."""
+
+    bar_date: str
+    target: Target
+    stored_at: datetime | None = None
 
 
 def _rebuild(
     prior: list[dict[str, Any]],
-) -> tuple[State, Target | None, Target | None, str]:
-    """(state, filled target, pending target, last processed bar date)."""
+) -> tuple[State, Target | None, list[Signal], str]:
+    """(state, filled target, stored signals, last processed bar date)."""
     marks = [e for e in prior if e["event"] == "mark"]
     if not marks:
         raise ValueError("a registered track has no mark")
@@ -82,15 +104,17 @@ def _rebuild(
         holdings={a: Decimal(q) for a, q in p["holdings"].items()},
         peak_cents=p["peak_cents"],
     )
-    pending = None
-    for e in prior:
-        if (
-            e["event"] == "signal"
-            and e["bar_date"] == last["bar_date"]
-            and e["payload"]["changes"]
-        ):
-            pending = _target(e["payload"]["target"])
-    return state, _target(p["filled"]), pending, last["bar_date"]
+    signals = [
+        Signal(
+            e["bar_date"],
+            _weights(e["payload"]["target"]),
+            datetime.fromisoformat(e["entry_ts"]),
+        )
+        for e in prior
+        if e["event"] == "signal"
+    ]
+    filled = None if p["filled"] is None else _weights(p["filled"])
+    return state, filled, signals, last["bar_date"]
 
 
 def _register(
@@ -161,7 +185,7 @@ class _Track:
     first: int  # index of the first bar to process
     state: State
     filled: Target | None = None
-    pending: Target | None = None
+    signals: list[Signal] = field(default_factory=list)
     registering: bool = False
     history_cut: bool = False
     # Distributions and splits of the last processed week which were not out yet.
@@ -235,7 +259,7 @@ def _resume(
 ) -> _Track | None:
     """A stored track, ready for the bar after its last one. None when the
     frame ends before that bar."""
-    state, filled, pending, last = _rebuild(prior)
+    state, filled, signals, last = _rebuild(prior)
     frame = _keep_stored_label(frame, last)
     if last > frame.dates[-1]:
         return None
@@ -262,7 +286,7 @@ def _resume(
         first=first,
         state=state,
         filled=filled,
-        pending=pending,
+        signals=signals,
         history_cut=history_cut,
         late=late,
     )
@@ -284,8 +308,7 @@ def _replay_bar(track: _Track, i: int) -> None:
 
     track.state, paid = apply_corporate(track.state, pre)
     items += [{**it, "phase": "pre_fill"} for it in (paid or {}).get("items", [])]
-    if track.pending is not None:
-        _fill(track, i, track.pending)
+    _fill(track, i)
     track.state, paid = apply_corporate(track.state, post)
     items += [{**it, "phase": "post_fill"} for it in (paid or {}).get("items", [])]
     if items:
@@ -295,11 +318,11 @@ def _replay_bar(track: _Track, i: int) -> None:
     sig = _signal(sleeve, frame, i, track.benchmark, registering=registering)
     if sig is not None:
         target, inputs = sig
-        changes = target != track.filled
+        changes = not track.signals or target != track.signals[-1].target
         track.emit(
             day, "signal", {"target": target, "inputs": inputs, "changes": changes}
         )
-        track.pending = target if changes else None
+        track.signals.append(Signal(day, target))
 
     closes = {a: bs[i].close for a, bs in frame.bars.items()}
     track.state, marked = mark(track.state, closes)
@@ -315,29 +338,35 @@ def _replay_bar(track: _Track, i: int) -> None:
     )
 
 
-def _fill(track: _Track, i: int, target: Target) -> None:
-    """Rebalance to the pending ``target`` at bar ``i``'s open."""
-    frame = track.frame
+def _fill(track: _Track, i: int) -> None:
+    """Rebalance at bar ``i``'s open to the newest signal stored before it."""
+    frame, source = track.frame, track.sleeve.source
+    first_day = min(bs[i].first_day for bs in frame.bars.values())
+    opened = datetime.combine(date.fromisoformat(first_day), _OPENS[source])
+    known = [s for s in track.signals if s.stored_at and s.stored_at < opened]
+    if not known or known[-1].target == track.filled:
+        return
+    signal = known[-1]
     opens = {a: bs[i].open for a, bs in frame.bars.items()}
     track.state, trades = rebalance(
         track.state,
-        target,
+        signal.target,
         opens,
         cost_bps=track.cfg.cost_bps,
-        places=PLACES[track.sleeve.source],
+        places=PLACES[source],
     )
     if trades:
         track.emit(
             frame.dates[i],
             "fill",
             {
-                "signal_date": frame.dates[i - 1],
-                "price_day": next(iter(frame.bars.values()))[i].first_day,
-                "target": target,
+                "signal_date": signal.bar_date,
+                "price_day": first_day,
+                "target": signal.target,
                 "trades": trades,
             },
         )
-    track.filled, track.pending = target, None
+    track.filled = signal.target
 
 
 def _signal(

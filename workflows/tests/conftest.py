@@ -190,7 +190,6 @@ def _fresh_homelab_codes(monkeypatch):
     from homelab import actions, security_service, service
 
     monkeypatch.setattr(service, "_pending", actions.new_codes())
-    monkeypatch.setattr(service, "_issued", {})
     monkeypatch.setattr(security_service, "_codes", security_service._new_codes())
     monkeypatch.setattr(security_service, "_last_obs", None)
 
