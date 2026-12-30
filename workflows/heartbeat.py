@@ -570,6 +570,19 @@ async def _gather_system_state(brain_db) -> str:
     )
 
 
+def _known_entities(brain_db) -> str:
+    """Brain pages for grounding (what actually exists), or '' on an error."""
+    try:
+        pages = brain_db.list_pages(limit=10)
+        if pages:
+            page_list = ", ".join(f"{p['slug']} ({p['page_type']})" for p in pages)
+            return f"\nKnown entities in brain: {page_list}\n"
+        return "\nBrain is empty — no clients, people, or incidents recorded yet.\n"
+    except Exception:
+        logger.exception("work prompt: could not list brain pages")
+        return ""
+
+
 async def _build_work_prompt(
     task_description: str, web_search: bool = False, *, brain_db
 ) -> str:
@@ -588,19 +601,7 @@ async def _build_work_prompt(
     state = await _gather_system_state(brain_db)
     context = f"{soul}\n\n---\n" if soul else ""
 
-    # Pull brain pages for grounding (what actually exists)
-    brain_context = ""
-    try:
-        pages = brain_db.list_pages(limit=10)
-        if pages:
-            page_list = ", ".join(f"{p['slug']} ({p['page_type']})" for p in pages)
-            brain_context = f"\nKnown entities in brain: {page_list}\n"
-        else:
-            brain_context = (
-                "\nBrain is empty — no clients, people, or incidents recorded yet.\n"
-            )
-    except Exception:
-        logger.exception("work prompt: could not list brain pages")
+    brain_context = _known_entities(brain_db)
 
     format_rules = (
         (
@@ -1168,6 +1169,33 @@ async def _flush_digest(
     return text
 
 
+async def _work_next_pending(brain_db, remaining: float | None) -> bool:
+    """Work the next pending task, if any; False when there was none.
+
+    Process one task per cycle — both system-generated and user-created.
+    """
+    task = _next_heartbeat_task(brain_db.list_tasks(status="pending"))
+    if not task:
+        return False
+    source = task.get("source", "system")
+    label = _operator_label() if source == "user" else "SYSTEM"
+    try:
+        claimed = brain_db.claim_task(task["id"])
+    except ValueError as exc:
+        # Another consumer won the race (or the task was cancelled):
+        # leave it alone this cycle, never mark it failed.
+        logger.warning("claim skipped for #%s: %s", task["id"], exc)
+        claimed = None
+    if not claimed:
+        # Lost the race / not pending: skip this cycle entirely.
+        return True
+    outcome = await _work_task(task, brain_db, remaining)
+    _settle_task(brain_db, task, label, outcome)
+    # No direct Telegram notification: the digest line above carries
+    # the completion, at most once per hour.
+    return True
+
+
 async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
     """Run heartbeat checks in Python instead of relying on the LLM.
 
@@ -1204,34 +1232,7 @@ async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
     all_tasks = brain_db.list_tasks()
 
     # ── 2. Check for pending tasks ──────────────────────────────
-    # Process one task per cycle — both system-generated and user-created.
-    pending = brain_db.list_tasks(status="pending")
-    task = _next_heartbeat_task(pending)
-    skipped = False
-    label = "SYSTEM"
-
-    if task:
-        source = task.get("source", "system")
-        label = _operator_label() if source == "user" else "SYSTEM"
-        try:
-            claimed = brain_db.claim_task(task["id"])
-        except ValueError as exc:
-            # Another consumer won the race (or the task was cancelled):
-            # leave it alone this cycle, never mark it failed.
-            logger.warning("claim skipped for #%s: %s", task["id"], exc)
-            claimed = None
-        if not claimed:
-            # Lost the race / not pending: skip this cycle entirely.
-            task = None
-            skipped = True
-
-    if task:
-        outcome = await _work_task(task, brain_db, remaining)
-        _settle_task(brain_db, task, label, outcome)
-        # No direct Telegram notification: the digest line above carries
-        # the completion, at most once per hour.
-
-    elif not skipped:
+    if not await _work_next_pending(brain_db, remaining):
         # (all_tasks is fetched before the pending branch: the digest
         # footer also needs it to re-surface blocked questions.)
         tasks_created = await _proactive_scan(

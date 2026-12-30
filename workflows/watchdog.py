@@ -184,6 +184,29 @@ def _note_pass(state: dict, now_ts: float) -> float | None:
     return state["awake_since"]
 
 
+def _describe_stall(
+    seen: float | None, arrived: float | None, minutes: int | None
+) -> tuple[str, str]:
+    """What is wrong, and which container to look at.
+
+    ``seen`` is the last completed heartbeat, ``arrived`` the last one that
+    reached the proxy.
+    """
+    hint = "check the OpenClaw container (docker logs msp-openclaw)"
+    if seen is None and arrived is None:
+        detail = "no heartbeat has ever been recorded"
+    elif arrived is not None and (seen is None or float(arrived) > float(seen)):
+        since = f" for {minutes}m" if minutes is not None else ""
+        detail = (
+            f"heartbeats arrive but have not completed{since} during active "
+            "hours (the workflows heartbeat handler is failing)"
+        )
+        hint = "check the workflows container (docker logs msp-workflows)"
+    else:
+        detail = f"no heartbeat for {minutes}m during active hours"
+    return detail, hint
+
+
 async def check(
     now_ts: float | None = None,
     now_dt: datetime | None = None,
@@ -247,19 +270,7 @@ async def check(
         if seen is None
         else int((now_ts - _silent_since(seen, now_dt, awake_since)) // 60)
     )
-    hint = "check the OpenClaw container (docker logs msp-openclaw)"
-    if seen is None and arrived is None:
-        detail = "no heartbeat has ever been recorded"
-    elif arrived is not None and (seen is None or float(arrived) > float(seen)):
-        since = f" for {minutes}m" if minutes is not None else ""
-        detail = (
-            f"heartbeats arrive but have not completed{since} during active "
-            "hours (the workflows heartbeat handler is failing)"
-        )
-        hint = "check the workflows container (docker logs msp-workflows)"
-    else:
-        detail = f"no heartbeat for {minutes}m during active hours"
-
+    detail, hint = _describe_stall(seen, arrived, minutes)
     ok = await notify(
         f"Heartbeat watchdog: {detail}. Telegram digests are stalled — {hint}."
     )
