@@ -968,6 +968,34 @@ def test_plan_opens_with_safe_mode_and_names_the_vpn_path():
         assert "Safe Mode" in step["caution"] or step["id"] == "update-routeros"
 
 
+def test_every_step_in_safe_mode_says_how_to_keep_the_change():
+    """RouterOS undoes everything when a session ends inside Safe Mode."""
+    obs = _obs(census=replace(_obs().census, mgmt_ports=(22, 23, 53)))
+    summary = security.security_summary(obs, _state(), WatchConfig())
+    plan = security.hardening_plan(summary)
+    assert "Ctrl+X again" in plan["how"] and "100 changes" in plan["how"]
+    steps = {s["id"]: s for s in plan["steps"]}
+    assert len(steps) == 5
+    update = steps.pop("update-routeros")
+    assert "finish" not in update
+    # It reboots, which would undo every step still inside Safe Mode.
+    assert update["caution"].startswith("Release Safe Mode before this step")
+    for step in steps.values():
+        assert "Turn on Safe Mode first" in step["caution"]
+        finish = step["finish"]
+        assert finish.index("second session") < finish.index("Ctrl+X again")
+        assert "undoes" in finish
+
+
+def test_a_census_dated_ahead_asks_for_the_scanner_clock():
+    obs = _obs()
+    late = replace(obs, errors={**obs.errors, "census.clock": "dated 10h ahead"})
+    out = security.security_summary(late, _state(), WatchConfig())
+    (found,) = [f for f in out["findings"] if f["key"] == "census:part:clock"]
+    assert found["level"] == "warn" and "clock" in found["text"]
+    assert "could not be read" not in found["text"]
+
+
 def test_update_rollback_is_a_command():
     summary = security.security_summary(_obs(), _state(), WatchConfig())
     step = next(
