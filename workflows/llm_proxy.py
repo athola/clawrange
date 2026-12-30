@@ -682,9 +682,8 @@ async def _answer_by_code(
     The one interception path: OpenClaw's Telegram turns reach it through
     /v1/chat/completions and the Claude connector through POST
     /commands/run, so a command behaves the same from either, whole-message
-    rules and the /home confirmation round trip included. Chat commands and
-    the heartbeat work on the serving app's brain, profile and scheduler,
-    never on a module global.
+    rules and the /home confirmation round trip included. Everything works on
+    the serving app's brain, profile and scheduler, never on a module global.
     """
     brain_db = state.brain_db
     msg_lower = last_user_msg.lower().strip()
