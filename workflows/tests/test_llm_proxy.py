@@ -4018,6 +4018,14 @@ class TestDigestPersistence:
         # A restart one second later must NOT reset the hour.
         assert proxy._digest_due(now + 1) is False
 
+    def test_a_flush_time_ahead_of_the_clock_is_due(self, monkeypatch, tmp_path):
+        """Saved while the clock ran ahead, it would hold the digest until the
+        real time caught up."""
+        proxy, state_file = self._fresh(monkeypatch, tmp_path)
+        now = time.time()
+        state_file.write_text(json.dumps({"lines": ["x"], "last_flush": now + 86400}))
+        assert proxy._digest_due(now) is True
+
     def test_due_immediately_when_no_state_file(self, monkeypatch, tmp_path):
         proxy, _ = self._fresh(monkeypatch, tmp_path)
         # A fresh deploy must not cost a silent hour.

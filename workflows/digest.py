@@ -172,7 +172,10 @@ def _digest_record(line: str) -> None:
 def _digest_due(now: float | None = None) -> bool:
     _digest_load()
     now = now if now is not None else time.time()
-    return now - _digest_state["last_flush"] >= HEARTBEAT_DIGEST_INTERVAL
+    since = now - _digest_state["last_flush"]
+    # Negative: saved while the clock was ahead. Waiting for the clock to
+    # catch up could silence the digest for days.
+    return since < 0 or since >= HEARTBEAT_DIGEST_INTERVAL
 
 
 def _digest_take_ex(
