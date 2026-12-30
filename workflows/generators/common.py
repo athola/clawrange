@@ -39,6 +39,13 @@ def _tracked_projects(brain_db, slugs: list[str] | None) -> list[dict]:
     return [p for p in projects if p["slug"] in slugs] if slugs else projects
 
 
+def mark_seen_everywhere(brain_db, kind: str, post_id: str, slugs: list[str]) -> None:
+    """Mark a delivered post seen for every project: marked for its owner
+    alone, it comes back later under the next one that matches."""
+    for slug in slugs:
+        brain_db.mark_seen(kind, post_id, slug)
+
+
 def _delivery_status(sent: int, total: int, counts: str) -> str:
     """Status line saying whether every Telegram message landed."""
     if sent == total:

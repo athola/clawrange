@@ -72,6 +72,44 @@ def _impressions(db) -> int:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scores", "starred"),
+    [
+        ([0, 0, 0], []),  # new posts: twice a median of 0 is no bar at all
+        ([1, 1, 4], []),
+        ([1, 1, 5], ["b2"]),
+        # One post found by three queries is one sample, not three.
+        ([9], []),
+        ([2, 2, 2, 9], ["b3"]),
+    ],
+)
+async def test_a_popular_pick_needs_real_points(brain_db, wire, scores, starred):
+    brain_db.upsert_project(
+        "p", "o", "p", topics=[], subreddits=["x"], search_terms=["q1", "q2", "q3"]
+    )
+    for i, score in enumerate(scores):
+        post = _post(f"b{i}", "x")
+        post.title, post.score = f"other {i}", score
+        wire.curated.append(post)
+    await _digest(brain_db)
+    assert [f"b{i}" for i in range(len(scores)) if f"/b{i})" in wire.sent[-1]] == (
+        starred
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_coverage_report_escapes_names(brain_db, wire):
+    _project(brain_db, "my_tool", "x")
+    for sub in ("AI_Agents", "one_hit"):
+        for _ in range(5 if sub == "AI_Agents" else 1):
+            brain_db.record_subreddit_hit(sub, "my_tool")
+    await _digest(brain_db)
+    report = wire.sent[-1]
+    assert "Newly promoted to curated: r/ai\\_agents → my\\_tool" in report
+    assert "r/one\\_hit → my\\_tool (1 hits)" in report
+
+
+@pytest.mark.asyncio
 async def test_a_promotion_waits_for_the_report_that_names_it(brain_db, wire):
     """A failed send used to promote anyway: the project's list changed and
     no later report ever said so."""
