@@ -59,6 +59,11 @@ Tailscale and Caddy gateway.
   - `http_body.py`: `json_object`, the JSON-object request body reader
     shared by the routers
   - `clock.py`: `utcnow_iso`, the timestamp format every store writes
+  - `state_file.py`: JSON state files (`read_json`, atomic `write_json`) and
+    the heartbeat stamp path the digest writes and the watchdog reads
+  - `chain_store.py`: the hash-chain check `ledger/store.py` and
+    `paper/store.py` share. Never `INSERT OR IGNORE` into their tables: it
+    uses up an id, and a gap reads as a deleted row
   - `errors.py`: `describe` (names an exception's type, for logs) and
     `http_reason` (URL-free fetch failure), plus `UpstreamError`, raised
     when a scanner, the LLM tiers or a fetch failed, so callers never read
@@ -89,8 +94,9 @@ Tailscale and Caddy gateway.
     `chat_commands` (`tests/test_import_layers.py`)
   - `openclaw_envelope.py`: pure: the context OpenClaw writes around a chat
     message (metadata, recent messages, Telegram quotes, summary requests).
-    `strip` leaves what the user typed, `without_private` drops private
-    replies it repeats (TR-022). Its fixture is OpenClaw's real output:
+    `strip` leaves what the user typed, `known` collects what one request
+    and the homelab rows of the alert log say is private, `without_private`
+    drops what repeats it (TR-019, TR-022). Its fixture is OpenClaw's real output:
     rebuild it with `tests/fixtures/openclaw/context.mjs` when the image is
     bumped
   - `provider_errors.py`, `reply_filters.py`: pure helpers: rate-limit, reset
@@ -194,7 +200,8 @@ Tailscale and Caddy gateway.
     by triggers with its own hash chain; `service`: the daily
     `paper_sleeves` run and review lines). A sleeve's rule is registered by
     hash: any edit starts a new track. Each sleeve has a `-bh` benchmark
-    track. Fills land at the next bar's raw open. The weekly review gets
+    track. Fills land at the raw open of the first bar
+    that opens after the signal was stored. The weekly review gets
     per-track aggregates only, and paper events never count as ledger
     activity
   - `tests/`: pytest suite (app, brain, llm, llm_proxy, marketing, telegram,
@@ -211,7 +218,9 @@ Tailscale and Caddy gateway.
   monitoring changes confirmed with a Telegram code (TR-032).
   `alerts_recent` shows what went to Telegram (connectors cannot push,
   TR-030); `stack_status` carries the
-  last day's alerts and a week's undelivered count too. See
+  last day's alerts and a week's undelivered count too. A new tool needs a
+  line in `connector/tests/test_routes.py`, which checks its path against
+  the real workflows routes. See
   `docs/claude-connector.md`
 - `flasharb/`: Foundry project for a flash-loan arbitrage contract. Internal
   review only: read `flasharb/AUDIT.md` before deploying. `flasharb/lib` is
@@ -269,7 +278,7 @@ make setup            # hooks and a new .env with both tokens generated
 make start            # build the image (falls back to the existing one), bring up OpenClaw and workflows
 make restart          # dev stack only; brings back a connector that was running
 make start-full       # include DeerFlow
-make start-prod       # bind to 127.0.0.1 and Tailscale IP only
+make start-prod       # bind to 127.0.0.1, DOCKER_HOST_IP and Tailscale IP; waits for OpenClaw
 make test             # run validation suite
 make test-unit        # pytest workflows/tests/ in parallel (PYTEST_WORKERS=0: serial)
 make retrieval-eval   # compare search configs offline (fixture golden set)
@@ -305,9 +314,10 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET  /healthz` (port 3000): OpenClaw health
 - `GET  /healthz` (port 5678): Workflows health. Always 200 while the
   process serves; `status` is `ok` or `degraded`, `problems` names the
-  broken parts (`db`, `vector_search`, `scheduler`, `profile`), plus
+  broken parts (`db`, `vector_search`, `scheduler`, `profile`, `crm`), plus
   `brain` (page and vector counts, `vector_search`), `scheduler` and
-  `profile` blocks (`profile` also covers a failed seed). Anonymous callers get the problem names but no error
+  `profile` blocks (`profile` also covers a failed seed) and `crm` (null
+  without one). Anonymous callers get the problem names but no error
   text; a bearer-token request gets the detail. A maintenance job whose
   last run crashed counts as a `scheduler` problem until it next succeeds
   (`scheduler.failing_jobs`, bearer only) and adds one digest line a day.
@@ -344,6 +354,10 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET/POST/DELETE /projects` and `/projects/{slug}`
 - `GET/POST/PATCH/DELETE /sched` and `/sched/{id}`, `POST /sched/{id}/run`
   (returns `{status: ok|delivery_failed|error, schedule_id, last_status}`)
+- `POST /projects` and `POST /sched`: an unknown field, or an id or slug no
+  URL can reach, is 422; a subreddit name that cannot exist is 400. A
+  deleted seed is remembered in `source_marks` and stays deleted until its
+  slug or id is added again
 - `/sched/{id}` accepts a schedule's id or its name (an id wins). A name
   already in use, a repo already tracked or a resume that cannot register
   its job is 409
@@ -369,8 +383,10 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   failures land in `errors` (`partial: <source>: ...` when a channel lost one
   of its sources); when every channel fails it returns 502.
 - `GET /research/sessions`: list recent sessions, newest first
-- `GET /research/sessions/{id}`: full session with all findings
-- `GET /healthz/research`: per-channel configured/source/reason
+- `GET /research/sessions/{id}`: full session with all findings and the
+  `errors` of failed channels (null for sessions stored before they were kept)
+- `GET /healthz/research`: `degraded` when a default channel cannot run;
+  per-channel configured/usable/source/reason
   report so operators can diagnose empty results. `discourse_web` and
   `triz` report source `openrouter-online` and count as configured only
   when `OPENROUTER_API_KEY` is set.
@@ -393,7 +409,7 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   hit on `busy` (a full queue, 503 not 429) and `bad_reply`. The proxy
   sends `X-Deadline-Seconds` so the bridge answers or fails before the
   caller gives up. A caller that hangs up (a lost race) gets its session
-  killed; a stop (SIGTERM) or the next start sweeps leftover prompt
+  killed; a stop (SIGTERM, SIGINT or a hangup) or the next start sweeps leftover prompt
   files, transcripts and sessions.
 - OpenClaw's tools stay OpenClaw's: `tools` become a `<tool_calls>`
   contract and the reply becomes OpenAI `tool_calls`. Night-market's
@@ -419,8 +435,10 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `POST /crm/query/run` `{template, params}`: run a query template directly
   (both query routes are 501 on the REST adapter)
 - `GET  /crm/templates`: list available query templates
-- `GET  /crm/leads?status=&limit=`: list leads
-- `POST /crm/sync/{connector_id}`: run a connector now → counts; 502 when rows
+- `GET  /crm/leads?status=&limit=`: list leads, with `truncated`; 409 when
+  a REST CRM has no `list` endpoint
+- `POST /crm/sync/{connector_id}`: run a connector now → counts
+  (`written` = `new` + `changed`; `rejected` = refused by the CRM); 502 when rows
   were fetched and none could be kept, 409 while that connector is already
   syncing (API or schedule)
 - `GET  /healthz/crm`: CRM adapter health (`status`, `adapter`, `leads`
@@ -429,7 +447,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - See `docs/multi-tenant-guide.md` for profile authoring.
 
 **Persona & meta-learning (profile-driven, identity block optional)**
-- `POST /persona/propose` `{kind, target, content, source}`: queue a
+- `POST /persona/propose` `{kind, target, content, source}` (the same open
+  learning comes back with `duplicate: true`): queue a
   persona/identity enhancement as a pending learning and `[DRAFT]` task
 - `GET  /persona/proposals?status=`: list the active profile's proposals
 - `POST /persona/proposals/{id}/approve`: approve → append and atomic re-render
@@ -462,15 +481,18 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET  /homelab/mutes`, `POST /homelab/snooze {target, minutes}`,
   `POST /homelab/quiet {minutes}` (TR-031): snooze one HA entity or Kuma
   monitor (up to 7 days, 20 at once; `ha:`/`kuma:` prefixes) or every
-  watch alert (up to 4 hours from the start); 0 ends either. Alerts are
+  watch alert (up to 4 hours from the start; a new stretch needs a watch pass in
+  between); 0 ends either. Alerts are
   put off, never lost. 409 when no source is configured
 - `GET  /healthz/homelab`: public; per source `configured`, `ok` (null when
   unconfigured), `last_success`, `failures`; error text only with the
   bearer token; never URLs. `degraded` when a source fails or the last
   run is older than 15 min; also while this machine is offline (problem
-  `offline`)
+  `offline`) or a stored monitoring change is unreadable
+  (`settings_unreadable`)
 - Chat: `/home`, `/home <text>`, `/net`, `/home do <domain.service>
-  <entity_id>` and `/home confirm <code>` (whole message only; `!` forms
+  <entity_id>` and `/home confirm <code>` (these two as the whole message only, the
+  others also as its last line; `!` forms
   also parse, but OpenClaw swallows any message starting with `!` as its
   shell shortcut, so Telegram users need the `/` forms). Settings:
   `HA_URL`, `HA_TOKEN` (workflows only, never OpenClaw),
@@ -513,7 +535,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   through a catch-up summary or its sender's later message (TR-033); it
   counts as delivered. A report of which only some parts arrived is two
   rows: the parts that arrived, and the missing ones marked
-  `(part N of M)`.
+  `(part N of M)`, with `(parts 1, 2 and 3 of 4 missing)` first when there
+  are several.
 
 **Canary**
 - `POST /webhook/test`: echo payload back

@@ -706,6 +706,7 @@ async def scan_reddit(body: RedditScan, brain_db: Brain):
     topic = body.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
+    topic.encode()  # half an emoji is the caller's error, not Reddit's
 
     subreddits = tenant_profile.resolve_subreddits(
         brain_db, body.subreddits, body.project_slug
@@ -764,6 +765,7 @@ async def scan_github(body: GithubScan, brain_db: Brain):
     topic = body.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
+    topic.encode()  # half an emoji is the caller's error, not GitHub's
 
     if kind not in ("repos", "issues"):
         raise HTTPException(

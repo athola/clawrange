@@ -58,6 +58,8 @@ def test_a_link_id_past_64_bits_is_refused(client, page):
         ("/webhook/test", f'{{"a": "{HALF}"}}'),
         ("/persona/propose", f'{{"kind":"persona","content":"{HALF}"}}'),
         ("/scan/web", f'{{"prompt": "{HALF}"}}'),
+        ("/scan/reddit", f'{{"topic": "{HALF}", "subreddits": ["aa"]}}'),
+        ("/scan/github", f'{{"kind": "issues", "topic": "{HALF}"}}'),
     ],
 )
 def test_half_an_emoji_is_a_422(client, brain_db, path, body):

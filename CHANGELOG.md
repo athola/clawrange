@@ -6,10 +6,32 @@ uses [Semantic Versioning](https://semver.org/). While the version is
 below 1.0, a minor bump may carry breaking changes; they are listed under
 **Upgrading** first.
 
-## [Unreleased]
+## [0.3.0] - unreleased
 
 ### Upgrading
 
+- **Every paper sleeve starts a new track.** Fills are now priced only after
+  the decision was stored, so old and new results do not compare. Old tracks
+  stay stored and still verify. Crypto fills a week later than before.
+- **A deleted seed comes back once.** Deletions of seeded projects and
+  schedules were not recorded before this version: delete it again and it
+  stays deleted.
+- **More profile settings are refused at load**: a hot pulse `window` not
+  like `15m`, `24h` or `30d`, a quoted or non-positive `min_vram_gb`, text in
+  place of an `api_key` or `basic` block, an `update` path with a placeholder
+  other than `{id}`, and wrong types for `assistant.owner`, `capabilities`
+  or `persona_markdown`. The shipped profiles pass.
+- **`POST /projects` and `POST /sched` are stricter.** Unknown fields and ids
+  no URL can reach are 422; a subreddit name that cannot exist is 400.
+- **`POST /crm/sync/{id}`: `written` is now new plus changed**; it counted
+  every row before.
+- **Bridge units made from the old guide do not start at boot.** Add the
+  `[Install]` section and `RestartSec=10` from `docs/DEPLOYMENT_GUIDE.md`
+  (Claude bridge) or `docs/research-and-marketing.md` (tome bridge), then run
+  `systemctl --user daemon-reload` and `systemctl --user enable <unit>`.
+- **In production, rebuild the image**: the entrypoint changed too.
+- **The marketing profile seeds a weekly income review** (Sundays 16:00). A
+  schedule with id `weekly-income-review` keeps its settings.
 - **The stack refuses the old example `OPENCLAW_GATEWAY_TOKEN`.** If `.env`
   still holds `testbed-token-change-me`, `make start` stops. Generate one
   with `openssl rand -hex 32`.
@@ -120,6 +142,12 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Added
 
+- **`/healthz` lists `crm`** when its database cannot be opened, and the rest
+  of the service still starts. `/healthz/research` is `degraded` when a
+  default channel cannot run.
+- Stored research sessions keep the reasons of failed channels (`errors`).
+- `GET /crm/leads` says when its list is `truncated`; a CRM sync reports
+  `new`, `changed` and `rejected`.
 - **Missed messages are caught up (TR-033).** A message Telegram never
   took is sent again in one summary once Telegram is reachable (last 7
   days, 10 per message). `GET /alerts` rows gain `caught_up_at`. Run
@@ -220,6 +248,19 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Changed
 
+- A deal is reported again once it is at least 10% cheaper than last
+  reported, and a day with nothing new says how many deals are still live.
+- The hot pulse looks back 3 hours by default (was 15 minutes). The morning
+  digest's "popular" star needs at least 5 points.
+- Lead sync messages you only when a lead is new or changed.
+- `make start-prod` waits up to 60 seconds for OpenClaw and fails if it does
+  not answer. `make restart` brings DeerFlow back if it was running.
+- `reset.sh` no longer deletes `/tmp/deerflow-output`, and stops when
+  DeerFlow's volumes cannot be removed.
+- Quiet mode cannot be renewed past four hours without a watch pass in
+  between.
+- `POST /v1/embeddings` answers 502, not 401 or 403, when OpenRouter rejects
+  our key.
 - The guides, the persona and the help replies show the `/` commands: OpenClaw
   keeps any message that starts with `!` for itself. `.env.example` gains
   settings that were only in the code.
@@ -247,6 +288,30 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Fixed
 
+- **The reviews of #69 to #74.** The ones you might notice:
+  - Prices: discounts, gift cards, per-item, old and foreign amounts are no
+    longer read as what a listing asks.
+  - Chat: a missing key or empty credit is named, `!paid` is offered only when
+    it can work, and a conversation too long for a model no longer closes the
+    tiers for everyone. `/persona` says when the same feedback is already
+    waiting.
+  - Homelab: an empty Home Assistant or Kuma answer is an outage, a large
+    watch pass keeps its most urgent alerts, and a used code sent again
+    cancels nothing.
+  - Income review: entries of a cancelled, failed or blocked review are in the
+    next one, and the first review covers all entries. `/ledger verify`
+    notices removed rows even after a new entry.
+  - Schedules: old dedup and alert rows are cleaned up on a machine that
+    sleeps at night. The catch-up summary names every missing part of a
+    report. A wedged workflows server restarts itself.
+  - Embeddings: one bad chunk no longer blocks the rest, and lasting failures
+    show in `/healthz`.
+  - GitHub: a silent connection is given up after 20 seconds and a rate limit
+    fails at once. Reddit block pages count as refusals.
+  - Bridges: tome tasks with a line break or no topic are closed as failed,
+    and `make tome-bridge` reads `WORKFLOWS_PORT`.
+  - `/task` followed by a line break, `/ledger undo #12`, and
+    `/shop 1,5 l milk` work.
 - Commands sent as a Telegram reply (`/ledger`, `/task`, `/home`, `/todo`
   and the rest) are answered by code again instead of going to a model.
 - A Reddit reply that is not a list of posts counts as one failed request
@@ -398,6 +463,13 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ### Security
 
+- Quoting a homelab alert, report or confirmation code no longer puts its
+  text in front of a model, and a forwarded or pasted ledger, home or list
+  reply is refused.
+- Stopping the Claude bridge with a request queued, or in its first moment,
+  no longer leaves that conversation on disk.
+- Names in model-written rundown text can no longer be tapped as links.
+- Failed CRM syncs are logged without the portal URL or credentials.
 - A `@` in a research topic is sent to the tome bridge's Claude session as
   `(at)`. Before, a topic could name a local file and have it read into the
   prompt.
@@ -529,6 +601,6 @@ than commit by commit; `git log v0.1.0..v0.2.0` has the detail.
 Initial testbed: OpenClaw with n8n, DeerFlow and Ollama under Docker
 Compose, plus CI, Makefile targets and the validation suite.
 
-[Unreleased]: https://github.com/athola/clawrange/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/athola/clawrange/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/athola/clawrange/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/athola/clawrange/releases/tag/v0.1.0

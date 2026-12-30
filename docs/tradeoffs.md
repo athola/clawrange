@@ -748,11 +748,21 @@ is not built.
   New tracks store `history_from`, the first bar the source offered at
   registration. It tells a source that cut its history from an asset still
   in warm-up.
+- **Fill model 2**: a fill is never priced before its signal was stored: it
+  takes the raw open of the first bar that opens afterwards. The first model
+  could fill at a price already past when the decision was written. The cost
+  is one week of delay for crypto and late fills after a missed run. Every
+  sleeve started a new track; old ones stay stored, still verify and are
+  labelled "do not compare". Results depend on the bars and on when signals
+  were stored, so a backtest must step week by week with its own store times.
+  A rule put back after an edit resumes its old track and is marked, not
+  blocked.
 - **Late and missing data**: a week whose Friday price is missing for every
   ticker waits until a later bar shows that the week is over, so a holiday
   week is recorded after the next Monday's prices. A hash chain alone cannot
   show that its newest rows were deleted, so the paper and ledger checks also
-  compare the last id with SQLite's own counter. Someone who can edit the
+  compare the last id with SQLite's own counter and refuse a gap in the ids.
+  `INSERT OR IGNORE` is therefore banned on both tables: it uses up an id. Someone who can edit the
   database file can reset that counter too: it catches a mistake, not a
   determined editor.
 - **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
@@ -790,7 +800,10 @@ is not built.
   sets `reverses_id`, with no separate `reversal` kind, so totals net
   across months. The store lives on the brain connection (`BrainDB.conn`),
   not in a separate file. A `/ledger` line anywhere in a message is handled
-  or refused in code: it never reaches the LLM, its history or the logs.
+  or refused in code: it never reaches the LLM, its history or the logs. So
+  is a ledger reply the owner forwards or pastes, known by its marker or by a
+  whole line of a reply in the same request. Pasted lines with no marker, once
+  that reply has left the request, are forwarded.
   Everything OpenClaw adds to a user turn is checked too
   (`workflows/openclaw_envelope.py`): quotes, reply chains, recent
   messages, summary requests and stored summaries lose their private
@@ -960,6 +973,13 @@ is not built.
 - **Changed by TR-022**: the filter reads every form OpenClaw 2026.11.6
   writes, content parts and quotes included. The limit left is a part
   quoted after its message has gone.
+- **Alerts and reports have no marker**, so the proxy compares quotes with
+  the homelab rows of the alert log (30 days). Codes are never logged; those
+  messages start with `[homelab]` instead. A quote of under 8 letters or
+  digits of an alert is not recognized: nearly any short word stands somewhere
+  in a month of alerts. A message with a line of 16 or more letters and digits
+  equal to a line of a private reply is refused, even an innocent one. When
+  the alert log cannot be read, chat fails instead of sending unchecked.
 - **Negative consequences**: a new OpenClaw format can get past the filter,
   so its fixture is rebuilt when the image is bumped.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,

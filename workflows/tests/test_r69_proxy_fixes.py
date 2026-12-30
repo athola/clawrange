@@ -861,3 +861,10 @@ async def test_a_balance_nobody_could_read_for_an_hour_is_unknown(monkeypatch, c
     good[0] = True
     clock[0] += 61
     assert await llm.search_allowed()
+
+
+def test_feedback_given_twice_says_it_is_already_waiting(say):
+    first = say("/persona keep answers short")
+    assert first.startswith("Queued persona enhancement")
+    again = say("/persona keep answers short")
+    assert "Queued" not in again and "already" in again

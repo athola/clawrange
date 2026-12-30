@@ -880,6 +880,8 @@ async def _dispatch_persona_command(
     except Exception as exc:
         logger.exception("!persona propose failed")
         return _reply(f"Feedback not queued: {type(exc).__name__}: {exc}")
+    if row.get("duplicate"):
+        return _reply(f"That is already {row['status']} (id {row['id']}).")
     return _reply(
         f"Queued persona enhancement as [DRAFT] (id {row.get('id')}). "
         "Approve via /persona/proposals/<id>/approve."
