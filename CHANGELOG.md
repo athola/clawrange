@@ -6,7 +6,7 @@ uses [Semantic Versioning](https://semver.org/). While the version is
 below 1.0, a minor bump may carry breaking changes; they are listed under
 **Upgrading** first.
 
-## [0.3.0] - unreleased
+## [0.3.0] - 2026-12-30
 
 ### Upgrading
 
@@ -604,6 +604,6 @@ than commit by commit; `git log v0.1.0..v0.2.0` has the detail.
 Initial testbed: OpenClaw with n8n, DeerFlow and Ollama under Docker
 Compose, plus CI, Makefile targets and the validation suite.
 
-[0.3.0]: https://github.com/athola/clawrange/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/athola/clawrange/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/athola/clawrange/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/athola/clawrange/releases/tag/v0.1.0
