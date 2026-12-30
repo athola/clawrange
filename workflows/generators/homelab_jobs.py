@@ -25,7 +25,7 @@ logger = logging.getLogger("clawrange.generators")
 # ─── Homelab deals ───────────────────────────────────────────────────
 
 
-def _sort_listings(
+def _judge_listings(
     brain_db,
     listings: list[deals.Listing],
     targets: list[deals.WatchTarget],
@@ -89,7 +89,7 @@ async def homelab_deals_generator(
     # Medians skip observations today's rules reject (see history_stats).
     history = deals.history_stats(brain_db.deal_observations(), targets)
 
-    found, misses, leads = _sort_listings(brain_db, listings, targets, history)
+    found, misses, leads = _judge_listings(brain_db, listings, targets, history)
     clean, flagged = deals.order_and_number(
         found, block.get("max_per_target") or deals.MAX_PER_TARGET
     )
