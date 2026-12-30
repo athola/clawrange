@@ -619,10 +619,13 @@ async def search_all(
     time_filter = _parse_since(since)
     cutoff = _cutoff(since)
 
-    health.mode = health.mode or "public"
+    configured = await is_configured()
+    health.mode = health.mode or ("oauth" if configured else "public")
     if health.tripped:
         health.skipped += 1
         raise UpstreamError(f"Reddit all-search skipped: {health.summary()}")
+    if configured:
+        return await _oauth_search(topic, ["all"], since, sort, limit, health)
     # Feed mode has no all-of-Reddit equivalent short of one request
     # per topic, which the anonymous rate limit cannot afford.
     if health.feed_mode:

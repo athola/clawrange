@@ -529,6 +529,18 @@ class TestRedditSearchRaises:
         assert health.ok == 1
 
     @pytest.mark.asyncio
+    async def test_a_search_of_all_reddit_uses_the_credentials(self, monkeypatch):
+        def refuse(req):  # the keyless endpoint must not be called
+            raise AssertionError(req.url)
+
+        patch_reddit_transport(monkeypatch, refuse)  # drops the credentials
+        _fake_asyncpraw(monkeypatch)
+        health = SearchHealth()
+        out = await reddit_search.search_all("x", health=health)
+        assert [p.id for p in out] == ["all1"]
+        assert (health.mode, health.ok, health.requests) == ("oauth", 1, 1)
+
+    @pytest.mark.asyncio
     async def test_oauth_close_failure_keeps_results(self, monkeypatch):
         _fake_asyncpraw(monkeypatch, close_fails=True)
         out = await reddit_search.search_subreddits("x", ["b"])
