@@ -507,6 +507,10 @@ class TmuxRunner:
         self.env = child_env(dict(os.environ))
         home = Path(self.env.get("HOME", str(Path.home())))
         self.projects = home / ".claude" / "projects"
+        # Held while a request writes its prompt and starts its session, so
+        # the last sweep sees every one there will ever be.
+        self._starting = threading.Lock()
+        self._stopping = False
 
     def _tmux(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -531,16 +535,21 @@ class TmuxRunner:
         session_id = str(uuid.uuid4())
         name = self._session_name(session_id)
         req = self.reqdir / session_id
-        req.mkdir(mode=0o700)
         try:
-            prompt_file = req / "prompt.txt"
-            prompt_file.write_text(prompt)
-            prompt_file.chmod(0o600)
-            argv = build_command(self.claude_bin, session_id, str(prompt_file), model)
-            started = self._tmux(
-                "new-session", "-d", "-s", name, "-x", "200", "-y", "50",
-                "-c", str(self.workdir), *argv,
-            )  # fmt: skip
+            with self._starting:
+                if self._stopping:
+                    raise BridgeError(503, "bridge is stopping", "busy")
+                req.mkdir(mode=0o700)
+                prompt_file = req / "prompt.txt"
+                prompt_file.write_text(prompt)
+                prompt_file.chmod(0o600)
+                argv = build_command(
+                    self.claude_bin, session_id, str(prompt_file), model
+                )
+                started = self._tmux(
+                    "new-session", "-d", "-s", name, "-x", "200", "-y", "50",
+                    "-c", str(self.workdir), *argv,
+                )  # fmt: skip
             if started.returncode != 0:
                 raise BridgeError(502, f"tmux: {started.stderr.strip()[:200]}")
             return self._await_reply(session_id, name, cancelled, timeout)
@@ -581,14 +590,15 @@ class TmuxRunner:
     def _cleanup(self, session_id: str, name: str) -> None:
         """Remove one session's traces; each step runs even if one fails."""
         self._end_session(name)
-        # The prompt file holds the whole conversation, the transcript too.
-        shutil.rmtree(self.reqdir / session_id, ignore_errors=True)
+        # The prompt file holds the whole conversation, the transcript too. The
+        # directory goes last: its name is how a later sweep finds both.
         try:
             transcript = self._transcript(session_id)
             if transcript:
                 transcript.unlink(missing_ok=True)
         except OSError:
             logger.warning("could not remove transcript for %s", session_id)
+        shutil.rmtree(self.reqdir / session_id, ignore_errors=True)
 
     def sweep(self) -> int:
         """Clear what a stopped bridge left behind; return the count.
@@ -605,6 +615,16 @@ class TmuxRunner:
         except (OSError, subprocess.SubprocessError):
             pass
         return len(left)
+
+    def stop(self) -> None:
+        """Refuse new sessions, then clear the ones there are.
+
+        A queued request gets its slot as soon as the sweep ends the running
+        one, and would leave a prompt file the sweep never saw.
+        """
+        with self._starting:
+            self._stopping = True
+        self.sweep()
 
     def _await_reply(
         self,
@@ -877,12 +897,22 @@ def main() -> int:
     for srv in servers[1:]:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
+    # systemd stops the unit with SIGTERM, a closed terminal hangs it up;
+    # without this the finally below never runs and prompt files and sessions
+    # outlive the bridge. Under nohup a hangup stays ignored.
+    stops = [signal.SIGTERM, signal.SIGINT]
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        stops.append(signal.SIGHUP)
+
     def _stop(signum: int, frame: object) -> None:
+        # A second signal (a terminal often hangs up twice) must not cut the
+        # cleanup short.
+        for sig in stops:
+            signal.signal(sig, signal.SIG_IGN)
         raise KeyboardInterrupt
 
-    # systemd stops the unit with SIGTERM; without this the finally below
-    # never runs and prompt files and sessions outlive the bridge.
-    signal.signal(signal.SIGTERM, _stop)
+    for sig in stops:
+        signal.signal(sig, _stop)
     logger.info("listening on %s port %d", ", ".join(hosts), port)
     try:
         servers[0].serve_forever()
@@ -891,7 +921,7 @@ def main() -> int:
     finally:
         for srv in servers:
             srv.server_close()
-        runner.sweep()
+        runner.stop()
     return 0
 
 
