@@ -247,6 +247,31 @@ def rrf_fuse(
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
 
+class NameTaken(sqlite3.IntegrityError):
+    """Another row already holds this name or repo; the text says which."""
+
+
+# Reddit's own rule. The names go into a web search's site filter
+# (reddit.com/r/<name>), where a wrong one finds nothing and says nothing.
+SUBREDDIT_PATTERN = r"^[A-Za-z0-9_]{2,21}$"
+
+
+def _bare_subreddit(name: str) -> str:
+    """The name without spaces around it or a leading "r/"."""
+    return re.sub(r"^/?r/", "", name.strip(), flags=re.IGNORECASE)
+
+
+def clean_subreddits(names: list[str]) -> list[str]:
+    """Bare names, each once. ValueError for one no subreddit can have."""
+    out: dict[str, str] = {}
+    for name in names:
+        bare = _bare_subreddit(name)
+        if not re.fullmatch(SUBREDDIT_PATTERN, bare):
+            raise ValueError(f"not a subreddit name: {name!r}")
+        out.setdefault(bare.lower(), bare)
+    return list(out.values())
+
+
 def project_list(project: dict[str, Any] | None, key: str) -> list[str]:
     """Decode a project's JSON-list column (topics, subreddits, search_terms).
 
@@ -254,16 +279,16 @@ def project_list(project: dict[str, Any] | None, key: str) -> list[str]:
     empty list (logged), so one bad row can't abort a whole generator run.
     """
     raw = (project or {}).get(key)
-    if isinstance(raw, list):
-        return [str(x) for x in raw]
     try:
-        value = json.loads(raw or "[]")
+        value = raw if isinstance(raw, list) else json.loads(raw or "[]")
     except (TypeError, ValueError):
         logging.getLogger("clawrange.brain").warning(
             "project %s: malformed %s column", (project or {}).get("slug"), key
         )
         return []
-    return [str(x) for x in value] if isinstance(value, list) else []
+    items = [str(x) for x in value] if isinstance(value, list) else []
+    # Older versions stored these names as typed.
+    return [_bare_subreddit(s) for s in items] if key == "subreddits" else items
 
 
 class BrainDB:
@@ -678,6 +703,15 @@ class BrainDB:
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         return dict(row)
+
+    def _write_unique(self, taken: str, sql: str, params: tuple) -> None:
+        """Run a write; a value another row must not share is NameTaken."""
+        try:
+            self._conn.execute(sql, params)
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorname != "SQLITE_CONSTRAINT_UNIQUE":
+                raise
+            raise NameTaken(taken) from exc
 
     # ─── Page CRUD ───────────────────────────────────────────────
 
@@ -1477,8 +1511,11 @@ class BrainDB:
         search_terms: list[str] | None = None,
         posture: str = "",
     ) -> dict[str, Any]:
+        """Create or replace a project. ValueError for a subreddit name that
+        cannot exist, NameTaken when another project tracks the repo."""
         now = utcnow_iso()
-        self._conn.execute(
+        self._write_unique(
+            f"another project already tracks {owner}/{repo}",
             """INSERT INTO projects (slug, owner, repo, topics, subreddits,
                search_terms, posture, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1492,7 +1529,7 @@ class BrainDB:
                 owner,
                 repo,
                 json.dumps(topics or []),
-                json.dumps(subreddits or []),
+                json.dumps(clean_subreddits(subreddits or [])),
                 json.dumps(search_terms or []),
                 posture,
                 now,
@@ -1552,8 +1589,11 @@ class BrainDB:
         cron: str,
         kwargs: dict | None = None,
     ) -> dict[str, Any]:
+        """Create or replace a schedule. NameTaken when another one, with
+        another id, has the name."""
         now = utcnow_iso()
-        self._conn.execute(
+        self._write_unique(
+            f"another schedule is already named '{name}'",
             """INSERT INTO schedules (id, name, kind, cron, kwargs,
                created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)

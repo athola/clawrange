@@ -689,7 +689,7 @@ class TestGeneratorsSurviveScannerOutage:
     @pytest.mark.asyncio
     async def test_hot_pulse_records_outage(self, monkeypatch, brain_db):
         brain_db.upsert_project(
-            "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
+            "p", "o", "r", topics=["x"], subreddits=["aa"], search_terms=["x"]
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
         patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
@@ -709,7 +709,7 @@ class TestGeneratorsSurviveScannerOutage:
         self, monkeypatch, brain_db
     ):
         brain_db.upsert_project(
-            "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
+            "p", "o", "r", topics=["x"], subreddits=["aa"], search_terms=["x"]
         )
         patch_reddit_transport(monkeypatch, lambda req: httpx.Response(500))
         monkeypatch.setattr(github_search, "_get_client", lambda: None)

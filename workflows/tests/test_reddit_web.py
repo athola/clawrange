@@ -656,7 +656,7 @@ class TestWebPulse:
     async def test_one_failed_project_is_not_an_outage(
         self, web_pulse, brain_db, monkeypatch
     ):
-        brain_db.upsert_project("other", "o", "r", topics=["x"], subreddits=["a"])
+        brain_db.upsert_project("other", "o", "r", topics=["x"], subreddits=["aa"])
 
         async def fake(query, *a, **kw):
             # skrills' search works; the other project's fails.

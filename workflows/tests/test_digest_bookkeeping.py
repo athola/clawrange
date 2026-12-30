@@ -75,7 +75,7 @@ def _impressions(db) -> int:
 async def test_a_promotion_waits_for_the_report_that_names_it(brain_db, wire):
     """A failed send used to promote anyway: the project's list changed and
     no later report ever said so."""
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
     brain_db.upsert_schedule("morning_digest", "MD", "morning_digest", "0 8 * * *")
     for _ in range(5):
         brain_db.record_subreddit_hit("newsub", "p")
@@ -117,7 +117,7 @@ async def test_a_post_appears_once_per_digest_and_never_again(brain_db, wire):
 async def test_a_digest_without_reddit_records_no_impressions(
     brain_db, wire, monkeypatch
 ):
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
     monkeypatch.setattr(reddit_search, "retired", lambda: True)
     await _digest(brain_db)
     assert _impressions(brain_db) == 0
@@ -136,7 +136,7 @@ async def test_a_digest_without_reddit_records_no_impressions(
 async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
     brain_db, wire, monkeypatch
 ):
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
 
     async def run_pulse() -> int:
         await pulse.hot_pulse_generator(
@@ -163,9 +163,9 @@ async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
 @pytest.mark.asyncio
 async def test_a_pulse_with_an_unreadable_window_says_so(brain_db, wire):
     """It searched the past week instead, and each fire looked like a hit."""
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
     brain_db.upsert_schedule("hot_pulse", "HP", "hot_pulse", "0 * * * *")
-    wire.curated = [_post("zz1", "x")]
+    wire.curated = [_post("zz1", "xx")]
     await pulse.hot_pulse_generator(
         brain_db, window="1 day", quiet_hours_start=0, quiet_hours_end=0
     )

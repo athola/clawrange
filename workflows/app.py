@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -26,8 +25,8 @@ import scheduler as scheduler_mod
 import telegram
 import tenant_profile
 from alerts_api import router as alerts_router
-from brain import Limit, create_brain_router
-from brain_db import BrainDB, TaskStatus
+from brain import Limit, PathSegment, create_brain_router
+from brain_db import SUBREDDIT_PATTERN, BrainDB, NameTaken, TaskStatus
 from crm import get_adapter
 from crm_api import create_crm_router
 from errors import UpstreamError, describe
@@ -308,6 +307,8 @@ def complete_task(task_id: str, body: TaskResult, brain_db: Brain):
         raise HTTPException(status_code=404, detail="Task not found")
     try:
         return brain_db.complete_task(task_id, body.result, body.status)
+    except UnicodeEncodeError:  # a ValueError too; its own handler says 422
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -436,7 +437,11 @@ def test_webhook(body: dict[str, Any] = {}):
 
 
 class ProjectCreate(BaseModel):
-    slug: str
+    # The POST replaces the whole row, so a misspelled field would empty the
+    # stored one.
+    model_config = ConfigDict(extra="forbid")
+
+    slug: PathSegment
     owner: str
     repo: str
     topics: list[str] = []
@@ -471,11 +476,12 @@ def upsert_project(body: ProjectCreate, brain_db: Brain):
             body.search_terms,
             body.posture,
         )
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=f"another project already tracks {body.owner}/{body.repo}",
-        ) from exc
+    except NameTaken as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except UnicodeEncodeError:  # a ValueError too; its own handler says 422
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/projects/{slug}")
@@ -489,7 +495,10 @@ def delete_project(slug: str, brain_db: Brain):
 
 
 class ScheduleCreate(BaseModel):
-    id: str
+    # "paused" dropped in silence would leave a live schedule.
+    model_config = ConfigDict(extra="forbid")
+
+    id: PathSegment
     name: str
     kind: str
     cron: str
@@ -571,11 +580,8 @@ async def create_schedule(
             body.cron,
             body.kwargs,
         )
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=f"another schedule is already named '{body.name}'",
-        ) from exc
+    except NameTaken as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.patch("/sched/{schedule_id}")
@@ -677,7 +683,7 @@ class WebScan(BaseModel):
 
 @router.post("/scan/reddit")
 async def scan_reddit(body: RedditScan, brain_db: Brain):
-    topic = body.topic
+    topic = body.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
 
@@ -735,7 +741,7 @@ async def scan_github(body: GithubScan, brain_db: Brain):
             raise HTTPException(status_code=502, detail=reason)
         return {"traffic": traffic.model_dump()}
 
-    topic = body.topic
+    topic = body.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
 
@@ -766,22 +772,22 @@ async def scan_github(body: GithubScan, brain_db: Brain):
 
 @router.post("/scan/web")
 async def scan_web(body: WebScan):
-    prompt = body.prompt
+    prompt = body.prompt.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
+    prompt.encode()  # half an emoji is the caller's error, not the tier's
 
     result = await llm._llm_call(prompt, max_tokens=1500, web_search=True)
     if not result:
-        raise _bad_gateway("web search", "no tier returned a result")
+        reason = llm.describe_last_failure() or "no search tier answered"
+        raise _bad_gateway("web", reason)
     return {"result": result, "query": prompt}
 
 
 # ─── Research Orchestrator ───────────────────────────────────────
 
 
-# Reddit's own rule for a subreddit name. Checked here because the names
-# go into a web search's site filter (reddit.com/r/<name>).
-SubredditName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_]{2,21}$")]
+SubredditName = Annotated[str, StringConstraints(pattern=SUBREDDIT_PATTERN)]
 
 
 class ResearchRequest(BaseModel):

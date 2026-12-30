@@ -63,6 +63,8 @@ def _add_proposal_routes(
             return pl.propose(
                 brain_db, p.name, body.kind, body.target, body.content, body.source
             )
+        except UnicodeEncodeError:  # a ValueError too; app.py answers 422
+            raise
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
