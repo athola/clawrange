@@ -505,46 +505,53 @@ async def _llm_call(
         _last_call_failures.update(failures)
 
 
+async def _tier_block(tier: dict) -> str | None:
+    """Why no call to this tier can work now, chat or background: no URL, no
+    key or no credit. None when nothing stands in the way."""
+    provider = tier["provider"]
+    if provider not in PROVIDER_URLS:
+        return f"provider {provider!r} has no URL configured"
+    env_key = CONFIG["providers"][provider]["env_key"]
+    if not os.getenv(env_key, ""):
+        return f"{env_key} not set"
+    if provider == "openrouter":
+        remaining = await _check_openrouter_balance()
+        # A zero or negative balance blocks every OpenRouter model, the free
+        # ones included, with 402 errors: do not wait for them.
+        if remaining is not None and remaining <= 0:
+            return f"out of credit (balance {describe_balance()})"
+    return None
+
+
+async def _paid_hold(tier: dict) -> str | None:
+    """Why the balance floor holds this paid tier, or None. An unknown balance
+    holds it: the floor exists to protect credit we cannot see."""
+    if tier["provider"] != "openrouter":
+        return None
+    remaining = await _check_openrouter_balance()
+    if remaining is not None and remaining > OPENROUTER_BALANCE_FLOOR:
+        return None
+    state = "cannot be confirmed as" if remaining is None else "is not"
+    return (
+        f"OpenRouter balance {describe_balance()} {state} above "
+        f"the ${OPENROUTER_BALANCE_FLOOR:.2f} paid floor"
+    )
+
+
 async def _usable_in_background(tier: dict) -> bool:
     """Whether a background call may try this tier at all; notes why not.
 
-    The gates that do not depend on the breaker or the time left: opt-in,
-    URL, credit and key.
+    The gates that do not depend on the breaker or the time left.
     """
-    tier_name = tier["name"]
     # The paid chat tier is never tried here: it is opt-in per chat
     # message (!paid / !claude). web_search=True does spend paid
     # :online credit, behind the floor in _llm_call_search.
     if tier.get("paid"):
-        _failures()[tier_name] = "not tried (paid is opt-in)"
+        _failures()[tier["name"]] = "not tried (paid is opt-in)"
         return False
-    provider = tier["provider"]
-    if provider not in PROVIDER_URLS:
-        logger.warning(
-            "background LLM: skip %s: provider %r has no URL configured",
-            tier_name,
-            provider,
-        )
-        return False
-
-    if provider == "openrouter":
-        remaining = await _check_openrouter_balance()
-        # Same rule as the racing path: a zero/negative balance
-        # 402s on every OpenRouter model — go straight to the next
-        # tier instead of burning a doomed provider attempt.
-        if remaining is not None and remaining <= 0:
-            logger.info(
-                "background LLM: skip %s: balance %s",
-                tier_name,
-                describe_balance(),
-            )
-            _failures()[tier_name] = f"out of credit (balance {describe_balance()})"
-            return False
-
-    env_key = CONFIG["providers"][provider]["env_key"]
-    if not os.getenv(env_key, ""):
-        logger.info("background LLM: skip %s: %s is not set", tier_name, env_key)
-        _failures()[tier_name] = f"{env_key} not set"
+    if block := await _tier_block(tier):
+        logger.info("background LLM: skip %s: %s", tier["name"], block)
+        _failures()[tier["name"]] = block
         return False
     return True
 
@@ -660,9 +667,9 @@ async def _background_attempt(
 
 
 def _note_bad_status(tier_name: str, resp: httpx.Response) -> None:
-    """Any status but 200: a one-off bridge skip, or a failure on the breaker."""
+    """Any status but 200: a one-off skip, or a failure on the breaker."""
     _note_failure(tier_name, provider_errors._classify_failure(resp))
-    if provider_errors._bridge_skip(resp):
+    if provider_errors._skip_reason(resp):
         logger.warning("background LLM: %s: %s", tier_name, resp.text[:200])
         _release_probe(tier_name)
         return

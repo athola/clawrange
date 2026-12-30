@@ -262,6 +262,88 @@ async def test_no_tier_available_names_the_paid_way_out(monkeypatch, forced):
     assert "ry again later." in reply
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forced", [None, "openrouter-paid"])
+async def test_no_credit_is_named_and_paid_is_not_the_way_out(monkeypatch, forced):
+    """!paid uses the same empty account."""
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=0.0))
+    alert = AsyncMock()
+    monkeypatch.setattr(llm, "_balance_guard_alert", alert)
+    monkeypatch.delenv("CLAUDE_BRIDGE_TOKEN")
+    calls = _provider(monkeypatch, {})
+    reply = _text(await llm_proxy._handle_non_streaming(dict(BODY), forced))
+    assert "out of credit" in reply and "!paid" not in reply
+    assert ("CLAUDE_BRIDGE_TOKEN not set" in reply) is (forced is None)
+    assert calls == [] and alert.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_race_offers_paid_only_above_the_floor(monkeypatch):
+    down = httpx.Response(500, text="x")
+    _provider(monkeypatch, {"claude-sub": down, "openrouter": down})
+    low = AsyncMock(return_value=llm.OPENROUTER_BALANCE_FLOOR)
+    monkeypatch.setattr(llm, "_check_openrouter_balance", low)
+    reply = _text(await llm_proxy._handle_non_streaming(dict(BODY)))
+    assert "no tier answered" in reply and "!paid" not in reply
+
+
+TOO_LONG = [
+    httpx.Response(
+        400,
+        json={"error": {"message": "This endpoint's maximum context length is 8192"}},
+    ),
+    httpx.Response(413, json={"error": {"code": "context_length_exceeded"}}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resp", TOO_LONG, ids=["400", "413"])
+async def test_a_conversation_that_is_too_long_closes_no_tier(monkeypatch, resp):
+    _provider(monkeypatch, {"claude-sub": resp, "openrouter": resp})
+    for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+        reply = _text(await llm_proxy._handle_non_streaming(dict(BODY)))
+        assert await llm._llm_call("q") is None
+    assert "too long" in reply and "/new" in reply
+    assert llm.tier_failure(SUB) == "conversation too long"
+    assert not llm._circuit_open(FREE, probe=False)
+    assert not llm._circuit_open(SUB, probe=False)
+
+
+@pytest.mark.asyncio
+async def test_another_bad_request_still_counts(monkeypatch):
+    bad = httpx.Response(400, json={"error": {"message": "unknown field"}})
+    _provider(monkeypatch, {"claude-sub": bad, "openrouter": bad})
+    for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+        await llm_proxy._handle_non_streaming(dict(BODY))
+    assert llm._circuit_open(SUB, probe=False)
+
+
+@pytest.mark.asyncio
+async def test_the_losers_of_the_race_are_cancelled(monkeypatch):
+    """A slower tier would spend quota and could still count a failure."""
+    slow = asyncio.Event()
+
+    async def hang():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            slow.set()
+            raise
+
+    async def fast():
+        await asyncio.sleep(0.01)  # both have started by now
+        return ok_reply("fast")
+
+    _provider(monkeypatch, {"claude-sub": hang, "openrouter": fast})
+    tiers = [
+        {**t, "preferred": False} for t in llm.CONFIG["tiers"] if not t.get("paid")
+    ]
+    monkeypatch.setitem(llm.CONFIG, "tiers", tiers)
+    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "fast"
+    await asyncio.wait_for(slow.wait(), 1)
+    assert SUB not in llm._circuit_state
+
+
 def test_a_deferral_from_the_retry_survives_the_deadline(client, monkeypatch):
     """The retry after a rate limit keeps its deferral for the caller, which
     returns it when the deadline ends the wait for the other tier."""

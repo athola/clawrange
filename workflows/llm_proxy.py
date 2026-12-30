@@ -294,9 +294,9 @@ def _note_rate_limit(
 
 
 def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -> None:
-    """Any other status: a one-off bridge skip, or a counted failure."""
-    if skip := provider_errors._bridge_skip(resp):
-        # The tier works; this one reply did not. No breaker hit.
+    """Any other status: a one-off skip, or a counted failure."""
+    if skip := provider_errors._skip_reason(resp):
+        # The tier works; this one request did not. No breaker hit.
         print(f"[PROXY] {tier_name}: {skip}: {resp.text[:200]}", flush=True)
         reasons[tier_name] = skip
         return
@@ -452,11 +452,18 @@ async def create_embeddings(
         )
 
     if resp.status_code != 200:
+        # A 401 or 403 is about our key, not the caller's token.
+        ours = resp.status_code in (401, 403)
         raise HTTPException(
-            status_code=resp.status_code,
+            status_code=502 if ours else resp.status_code,
             detail=f"embeddings upstream {resp.status_code}: {resp.text[:300]}",
         )
-    return JSONResponse(content=resp.json())
+    try:
+        return JSONResponse(content=resp.json())
+    except ValueError:
+        raise HTTPException(
+            status_code=502, detail="embeddings upstream: the reply is not JSON"
+        )
 
 
 _HELP_COMMANDS = frozenset(
@@ -1084,7 +1091,8 @@ async def _available_tiers(
 ) -> tuple[list[dict], dict[str, str]]:
     """The tiers this request may call, and why each other one is skipped.
 
-    A tier with no key, no URL or no OpenRouter credit is left out silently.
+    Paid tiers are opt-in per message (!paid / !claude), never raced, so one
+    nobody asked for is no failure.
     """
     available: list[dict] = []
     failures: dict[str, str] = {}
@@ -1092,36 +1100,18 @@ async def _available_tiers(
         tier_name = tier["name"]
         if forced_tier and tier_name != forced_tier:
             continue
-        provider = tier["provider"]
-        provider_config = llm.CONFIG["providers"][provider]
-        api_key = os.getenv(provider_config["env_key"], "")
-        if not api_key:
-            continue
-        if provider not in llm.PROVIDER_URLS:
-            continue
-        if provider == "openrouter":
-            remaining = await llm._check_openrouter_balance()
-            # A zero/negative balance blocks every OpenRouter model —
-            # free-tier included — with 402 payment-required errors. Skip
-            # the whole provider so claude-sub carries traffic instead of
-            # every request stalling through failed OpenRouter attempts.
-            if remaining is not None and remaining <= 0:
-                await llm._balance_guard_alert(remaining)
-                continue
-        # Paid tiers are opt-in per message (!paid / !claude), never raced.
         if tier.get("paid") and not forced_tier:
             continue
-        if tier.get("paid") and provider == "openrouter":
+        block = await llm._tier_block(tier)
+        if tier["provider"] == "openrouter":
             remaining = await llm._check_openrouter_balance()
-            # An unknown balance (lookup never succeeded or failing) denies
-            # paid: the floor exists to protect credit we cannot see.
-            if remaining is None or remaining <= llm.OPENROUTER_BALANCE_FLOOR:
-                state = "cannot be confirmed as" if remaining is None else "is not"
-                failures[tier_name] = (
-                    f"OpenRouter balance {llm.describe_balance()} {state} above "
-                    f"the ${llm.OPENROUTER_BALANCE_FLOOR:.2f} paid floor"
-                )
-                continue
+            if remaining is not None and remaining <= 0:
+                await llm._balance_guard_alert(remaining)
+        if tier.get("paid"):
+            block = block or await llm._paid_hold(tier)
+        if block:
+            failures[tier_name] = block
+            continue
         # Read-only: _try_single_tier claims the half-open probe when it calls.
         # A tier the message names is tried whatever its breaker says.
         if not forced_tier and llm._circuit_open(tier_name, probe=False):
@@ -1214,18 +1204,29 @@ async def _wait_for_reset(
             llm._circuit_state.pop(name, None)
 
 
-def _retry_advice(forced: bool) -> str:
-    """What to do about a missing answer; a forced tier was the user's choice."""
-    if forced:
-        return "Try again later."
-    return (
-        "Add !paid at the end of your message to use the paid tier, or try again later."
-    )
+async def _retry_advice(forced: bool) -> str:
+    """What to do about a missing answer; a forced tier was the user's choice,
+    and !paid is no way out while its own tier is blocked."""
+    if not forced:
+        for tier in llm.CONFIG["tiers"]:
+            if tier.get("paid") and not (
+                await llm._tier_block(tier) or await llm._paid_hold(tier)
+            ):
+                return (
+                    "Add !paid at the end of your message to use the paid tier, "
+                    "or try again later."
+                )
+    return "Try again later."
 
 
-def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
+async def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
     """What the user reads when every tier called has failed."""
-    retry = _retry_advice(forced)
+    if all(why == provider_errors.TOO_LONG for why in raced.values()):
+        return llm._synthetic_response(
+            "I'm temporarily on pause — this conversation is too long for the "
+            "models. Send /new to start a fresh one."
+        )
+    retry = await _retry_advice(forced)
     if all(why.startswith("rate-limited") for why in raced.values()):
         return llm._synthetic_response(
             f"I'm temporarily on pause — the API tiers are rate-limited right now. "
@@ -1265,7 +1266,7 @@ async def _handle_non_streaming(
         return llm._synthetic_response(
             "I'm temporarily on pause — no LLM tiers are available right now"
             + (f" ({llm._failure_summary(failures)})" if failures else "")
-            + f". {_retry_advice(forced)}"
+            + f". {await _retry_advice(forced)}"
         )
 
     called = [t["name"] for t in llm._preferred_first(available)]
@@ -1303,6 +1304,6 @@ async def _handle_non_streaming(
         )
 
     print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
-    return _no_answer_reply(
+    return await _no_answer_reply(
         {name: failures.get(name, "failed") for name in called}, forced
     )

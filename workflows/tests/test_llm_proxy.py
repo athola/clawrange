@@ -3905,6 +3905,21 @@ class TestEmbeddings:
         assert r.status_code == 429
         assert "429" in r.json()["detail"]
 
+    @pytest.mark.parametrize("status", [401, 403])
+    @patch("embeddings.request", new_callable=AsyncMock)
+    def test_our_rejected_key_is_not_the_callers_401(self, mock_req, client, status):
+        mock_req.return_value = _mock_response(status, {"error": "bad key"})
+        r = client.post("/v1/embeddings", json=EMBED_BODY, headers=AUTH_HEADER)
+        assert r.status_code == 502
+        assert str(status) in r.json()["detail"]
+
+    @patch("embeddings.request", new_callable=AsyncMock)
+    def test_a_reply_that_is_not_json_is_502(self, mock_req, client):
+        mock_req.return_value = httpx.Response(200, text="<html>")
+        r = client.post("/v1/embeddings", json=EMBED_BODY, headers=AUTH_HEADER)
+        assert r.status_code == 502
+        assert "not JSON" in r.json()["detail"]
+
     @patch("embeddings.request", new_callable=AsyncMock)
     def test_upstream_transport_error_is_502(self, mock_req, client):
         mock_req.side_effect = httpx.ConnectError("boom")
