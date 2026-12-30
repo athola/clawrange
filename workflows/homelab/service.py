@@ -51,14 +51,8 @@ OUTBOX_UNREADABLE_ALERT = (
     "homelab outbox was unreadable; alerts waiting to be sent may be lost"
 )
 
-ISSUED_MEMORY = timedelta(minutes=10)
-ISSUED_CAP = 50
-
 _watch_lock = asyncio.Lock()
 _pending = actions.new_codes()
-# Codes this process really issued (code -> when), so a replayed or late code
-# is told apart from a guess and counts no attempt against pending actions.
-_issued: dict[str, datetime] = {}
 
 
 def _short(text: str) -> str:
@@ -711,14 +705,6 @@ def render_net_full(
 # ─── Actions ────────────────────────────────────────────────────────
 
 
-def _remember_issued(code: str, now: datetime) -> None:
-    for old in [c for c, t in _issued.items() if now - t > ISSUED_MEMORY]:
-        del _issued[old]
-    _issued[code] = now
-    while len(_issued) > ISSUED_CAP:
-        _issued.pop(next(iter(_issued)))
-
-
 async def request_action(
     cfg: HomelabConfig,
     service: str,
@@ -756,7 +742,6 @@ async def request_action(
             "(more than %d pending)",
             actions.MAX_PENDING,
         )
-    _remember_issued(code, now)
     # service and entity_id passed authorize, so they are [a-z0-9_.] only:
     # nothing attacker-chosen reaches the message. private() holds whatever
     # notifier the caller passed: a code anyone could read in the alert log
@@ -769,7 +754,6 @@ async def request_action(
         )
     if not sent:
         _pending.discard(code)
-        _issued.pop(code, None)
         return "Could not send the confirmation code to Telegram; nothing was run."
     return (
         f"Confirmation code sent to Telegram separately for {safe_label(service)} "
@@ -799,14 +783,6 @@ async def confirm_action(
     pending a wrong code counts for nothing (TR-032 changed TR-018's global
     lockout, which any caller could trip).
     """
-    issued = _issued.get(code) if isinstance(code, str) else None
-    if (
-        issued is not None
-        and now - issued <= ISSUED_MEMORY
-        and not _pending.live(code, now)
-    ):
-        # A real code, replayed or late: a mistake, not a guess.
-        return "That code was already used or has expired."
     try:
         redeemed = _pending.redeem(code, now)
     except Cancelled as exc:

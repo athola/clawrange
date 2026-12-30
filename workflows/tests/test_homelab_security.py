@@ -521,6 +521,25 @@ def test_code_is_single_use():
         store.redeem(code, NOW)
 
 
+def test_a_used_code_sent_again_is_no_guess_at_another():
+    """A client retrying after a lost reply must not cancel other changes."""
+    store = _store(attempts=3)
+    first, second = store.issue("a", NOW), store.issue("b", NOW)
+    assert store.redeem(first, NOW) == "a"
+    for _ in range(5):
+        with pytest.raises(codes_mod.InvalidCode, match="already used"):
+            store.redeem(first, NOW + timedelta(minutes=1))
+    assert store.redeem(second, NOW) == "b"
+
+
+def test_a_code_that_never_reached_the_owner_counts_as_a_guess():
+    store = _store(attempts=1)
+    lost, _ = store.issue("a", NOW), store.issue("b", NOW)
+    store.discard(lost)
+    with pytest.raises(codes_mod.InvalidCode, match="cancelled"):
+        store.redeem(lost, NOW)
+
+
 def test_oldest_code_is_evicted_past_max_pending():
     store = _store(max_pending=5)
     issued = [store.issue(i, NOW) for i in range(6)]

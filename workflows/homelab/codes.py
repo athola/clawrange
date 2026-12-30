@@ -10,6 +10,8 @@ guards two things: guessing, and a caller that floods the owner with codes.
   proposal cannot lock the owner out (unlike a global lockout).
   Guessing stays bounded: ``max_pending`` proposals x ``attempts`` guesses
   against a million codes.
+- A code issued a short while ago is no guess: sent again or late, it is
+  refused without counting against the others.
 - Issuing is limited: one code per ``min_interval`` and ``per_hour`` codes
   per rolling hour. A refused issue raises ``Throttled`` and stores nothing.
 
@@ -23,6 +25,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+
+ISSUED_MEMORY = timedelta(minutes=10)
+ISSUED_CAP = 50
 
 
 class Throttled(Exception):
@@ -76,6 +81,7 @@ class ConfirmationCodes:
         self.per_hour = per_hour
         self._pending: OrderedDict[str, _Entry] = OrderedDict()
         self._issued_at: list[datetime] = []
+        self._known: dict[str, datetime] = {}
         self.evicted = 0
 
     def __len__(self) -> int:
@@ -117,6 +123,7 @@ class ConfirmationCodes:
             code = f"{secrets.randbelow(1_000_000):06d}"
         self._pending[code] = _Entry(payload, now + self.ttl)
         self._issued_at.append(now)
+        self._remember(code, now)
         while len(self._pending) > self.max_pending:
             self._pending.popitem(last=False)
             self.evicted += 1
@@ -127,9 +134,17 @@ class ConfirmationCodes:
         self._purge(now)
         return isinstance(code, str) and code in self._pending
 
+    def _remember(self, code: str, now: datetime) -> None:
+        for old in [c for c, t in self._known.items() if now - t > ISSUED_MEMORY]:
+            del self._known[old]
+        self._known[code] = now
+        while len(self._known) > ISSUED_CAP:
+            self._known.pop(next(iter(self._known)))
+
     def discard(self, code: str) -> None:
         """Forget a code that could not be delivered (it still counts as sent)."""
         self._pending.pop(code, None)
+        self._known.pop(code, None)
 
     def redeem(self, code: Any, now: datetime) -> Any:
         """The payload for a live code, once. Raises InvalidCode."""
@@ -137,6 +152,9 @@ class ConfirmationCodes:
         entry = self._pending.pop(code, None) if isinstance(code, str) else None
         if entry is not None:
             return entry.payload
+        issued = self._known.get(code) if isinstance(code, str) else None
+        if issued is not None and now - issued <= ISSUED_MEMORY:
+            raise InvalidCode("That code was already used or has expired.")
         if not self._pending:
             raise InvalidCode("Invalid or expired code.")
         dropped = 0
