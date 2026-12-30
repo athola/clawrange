@@ -23,6 +23,10 @@ logger = logging.getLogger("clawrange.github")
 
 GITHUB_PAT = os.getenv("GITHUB_PAT", "")
 
+# githubkit waits forever by default, and a job that never ends blocks its
+# own later runs.
+HTTP_TIMEOUT_S = 20.0
+
 
 async def is_configured() -> bool:
     return bool(GITHUB_PAT)
@@ -68,11 +72,17 @@ def _get_client():
     """Get a githubkit GitHub client (sync, uses httpx internally)."""
     try:
         from githubkit import GitHub
+        from githubkit.retry import RETRY_SERVER_ERROR
     except ImportError:
         return None
-    if GITHUB_PAT:
-        return GitHub(GITHUB_PAT)
-    return GitHub()
+    # By default githubkit also sleeps out a rate limit, up to an hour. Its
+    # HTTP cache drops the timeout on the way to the network, so it is off.
+    return GitHub(
+        GITHUB_PAT or None,
+        timeout=HTTP_TIMEOUT_S,
+        auto_retry=RETRY_SERVER_ERROR,
+        http_cache=False,
+    )
 
 
 def _require_client():
