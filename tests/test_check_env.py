@@ -85,6 +85,12 @@ CHANGED = [
     "KEY=ab& # note",
     "KEY=pa$$word",
     'KEY="pa$$word"',
+    "KEY=pa$0word",
+    "KEY=pa$?word",
+    "KEY=pa$#word",
+    "KEY=pa$*word",
+    'KEY="pa$@word"',
+    "KEY=password$-",
     r"KEY=dom\user",
     r"KEY=a\ b",
 ]
@@ -172,8 +178,10 @@ def test_env_example_passes(tmp_path):
 
 
 def test_everything_that_sources_env_checks_it_first():
-    sources = re.compile(r"\. \./\.env\b")
+    sources = re.compile(r"\. (\./\.env\b|\"\$ENV_FILE\")")
     for path in [*ROOT.glob("scripts/*.sh"), *ROOT.glob("scripts/tests/*.sh")]:
         text = path.read_text()
         if hit := sources.search(text):
-            assert "check_env.sh .env" in text[: hit.start()], path.name
+            assert re.search(
+                r"check_env\.sh\"? (\.env|\"\$ENV_FILE\")", text[: hit.start()]
+            ), path.name

@@ -23,8 +23,13 @@ LISTS_FILE=${TODO_SMOKE_LISTS:-$ROOT/config/homelab/ha-local.yaml}
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 
-# shellcheck source=/dev/null
-if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+if [ -f "$ENV_FILE" ]; then
+  "$ROOT/scripts/check_env.sh" "$ENV_FILE" || exit 1
+  set -a
+  # shellcheck source=/dev/null
+  . "$ENV_FILE"
+  set +a
+fi
 BASE=${WORKFLOWS_BASE:-http://localhost:${WORKFLOWS_PORT:-5678}}
 : "${PROXY_AUTH_TOKEN:?PROXY_AUTH_TOKEN unset}" "${HA_URL:?HA_URL unset}" "${HA_TOKEN:?HA_TOKEN unset}"
 

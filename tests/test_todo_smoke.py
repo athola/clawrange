@@ -112,7 +112,7 @@ class Stub:
 def run(tmp_path):
     servers = []
 
-    def _run(bug: str = "", *args: str, seed: tuple[str, ...] = ()):
+    def _run(bug: str = "", *args: str, seed: tuple[str, ...] = (), dotenv: str = ""):
         stub = Stub(bug)
         stub.items[LISTS["shop"]].extend(seed)
 
@@ -156,9 +156,11 @@ def run(tmp_path):
         lists.write_text(
             "todo_lists:\n" + "".join(f"  {w}: {e}\n" for w, e in LISTS.items())
         )
+        env_file = tmp_path / "env"
+        env_file.write_text(dotenv)
         env = {
             "PATH": os.environ["PATH"],
-            "TODO_SMOKE_ENV": "/dev/null",
+            "TODO_SMOKE_ENV": str(env_file),
             "TODO_SMOKE_LISTS": str(lists),
             "WORKFLOWS_BASE": base,
             "HA_URL": base,
@@ -222,3 +224,11 @@ def test_dry_run_sends_nothing(run):
     assert proc.returncode == 0, proc.stderr
     assert stub.requests == 0
     assert "todo.stub_shop" in proc.stdout
+
+
+def test_an_env_line_the_shell_would_run_is_refused_not_run(run, tmp_path):
+    ran = tmp_path / "RAN"
+    proc, stub = run("", dotenv=f"A=1\nNOTE=$(touch {ran})\n")
+    assert proc.returncode != 0
+    assert "line 2: NOTE" in proc.stderr
+    assert not ran.exists() and stub.requests == 0
