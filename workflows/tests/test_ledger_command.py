@@ -87,6 +87,11 @@ def test_hours_undo_list_month_verify(rig):
     assert "ok" in rig.say("/ledger verify").lower()
 
 
+def test_undo_takes_the_id_as_the_replies_show_it(rig):
+    assert "Recorded #1" in rig.say("/ledger add 100 income acme")
+    assert "(reverses #1)" in rig.say("/ledger undo #1")
+
+
 def test_errors_are_plain_messages(rig):
     assert "cap" in rig.say("/ledger add 9999 income acme")
     assert "alias" in rig.say("/ledger add 5 income Acme")
@@ -197,7 +202,6 @@ def test_ledger_turns_never_go_upstream(rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("ZAI_API_KEY", "test-key")
     cmd = "/ledger add 450 income secretclient"
@@ -307,7 +311,6 @@ def test_a_ledger_line_in_history_never_goes_upstream(rig, msg, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     messages = [
         {"role": "user", "content": msg},

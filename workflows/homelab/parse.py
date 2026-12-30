@@ -21,6 +21,8 @@ from .models import (
 _ROW_START = re.compile(r"^\s*\d+(?:\s|$)")
 _PREFIX = re.compile(r"^\s*(\d+)\s*([A-Za-z]*)\s*$")
 _LOOSE_PREFIX = re.compile(r"^\s*(\d+)(?:\s+([A-Z]+)(?=\s))?\s*")
+# An index line that holds only a comment: its row is on the next line.
+_COMMENTED = re.compile(r"^(\s*\d+\s*[A-Za-z]*\s*);;;")
 _MAC = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 
 
@@ -71,21 +73,33 @@ def _tables(raw: str) -> list[tuple[list[str], list[dict[str, str]]]]:
     """RouterOS 7 ``print`` output: column names and rows of each table.
 
     Each row maps column name to cell text, plus ``#`` (the index) and
-    ``flags`` (the letters between index and first column).
+    ``flags`` (the letters between index and first column). A row's comment
+    (``;;; text``) is left out, whether it has a line of its own above the row
+    or follows the index with the row on the line below.
     """
     tables: list[tuple[list[str], list[dict[str, str]]]] = []
     header: tuple[list[str], list[int]] | None = None
+    index = ""  # of a commented row whose own line is still to come
     for line in raw.splitlines():
         line = line.rstrip()
         parsed = _parse_header(line) if line.lstrip().startswith("#") else None
         if parsed:
-            header = parsed
+            header, index = parsed, ""
             tables.append((parsed[0], []))
             continue
-        if header and _ROW_START.match(line):
-            row = _parse_row(line, *header)
-            if row:
-                tables[-1][1].append(row)
+        if not header or line.lstrip().startswith(";;;"):
+            continue
+        if commented := _COMMENTED.match(line):
+            index = commented.group(1)
+            continue
+        if index and line and not _ROW_START.match(line):
+            if line[: len(index)].strip():
+                line = f"{index.rstrip()} {line.lstrip()}"
+            else:
+                line = index + line[len(index) :]
+        index = ""
+        if _ROW_START.match(line) and (row := _parse_row(line, *header)):
+            tables[-1][1].append(row)
     return tables
 
 

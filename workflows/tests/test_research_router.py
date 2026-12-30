@@ -17,7 +17,7 @@ from reddit_search import RedditPost
 @pytest.fixture
 def project(brain_db):
     return brain_db.upsert_project(
-        "p", "o", "p", topics=[], subreddits=["x"], search_terms=[], posture=""
+        "p", "o", "p", topics=[], subreddits=["xx"], search_terms=[], posture=""
     )
 
 

@@ -18,7 +18,7 @@ from fractions import Fraction
 from typing import Any
 
 # Bump when fill or signal semantics change: a bump starts new tracks.
-FILL_MODEL_VERSION = 1
+FILL_MODEL_VERSION = 2
 RULE_ENGINE_VERSION = 1
 
 KNOWN_PAPER_RULES = frozenset({"sma_trend", "dual_momentum"})

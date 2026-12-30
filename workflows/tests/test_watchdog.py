@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+import state_file
 import watchdog
 
 
@@ -230,7 +231,7 @@ class TestRecoveryAndPersistence:
         monkeypatch.setattr(
             os, "replace", lambda a, b: (calls.append((a, b)), real(a, b))[1]
         )
-        watchdog._write_json(str(target), {"x": 2})
+        state_file.write_json(str(target), {"x": 2})
         assert calls == [(f"{target}.tmp", str(target))]
         assert json.loads(target.read_text()) == {"x": 2}
         assert not (tmp_path / "state.json.tmp").exists()

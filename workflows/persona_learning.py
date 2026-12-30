@@ -52,7 +52,16 @@ def _validate_learning(kind, content, source, target=""):
 
 
 def propose(brain_db, profile_name, kind, target, content, source):
+    """Queue a learning for approval and return its row.
+
+    One that is already pending or approved is not queued again: its row comes
+    back with ``duplicate`` set.
+    """
     content = _validate_learning(kind, content, source, target=target)
+    for row in brain_db.list_learnings(profile=profile_name):
+        same = (row["kind"], row["target"] or "", row["content"])
+        if same == (kind, target or "", content) and row["status"] != "rejected":
+            return {**row, "duplicate": True}
     task = brain_db.create_task(
         f"[DRAFT] persona {kind} enhancement ({target}): {content}",
         priority=3,
@@ -117,7 +126,8 @@ def export_overlay(brain_db, profile_name, existing=None):
     never seen are kept (the brain may serve another profile, or be fresh).
     An entry is dropped only when the brain rejected it and holds no
     approved copy; a pending re-proposal does not remove it. New approvals
-    are appended in the brain's order.
+    are appended in the brain's order. An entry that is not a mapping is kept
+    as it is: only the operator can say what it should have been.
     """
     rows = brain_db.list_learnings(profile=profile_name)
     statuses: dict[tuple, set] = {}
@@ -131,12 +141,14 @@ def export_overlay(brain_db, profile_name, existing=None):
 
     out = []
     for item in existing or []:
-        seen = statuses.get(_key(item), set())
+        seen = statuses.get(_key(item), set()) if isinstance(item, dict) else set()
         if "rejected" not in seen or "approved" in seen:
             out.append(item)
-    kept = {_key(e) for e in out}
+    kept = {(e.get("kind") or "persona", *_key(e)) for e in out if isinstance(e, dict)}
     for r in rows:
-        if r["status"] == "approved" and (r["target"], r["content"]) not in kept:
+        key = (r["kind"], r["target"], r["content"])
+        if r["status"] == "approved" and key not in kept:
+            kept.add(key)
             out.append(
                 {
                     "kind": r["kind"],
@@ -163,6 +175,8 @@ def scan_signals(brain_db, profile_name):
         if r["source"] == "signal":
             signalled.add(r["target"])
             continue
+        if not (r["target"] or "").strip():
+            continue  # chat feedback names no target, so it is not one topic
         by_target[r["target"]] = by_target.get(r["target"], 0) + 1
     out = []
     for target, count in by_target.items():
@@ -202,15 +216,14 @@ def load_overlay(profile_name):
     return learned
 
 
-def seed_overlay(brain_db, profile_name, overlay):
-    existing = {
-        (r["target"], r["content"])
-        for r in brain_db.list_learnings(profile=profile_name)
-    }
-    n = 0
+def valid_entries(overlay):
+    """The overlay's usable entries, each with its content stripped; the
+    others are named in the log. Boot and the host render share this, so both
+    skip the same ones."""
+    out = []
     for item in overlay or []:
         if not isinstance(item, dict):
-            _log.warning("seed_overlay skipping %r: not a mapping", item)
+            _log.warning("learned overlay: skipping %r: not a mapping", item)
             continue
         try:
             content = _validate_learning(
@@ -219,9 +232,21 @@ def seed_overlay(brain_db, profile_name, overlay):
                 item.get("source", "seed"),
                 target=item.get("target") or "",
             )
-        except ValueError as exc:
-            _log.warning("seed_overlay skipping invalid item %r: %s", item, exc)
+        except (ValueError, TypeError) as exc:
+            _log.warning("learned overlay: skipping invalid %r: %s", item, exc)
             continue
+        out.append({**item, "content": content})
+    return out
+
+
+def seed_overlay(brain_db, profile_name, overlay):
+    existing = {
+        (r["target"], r["content"])
+        for r in brain_db.list_learnings(profile=profile_name)
+    }
+    n = 0
+    for item in valid_entries(overlay):
+        content = item["content"]
         # Compare and store the stripped value, so trailing whitespace in
         # learned.yaml neither re-seeds on every boot nor reaches the render.
         key = (item.get("target"), content)

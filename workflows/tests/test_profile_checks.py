@@ -98,6 +98,60 @@ def test_unknown_ledger_key_is_refused(raw):
         _validate(raw)
 
 
+@pytest.mark.parametrize("block", ["identity", "ops"])
+def test_unknown_keys_of_mixed_types_are_named(raw, block):
+    raw["assistant"][block] = {1: "x", "nmae": "y"}
+    with pytest.raises(ProfileError, match=f"assistant.{block}.*'1', 'nmae'"):
+        _validate(raw)
+
+
+def test_unknown_outreach_channels_of_mixed_types_are_named(raw):
+    raw["outreach"] = {"venue_actions": {1: "x", "redit": "y"}}
+    with pytest.raises(ProfileError, match="'1', 'redit'"):
+        _validate(raw)
+
+
+@pytest.mark.parametrize("kind", ["api_key", "basic"])
+@pytest.mark.parametrize("value", ["KEY", ""])  # "" is an unset ${VAR}
+def test_auth_given_as_text_is_refused(raw, kind, value):
+    broken = {"kind": kind, kind: value}
+    source = copy.deepcopy(raw)
+    source["connectors"][0]["source"]["auth"] = broken
+    with pytest.raises(ProfileError, match=f"portal-leads.*{kind} must be a mapping"):
+        _validate(source)
+    raw["crm"]["rest"]["auth"] = broken
+    raw["crm"]["adapter"] = "rest"
+    with pytest.raises(ProfileError, match=f"crm.rest.auth.{kind} must be a mapping"):
+        _validate(raw)
+
+
+@pytest.mark.parametrize("path", ["/l/{lead_id}", "/l/{}", "/l/{id", "/l/{id.x}"])
+def test_update_path_with_another_placeholder_is_refused(raw, path):
+    leads = {"create": "POST /l", "list": "GET /l", "update": "PATCH /l/{id}"}
+    raw["crm"].update(adapter="rest", rest={"objects": {"leads": leads}})
+    _validate(raw)
+    leads["update"] = f"PATCH {path}"
+    with pytest.raises(ProfileError, match="leads.update.*{id}"):
+        _validate(raw)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("owner", "Dana"),
+        ("capabilities", "Sync leads"),
+        ("capabilities", [{"Sync": "leads"}]),
+        ("persona_markdown", ["You are"]),
+    ],
+)
+def test_assistant_fields_of_the_wrong_type_are_refused(raw, key, value):
+    raw["assistant"][key] = value
+    with pytest.raises(ProfileError, match=f"assistant.{key}"):
+        _validate(raw)
+    raw["assistant"][key] = None
+    _validate(raw)
+
+
 # ─── accepted ───────────────────────────────────────────────────────
 
 
@@ -110,6 +164,7 @@ def test_switching_the_adapter_to_rest_still_loads(raw):
     ("change", "word"),
     [
         (lambda r: _lead_mapping(r).update({"Mobile": "phone_number"}), "phone_number"),
+        (lambda r: r["crm"].update(adapter="rest"), "crm-digest"),
         (lambda r: _repeat(r["connectors"]), "portal-leads"),
         (lambda r: _repeat(r["seeds"]["schedules"]), "lead-sync"),
         (lambda r: _repeat(r["crm"]["query_templates"]), "new_leads_count"),

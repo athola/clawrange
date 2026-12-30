@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import telegram
@@ -36,14 +36,9 @@ _INCOME_REVIEW_CHECKLIST = (
 )
 
 
-def _income_review_checklist(profile_name: str | None = None) -> str:
+def _income_review_checklist(profile: tenant_profile.Profile) -> str:
     """The profile's `income_review.checklist`, else the generic default."""
-    try:
-        block = tenant_profile.load_profile(profile_name).raw.get("income_review")
-    except Exception as exc:
-        logger.warning("income_review: profile checklist unavailable: %s", exc)
-        return _INCOME_REVIEW_CHECKLIST
-    text = (block or {}).get("checklist")
+    text = (profile.raw.get("income_review") or {}).get("checklist")
     return (
         text.strip()
         if isinstance(text, str) and text.strip()
@@ -51,25 +46,17 @@ def _income_review_checklist(profile_name: str | None = None) -> str:
     )
 
 
-def _ledger_config(profile_name: str | None):
-    """The profile's ledger config, or None when it has no block.
-
-    Raises when the profile cannot be loaded: that is not "no ledger".
-    """
-    profile = tenant_profile.load_profile(profile_name)
-    return ledger_service.LedgerConfig.from_profile(profile)
-
-
 def _last_income_review_at(brain_db) -> str:
-    """created_at of the newest income review task, else 7 days ago."""
+    """created_at of the newest income review that was done or is being
+    worked on, "" when there is none. A cancelled or failed one reviewed
+    nothing, so its entries are still to come."""
     stamps = [
         t["created_at"]
-        for t in brain_db.list_tasks()
+        for status in ("completed", "active")
+        for t in brain_db.list_tasks(status=status)
         if (t.get("description") or "").startswith(INCOME_REVIEW_DESC)
     ]
-    if stamps:
-        return max(stamps)
-    return (datetime.now(UTC) - timedelta(days=7)).isoformat()
+    return max(stamps, default="")
 
 
 async def income_review_generator(
@@ -104,32 +91,35 @@ async def income_review_generator(
         return
 
     try:
-        cfg = _ledger_config(profile_name)
+        profile = tenant_profile.load_profile(profile_name)
+        cfg = ledger_service.LedgerConfig.from_profile(profile)
     except Exception as exc:
         # Queueing now would skip the ledger gate and drop its totals.
         logger.warning("income_review: profile unavailable: %s", exc)
         record(f"error: profile unavailable, no review queued: {describe(exc)[:160]}")
         return
-    description = f"{INCOME_REVIEW_DESC} — {_income_review_checklist(profile_name)}"
+    description = f"{INCOME_REVIEW_DESC} — {_income_review_checklist(profile)}"
     if cfg is not None:
         # TR-022: a review with nothing recorded is a nudge, decided here in
         # code, never an LLM draft. The task carries aggregates only.
         since = _last_income_review_at(brain_db)
+        when = f"since {since[:10]}" if since else "yet"
         if ledger_store.count_since(brain_db, since) == 0:
-            logger.info("income_review: no ledger entries since %s, nudging", since)
+            logger.info("income_review: no ledger entries %s, nudging", when)
             if not await telegram.notify(
-                f"No ledger entries since {since[:10]}. Log with /ledger add "
+                f"No ledger entries {when}. Log with /ledger add "
                 "<amount> income|expense <alias> (or /ledger hours <h> <alias>)."
             ):
                 logger.warning("income_review: telegram nudge failed")
-                record(f"FAILED telegram nudge (no ledger entries since {since[:10]})")
+                record(f"FAILED telegram nudge (no ledger entries {when})")
                 return
-            record(f"nudged: no ledger entries since {since[:10]}")
+            record(f"nudged: no ledger entries {when}")
             return
-        totals = ledger_store.totals(brain_db, since=since)
+        totals = ledger_store.totals(brain_db, since=since or None)
         lines = ledger_service.totals_lines(totals, cfg.currency)
-        description += f" Ledger since {since[:10]}: " + "; ".join(lines) + "."
-    paper_lines = _paper_lines(brain_db, profile_name)
+        covers = f" since {since[:10]}" if since else ", all entries"
+        description += f" Ledger{covers}: " + "; ".join(lines) + "."
+    paper_lines = _paper_lines(brain_db, profile)
     if paper_lines:
         description += (
             " Paper (simulated, never traded): " + "; ".join(paper_lines) + "."
@@ -150,20 +140,19 @@ async def income_review_generator(
 PAPER_TZ = "America/New_York"  # ETF days are US trading days (AC-3.4)
 
 
-def _paper_config(profile_name: str | None):
+def _paper_config(profile: tenant_profile.Profile):
     """The profile's validated paper config, or None when it has no block.
 
-    Raises when the profile cannot be loaded or the block is invalid: a
-    track record with a hole in it must not look like "nothing to do".
+    Raises when the block is invalid: a track record with a hole in it must
+    not look like "nothing to do".
     """
-    raw = tenant_profile.load_profile(profile_name).raw.get("paper")
-    return paper_models.parse_config(raw)
+    return paper_models.parse_config(profile.raw.get("paper"))
 
 
-def _paper_lines(brain_db, profile_name: str | None) -> list[str]:
+def _paper_lines(brain_db, profile: tenant_profile.Profile) -> list[str]:
     """Code-computed track aggregates for the review (AC-7.2), never fatal."""
     try:
-        cfg = _paper_config(profile_name)
+        cfg = _paper_config(profile)
         if cfg is None:
             return []
         lines = paper_service.summary_lines(brain_db, cfg)
@@ -209,7 +198,7 @@ async def paper_sleeves_generator(
                 logger.warning("paper_sleeves: telegram alert failed")
 
     try:
-        cfg = _paper_config(profile_name)
+        cfg = _paper_config(tenant_profile.load_profile(profile_name))
     except Exception as exc:
         reason = f"{type(exc).__name__}: {exc}"[:160]
         await finish(f"error: paper config: {reason}", "the config is invalid")

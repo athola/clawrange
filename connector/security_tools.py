@@ -27,7 +27,7 @@ from pydantic import Field
 DESTRUCTIVE = {**controls.DESTRUCTIVE, "idempotentHint": False}
 
 
-def register(mcp: FastMCP, call: Call) -> None:
+def _register_reads(mcp: FastMCP, call: Call) -> None:
     @mcp.tool(annotations=READ)
     async def security_status(
         new_device_days: Annotated[int, Field(ge=1, le=90)] = 7,
@@ -68,6 +68,8 @@ def register(mcp: FastMCP, call: Call) -> None:
         changes (each can be rolled back)."""
         return await call("GET", "/homelab/settings")
 
+
+def _register_changes(mcp: FastMCP, call: Call) -> None:
     @mcp.tool(annotations=DESTRUCTIVE)
     async def monitoring_change_propose(
         kind: Annotated[
@@ -134,3 +136,8 @@ def register(mcp: FastMCP, call: Call) -> None:
         if not SIX_DIGITS.fullmatch(code):
             raise ToolError("The code is 6 digits, as the owner read it in Telegram")
         return await call("POST", "/homelab/settings/confirm", json={"code": code})
+
+
+def register(mcp: FastMCP, call: Call) -> None:
+    _register_reads(mcp, call)
+    _register_changes(mcp, call)

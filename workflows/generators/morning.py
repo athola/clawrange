@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import statistics
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,11 @@ if TYPE_CHECKING:
     from reddit_search import RedditPost
 
 logger = logging.getLogger("clawrange.generators")
+
+
+# A popular-bonus pick has at least this many points, however quiet its
+# subreddit: new posts often have none, and twice a median of 0 is 0.
+MIN_POPULAR_SCORE = 5
 
 
 def _reddit_evidence(
@@ -59,29 +65,15 @@ async def morning_digest_generator(
     popularity_multiplier: float = 2.0,
     popular_bonus_cap: int = 2,
     schedule_id: str = "morning_digest",
+    profile_name: str | None = None,
     **kwargs,
 ) -> None:
     """Deliver the daily outreach rundown to Telegram.
 
-    The report combines Reddit picks (below) with the other channels
+    The report combines Reddit picks (`_pick_reddit`) with the other channels
     from `rundown.gather_other_channels` (Hacker News, GitHub issues,
     web search), an LLM synthesis, per-source health, and the subreddit
     coverage report.
-
-    Two-tier Reddit picks per project:
-    - Strict tier: posts whose title/snippet literally matches the
-      project's topics or search_terms. Capped at top_per_project,
-      ranked by relevance × log(score+1).
-    - Popular bonus tier: posts in one of the project's own subreddits
-      that lack a literal keyword hit but exceed an adaptive popularity
-      threshold (popularity_multiplier × that subreddit's median score
-      across this scan). Capped at popular_bonus_cap, ranked by raw
-      score. Marked with a ★ prefix in the digest so the operator can
-      tell them apart from strict picks.
-
-    The adaptive threshold makes the bonus tier fair across busy and
-    quiet subs: r/resumes' "popular" bar is far lower than
-    r/ClaudeCode's, but each gets the same relative treatment.
 
     Filters posts already surfaced for that project via scan_cache.
     Marks every delivered post as `seen` so tomorrow's digest won't
@@ -96,6 +88,83 @@ async def morning_digest_generator(
     )
     if plan is None:
         return
+    projects, _, _ = plan
+
+    reddit = await _pick_reddit(
+        brain_db, plan, top_per_project, popularity_multiplier, popular_bonus_cap
+    )
+
+    # Non-curated subs that crossed the auto-promote threshold since the
+    # last digest. The report names them, and only a delivered report
+    # promotes them: otherwise a failed send changes the project's list and
+    # the owner is never told.
+    promotions = _find_promotions(brain_db, projects)
+
+    report, evidence, synthesis = await _compose_digest(
+        brain_db, projects, reddit, promotions, profile_name
+    )
+    sent, total = await telegram.notify_long(report)
+
+    # The status row is how "did it arrive?" gets answered later, so it
+    # records delivery, not just that the cron fired.
+    counts = (
+        f"{len(evidence)} items, "
+        f"{sum(len(v) for v in reddit.by_project.values())} reddit picks, "
+        f"{len(promotions) if sent == total else 0} promoted, "
+        f"synthesis {'ok' if synthesis else 'off'}"
+    )
+    status = common._delivery_status(sent, total, counts)
+    common._record_status(brain_db, schedule_id, status)
+
+    if sent < total:
+        logger.warning("morning_digest: %s; not marking seen", status)
+        return
+
+    _mark_digest_delivered(
+        brain_db,
+        [p["slug"] for p in projects],
+        reddit.by_project,
+        reddit.emerging,
+    )
+    _promote_subreddits(brain_db, promotions)
+    logger.info("morning_digest: %s", status)
+
+
+@dataclass
+class _RedditPicks:
+    """What Reddit gave this digest, and how its searches went."""
+
+    # Strict picks then bonus picks per project, as (post, is_bonus) pairs.
+    by_project: dict[str, list[tuple[RedditPost, bool]]]
+    # Picks from subreddits outside the project's list.
+    emerging: dict[str, list[RedditPost]]
+    health: reddit_search.SearchHealth
+
+
+async def _pick_reddit(
+    brain_db,
+    plan: tuple[list[dict], list[str], dict[str, set[str]]],
+    top_per_project: int,
+    popularity_multiplier: float,
+    popular_bonus_cap: int,
+) -> _RedditPicks:
+    """Search Reddit for the digest's picks. `plan` is `_scan_plan`'s.
+
+    Two-tier Reddit picks per project:
+    - Strict tier: posts whose title/snippet literally matches the
+      project's topics or search_terms. Capped at top_per_project,
+      ranked by relevance × (1 + log(max(score, 1))).
+    - Popular bonus tier: posts in one of the project's own subreddits
+      that lack a literal keyword hit but exceed an adaptive popularity
+      threshold (popularity_multiplier × that subreddit's median score
+      across this scan, and at least MIN_POPULAR_SCORE). Capped at
+      popular_bonus_cap, ranked by raw score. Marked with a ★ prefix in
+      the digest so the operator can tell them apart from strict picks.
+
+    The adaptive threshold makes the bonus tier fair across busy and
+    quiet subs: r/resumes' "popular" bar is far lower than
+    r/ClaudeCode's, but each gets the same relative treatment.
+    """
     projects, scan_subreddits, project_sub_sets = plan
 
     # One tally across every Reddit call this run, so the report can say
@@ -121,34 +190,39 @@ async def morning_digest_generator(
     # that match relevance get tagged emerging — surfaced in their own
     # 🆕 section AND, once delivered, recorded as hits in subreddit_stats
     # so they accumulate toward the auto-promote threshold (≥5 hits in 14d).
-    emerging_picks_by_project = await _discover_emerging(
+    emerging = await _discover_emerging(
         brain_db,
         projects,
         project_sub_sets,
         health=health,
         taken={p.id for picks in picks_by_project.values() for p, _ in picks},
     )
+    return _RedditPicks(picks_by_project, emerging, health)
 
-    # Non-curated subs that crossed the auto-promote threshold since the
-    # last digest. The report names them, and only a delivered report
-    # promotes them: otherwise a failed send changes the project's list and
-    # the owner is never told.
-    promotions = _find_promotions(brain_db, projects)
 
+async def _compose_digest(
+    brain_db,
+    projects: list[dict],
+    reddit: _RedditPicks,
+    promotions: list[tuple[str, str]],
+    profile_name: str | None,
+) -> tuple[str, list[rundown.Evidence], str | None]:
+    """Add the other channels and the synthesis to the Reddit picks.
+    Returns the report, its evidence and the synthesis (None when off)."""
     # Evidence from every channel. Reddit picks keep their tiering; the
     # other channels degrade independently so one outage never empties
     # the report.
     evidence: list[rundown.Evidence] = []
     for project in projects:
         slug = project["slug"]
-        for post, is_bonus in picks_by_project.get(slug, []):
+        for post, is_bonus in reddit.by_project.get(slug, []):
             evidence.append(_reddit_evidence(project, post, is_bonus, "Reddit"))
-        for post in emerging_picks_by_project.get(slug, []):
+        for post in reddit.emerging.get(slug, []):
             evidence.append(_reddit_evidence(project, post, False, "🆕 Emerging subs"))
-    policy = _outreach_policy(kwargs.get("profile_name"))
+    policy = _outreach_policy(profile_name)
     other, statuses = await rundown.gather_other_channels(projects, policy)
     evidence = rundown.assign_refs(projects, evidence + other)
-    statuses.insert(0, rundown.reddit_status(health))
+    statuses.insert(0, rundown.reddit_status(reddit.health))
     synthesis = await rundown.synthesize(projects, evidence, policy)
 
     report = rundown.build_report(
@@ -160,31 +234,7 @@ async def morning_digest_generator(
         now=datetime.now(UTC),
         policy=policy,
     )
-    sent, total = await telegram.notify_long(report)
-
-    # The status row is how "did it arrive?" gets answered later, so it
-    # records delivery, not just that the cron fired.
-    counts = (
-        f"{len(evidence)} items, "
-        f"{sum(len(v) for v in picks_by_project.values())} reddit picks, "
-        f"{len(promotions) if sent == total else 0} promoted, "
-        f"synthesis {'ok' if synthesis else 'off'}"
-    )
-    status = common._delivery_status(sent, total, counts)
-    common._record_status(brain_db, schedule_id, status)
-
-    if sent < total:
-        logger.warning("morning_digest: %s; not marking seen", status)
-        return
-
-    _mark_digest_delivered(
-        brain_db,
-        [p["slug"] for p in projects],
-        picks_by_project,
-        emerging_picks_by_project,
-    )
-    _promote_subreddits(brain_db, promotions)
-    logger.info("morning_digest: %s", status)
+    return report, evidence, synthesis
 
 
 async def _collect_digest_candidates(
@@ -193,13 +243,14 @@ async def _collect_digest_candidates(
     scan_subreddits: list[str],
     project_sub_sets: dict[str, set[str]],
     health: reddit_search.SearchHealth,
-) -> tuple[dict[str, tuple[dict, RedditPost, float, bool]], dict[str, list[int]]]:
+) -> tuple[dict[str, tuple[dict, RedditPost, float, bool]], dict[str, dict[str, int]]]:
     """Search each project's queries and route every unseen post to the
     project it fits best. Returns that best-fit map (post id to project,
-    post, relevance, sub affinity) and the known scores per subreddit."""
+    post, relevance, sub affinity) and the known scores per subreddit, by post id."""
     # Track all post scores per subreddit so we can compute adaptive
-    # popularity thresholds (popularity_multiplier × median).
-    scores_by_sub: dict[str, list[int]] = {}
+    # popularity thresholds (popularity_multiplier × median). By post id: a
+    # post that several queries find is one sample.
+    scores_by_sub: dict[str, dict[str, int]] = {}
 
     # Per-post-id best-fit map: rel + tiny sub-affinity bump for tiebreaks
     # so a sub-affinity-only post lands in the project that subscribes to
@@ -211,10 +262,8 @@ async def _collect_digest_candidates(
         topics = project_list(project, "topics")
         terms = project_list(project, "search_terms")
         # Cap query fan-out: pick top 3 search terms (or fall back to
-        # topics) so we don't hammer the Reddit API on every boot.
-        queries = (terms or topics or [slug])[:3]
-
-        for query in queries:
+        # topics) so one run doesn't hammer the Reddit API.
+        for query in rundown.queries(project, 3):
             try:
                 posts = await reddit_search.search_subreddits(
                     query,
@@ -237,9 +286,8 @@ async def _collect_digest_candidates(
                 # Feed posts have no score; a median of zeros would make
                 # every one of them a "popular" bonus pick.
                 if post.engagement_known:
-                    scores_by_sub.setdefault(post.subreddit.lower(), []).append(
-                        post.score
-                    )
+                    scores = scores_by_sub.setdefault(post.subreddit.lower(), {})
+                    scores[post.id] = post.score
                 if brain_db.is_seen("reddit_post", post.id, slug):
                     continue
                 rel = post_picks._score_relevance(post, topics, terms)
@@ -263,7 +311,7 @@ async def _collect_digest_candidates(
 def _tier_digest_picks(
     projects: list[dict],
     best_for_post: dict[str, tuple[dict, RedditPost, float, bool]],
-    scores_by_sub: dict[str, list[int]],
+    scores_by_sub: dict[str, dict[str, int]],
     top_per_project: int,
     popularity_multiplier: float,
     popular_bonus_cap: int,
@@ -273,7 +321,10 @@ def _tier_digest_picks(
     # Adaptive popularity thresholds per subreddit. Need at least 3
     # samples for a stable median; otherwise no bonus picks from that sub.
     sub_thresholds: dict[str, float] = {
-        sub: popularity_multiplier * statistics.median(scores)
+        sub: max(
+            popularity_multiplier * statistics.median(scores.values()),
+            MIN_POPULAR_SCORE,
+        )
         for sub, scores in scores_by_sub.items()
         if len(scores) >= 3
     }
@@ -315,19 +366,14 @@ def _mark_digest_delivered(
 ) -> None:
     """After a full delivery: never resurface these posts, and count their
     subreddits' hits toward curation and auto-promotion.
-
-    A post is marked seen for every project (`slugs`), as the pulse does:
-    marked for its owner alone, it comes back tomorrow under the next one.
     """
     for slug, picks in picks_by_project.items():
         for post, _is_bonus in picks:
-            for s in slugs:
-                brain_db.mark_seen("reddit_post", post.id, s)
+            common.mark_seen_everywhere(brain_db, "reddit_post", post.id, slugs)
             brain_db.record_subreddit_hit(post.subreddit, slug)
     for slug, emerging_posts in emerging_picks_by_project.items():
         for post in emerging_posts:
-            for s in slugs:
-                brain_db.mark_seen("reddit_post", post.id, s)
+            common.mark_seen_everywhere(brain_db, "reddit_post", post.id, slugs)
             brain_db.record_subreddit_search(post.subreddit, slug, is_curated=False)
             brain_db.record_subreddit_hit(post.subreddit, slug)
 
@@ -459,11 +505,11 @@ def _render_subreddit_report(
             f"r/{r['subreddit']} → {r['project_slug']} ({r['hits']} hits)"
             for r in top_yields
         )
-        parts.append(f"Top yield: {yields_str}.")
+        parts.append(f"Top yield: {rundown._escape_md(yields_str)}.")
     if newly_promoted:
         promoted_str = ", ".join(f"r/{sub} → {slug}" for slug, sub in newly_promoted)
         parts.append(
-            f"🆕 Newly promoted to curated: {promoted_str}. "
+            f"🆕 Newly promoted to curated: {rundown._escape_md(promoted_str)}. "
             f"These subs hit ≥5 relevant posts in the last 14 days "
             f"and are now part of the project's standing scan list."
         )

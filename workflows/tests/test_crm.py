@@ -8,13 +8,6 @@ from crm import get_adapter
 from crm.sqlite_adapter import SQLiteCRM
 
 
-@pytest.fixture()
-def crm(tmp_path):
-    c = SQLiteCRM(str(tmp_path / "crm.db"))
-    c.init()
-    return c
-
-
 def _lead(email, **kw):
     base = {"name": "X", "email": email, "source": "portal"}
     base.update(kw)
@@ -319,6 +312,8 @@ def test_rest_run_template_raises_documented():
             {"Authorization": "Basic dTpw"},
         ),
         ({"kind": "bearer"}, {}),
+        # Unset ${VAR}s resolve to "": no login, rather than an empty one.
+        ({"kind": "basic", "basic": {"username": "", "password": ""}}, {}),
         (None, {}),
     ],
 )

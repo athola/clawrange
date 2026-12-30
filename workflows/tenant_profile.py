@@ -204,6 +204,26 @@ def _validate_name(profile: Profile) -> None:
         )
 
 
+def _mapping(block: Any, where: str, allowed: set[str]) -> dict:
+    """``block`` if it is a mapping with only ``allowed`` keys."""
+    if not isinstance(block, dict):
+        raise ProfileError(f"{where} must be a mapping")
+    unknown = set(block) - allowed
+    if unknown:
+        raise ProfileError(
+            f"{where} has unknown keys {sorted(map(str, unknown))} "
+            f"(known: {sorted(allowed)})"
+        )
+    return block
+
+
+def _positive(value: Any, where: str, kind: Any = int) -> None:
+    # A bool is an int to Python.
+    if isinstance(value, bool) or not isinstance(value, kind) or value <= 0:
+        noun = "integer" if kind is int else "number"
+        raise ProfileError(f"{where} must be a positive {noun}, got {value!r}")
+
+
 def _warn_repeated(what: str, names: list) -> None:
     for name in sorted({str(n) for n in names if names.count(n) > 1}):
         logger.warning("profile: %s '%s' is repeated; the first is used", what, name)
@@ -224,6 +244,7 @@ def _validate_connectors(profile: Profile) -> None:
                 f"connector '{c.get('id')}' has unknown auth kind '{auth}'"
             )
         _validate_source_auth(c.get("id"), src, auth)
+        _validate_static_auth(f"connector '{c.get('id')}' auth", src.get("auth"))
         transform = c.get("transform")
         if transform and transform.get("kind") not in KNOWN_TRANSFORM_KINDS:
             raise ProfileError(
@@ -245,14 +266,7 @@ def _validate_connectors(profile: Profile) -> None:
 def _validate_identity(identity: Any) -> None:
     if identity is None:
         return
-    if not isinstance(identity, dict):
-        raise ProfileError("assistant.identity must be a mapping")
-    unknown = set(identity) - IDENTITY_FIELDS
-    if unknown:
-        raise ProfileError(
-            f"assistant.identity has unknown keys {sorted(unknown)} "
-            f"(known: {sorted(IDENTITY_FIELDS)})"
-        )
+    _mapping(identity, "assistant.identity", IDENTITY_FIELDS)
     emoji = identity.get("emoji", "")
     if emoji and len(str(emoji)) > EMOJI_MAX_LEN:
         raise ProfileError("assistant.identity.emoji is too long")
@@ -272,6 +286,7 @@ def _validate_crm(profile: Profile) -> None:
         _validate_template_runs(template, sql=adapter == "sqlite")
     _warn_repeated("crm template", [t["name"] for t in profile.query_templates()])
     if adapter == "rest":
+        _validate_static_auth("crm.rest.auth", (crm.get("rest") or {}).get("auth"))
         _validate_rest_endpoints(profile)
 
 
@@ -338,6 +353,12 @@ def _validate_crm_schedule(profile: Profile, s: dict) -> None:
         )
     if s.get("kind") != "crm_digest":
         return
+    if profile.crm.get("adapter") == "rest":
+        logger.warning(
+            "profile: schedule '%s' (crm_digest) will only report errors: the "
+            "rest CRM runs no query templates",
+            s.get("id"),
+        )
     queries = (s.get("kwargs") or {}).get("queries") or []
     problems = []
     for name in queries:
@@ -373,6 +394,18 @@ def _validate_source_auth(cid: Any, src: dict, auth: str) -> None:
         raise ProfileError(
             f"connector '{cid}' auth kind login_form needs a login_scrape source"
         )
+
+
+def _validate_static_auth(where: str, auth: dict | None) -> None:
+    """``api_key: ${KEY}`` in place of ``{header, value}`` reads as text, and
+    the header builder would fail on it at every request."""
+    kind = (auth or {}).get("kind")
+    if kind not in ("api_key", "basic"):
+        return
+    block = (auth or {}).get(kind)
+    if block is not None and not isinstance(block, dict):
+        fields = "header, value" if kind == "api_key" else "username, password"
+        raise ProfileError(f"{where}.{kind} must be a mapping ({fields})")
 
 
 def _validate_sqlite_sink(cid: Any, sink: dict) -> None:
@@ -418,6 +451,7 @@ def _validate_rest_endpoints(profile: Profile) -> None:
                     f"crm.rest.objects.{obj}.{action} must be 'METHOD /path', "
                     f"got {endpoint!r}"
                 )
+        _validate_update_path(obj, (actions or {}).get("update"))
     if not objects:  # not configured yet, like an unset ${VAR}
         return
     for c in profile.connectors:
@@ -430,14 +464,29 @@ def _validate_rest_endpoints(profile: Profile) -> None:
                 )
 
 
+def _validate_update_path(obj: Any, endpoint: str | None) -> None:
+    """The adapter fills in ``{id}`` and nothing else."""
+    try:
+        (endpoint or "").format(id="1")
+    except (LookupError, ValueError, AttributeError) as exc:
+        raise ProfileError(
+            f"crm.rest.objects.{obj}.update may hold {{id}} as its only "
+            f"placeholder, got {endpoint!r}"
+        ) from exc
+
+
 def _validate_assistant_text(assistant: dict) -> None:
     """Persona fields are substituted into templates as text: null or a
     non-string would raise on every render, and a blank name renders an
     assistant with no name. A blank role or channel renders its default, and
     an empty avatar is fine (no avatar)."""
+    if not isinstance(assistant.get("owner") or {}, dict):
+        raise ProfileError("assistant.owner must be a mapping (name, org, context)")
+    if not _is_str_list(assistant.get("capabilities") or []):
+        raise ProfileError("assistant.capabilities must be a list of text")
     if "name" in assistant and not _non_blank(assistant["name"]):
         raise ProfileError("assistant.name must be non-empty text")
-    for key in ("role", "channel"):
+    for key in ("role", "channel", "persona_markdown"):
         if not isinstance(assistant.get(key) or "", str):
             raise ProfileError(f"assistant.{key} must be text")
     identity = assistant.get("identity") or {}
@@ -530,14 +579,7 @@ def _validate_ops(block: Any) -> None:
     ``workspace-<agent>``) and an optional display name."""
     if block is None:
         return
-    if not isinstance(block, dict):
-        raise ProfileError("assistant.ops must be a mapping")
-    unknown = set(block) - OPS_FIELDS
-    if unknown:
-        raise ProfileError(
-            f"assistant.ops has unknown keys {sorted(unknown)} "
-            f"(known: {sorted(OPS_FIELDS)})"
-        )
+    _mapping(block, "assistant.ops", OPS_FIELDS)
     agent = block.get("agent")
     if not isinstance(agent, str) or not _AGENT_ID_RE.fullmatch(agent):
         raise ProfileError(
@@ -579,14 +621,7 @@ def _validate_ledger(block: Any) -> None:
     fails here, not on the first /ledger command."""
     if block is None:
         return
-    if not isinstance(block, dict):
-        raise ProfileError("ledger must be a mapping (books, currency, max_amount)")
-    unknown = set(block) - {"books", "currency", "max_amount"}
-    if unknown:
-        raise ProfileError(
-            f"ledger has unknown keys {sorted(map(str, unknown))} "
-            "(known: books, currency, max_amount)"
-        )
+    _mapping(block, "ledger", {"books", "currency", "max_amount"})
     books = block.get("books")
     if not _is_str_list(books) or not books or not set(books) <= KNOWN_LEDGER_BOOKS:
         raise ProfileError(
@@ -595,9 +630,7 @@ def _validate_ledger(block: Any) -> None:
     currency = block.get("currency", "USD")
     if not (isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency)):
         raise ProfileError("ledger.currency must be a 3-letter code like USD")
-    cap = block.get("max_amount", 100000)
-    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
-        raise ProfileError("ledger.max_amount must be a positive whole number")
+    _positive(block.get("max_amount", 100000), "ledger.max_amount")
 
 
 def _validate_paper(block: Any) -> None:
@@ -624,7 +657,7 @@ def _validate_outreach(block: Any) -> None:
     unknown = set(venues) - KNOWN_OUTREACH_CHANNELS
     if unknown:
         raise ProfileError(
-            f"outreach.venue_actions channels {sorted(unknown)} are unknown "
+            f"outreach.venue_actions channels {sorted(map(str, unknown))} are unknown "
             f"(known: {sorted(KNOWN_OUTREACH_CHANNELS)})"
         )
     if not _is_str_list(block.get("banned_actions") or []):
@@ -645,12 +678,8 @@ def _validate_deal_policy(block: dict) -> None:
             f"homelab_deals.too_good_share must be between 0 and 1, got {share!r}"
         )
     cap = block.get("max_per_target")
-    if cap is not None and (
-        isinstance(cap, bool) or not isinstance(cap, int) or cap < 1
-    ):
-        raise ProfileError(
-            f"homelab_deals.max_per_target must be a positive integer, got {cap!r}"
-        )
+    if cap is not None:
+        _positive(cap, "homelab_deals.max_per_target")
     flags = block.get("red_flags") or {}
     if not isinstance(flags, dict) or not all(_is_str_list(v) for v in flags.values()):
         raise ProfileError("homelab_deals.red_flags must map a label -> [phrases]")
@@ -690,28 +719,13 @@ HOMELAB_CENSUS_KEYS = {"url", "max_age_hours"}
 
 def _homelab_section(block: dict, key: str, allowed: set[str]) -> dict:
     section = block.get(key)
-    if section is None:
-        return {}
-    if not isinstance(section, dict):
-        raise ProfileError(f"homelab.{key} must be a mapping")
-    unknown = set(section) - allowed
-    if unknown:
-        raise ProfileError(
-            f"homelab.{key} has unknown keys {sorted(map(str, unknown))} "
-            f"(known: {sorted(allowed)})"
-        )
-    return section
+    return {} if section is None else _mapping(section, f"homelab.{key}", allowed)
 
 
 def _homelab_positive(where: str, section: dict, keys: tuple[str, ...]) -> None:
     for key in keys:
-        value = section.get(key)
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise ProfileError(
-                f"homelab.{where}{key} must be a positive integer, got {value!r}"
-            )
+        if section.get(key) is not None:
+            _positive(section[key], f"homelab.{where}{key}")
 
 
 def _validate_homelab(block: Any) -> None:
@@ -722,14 +736,7 @@ def _validate_homelab(block: Any) -> None:
     """
     if block is None:
         return
-    if not isinstance(block, dict):
-        raise ProfileError("homelab must be a mapping")
-    unknown = set(block) - HOMELAB_TOP_KEYS
-    if unknown:
-        raise ProfileError(
-            f"homelab has unknown keys {sorted(map(str, unknown))} "
-            f"(known: {sorted(HOMELAB_TOP_KEYS)})"
-        )
+    _mapping(block, "homelab", HOMELAB_TOP_KEYS)
     _homelab_positive("", block, ("source_down_after",))
     ha = _homelab_section(block, "home_assistant", HOMELAB_HA_KEYS)
     kuma = _homelab_section(block, "kuma", HOMELAB_KUMA_KEYS)
@@ -774,19 +781,10 @@ def _validate_homelab_deals(block: dict | None) -> None:
         if not name or not t.get("query"):
             raise ProfileError(f"homelab_deals target {t!r} needs name and query")
         price = t.get("max_price_great")
-        if isinstance(price, bool) or not isinstance(price, int | float) or price <= 0:
-            raise ProfileError(
-                f"homelab_deals target '{name}' max_price_great must be a "
-                f"positive number, got {price!r}"
-            )
+        _positive(price, f"homelab_deals target '{name}' max_price_great", int | float)
         parts = t.get("parts_cost")
-        if parts is not None and (
-            isinstance(parts, bool) or not isinstance(parts, int | float) or parts <= 0
-        ):
-            raise ProfileError(
-                f"homelab_deals target '{name}' parts_cost must be a "
-                f"positive number, got {parts!r}"
-            )
+        if parts is not None:
+            _positive(parts, f"homelab_deals target '{name}' parts_cost", int | float)
         need = t.get("need", "want")
         if need not in ("need", "want", "watch"):
             raise ProfileError(
@@ -951,21 +949,6 @@ def operator_timezone(
     return tz
 
 
-# Generators that act on one profile's data take it as kwargs.profile_name.
-_PROFILE_SCOPED_KINDS = {"persona_reflect"}
-
-
-def _default_profile_name(raw: dict, name: str) -> None:
-    """Fill ``profile_name`` for profile-scoped schedules from the directory,
-    so a ``cp -r`` copy of a profile works under its own name."""
-    for s in (raw.get("seeds") or {}).get("schedules") or []:
-        if isinstance(s, dict) and s.get("kind") in _PROFILE_SCOPED_KINDS:
-            kwargs = s.get("kwargs") or {}
-            if isinstance(kwargs, dict):
-                kwargs.setdefault("profile_name", name)
-                s["kwargs"] = kwargs
-
-
 def load_profile(
     name: str | None = None,
     *,
@@ -994,7 +977,6 @@ def load_profile(
     if not isinstance(raw, dict):
         raise ProfileError(f"profile {name} is not a YAML mapping")
     raw = resolve_env(raw, env)
-    _default_profile_name(raw, name)
 
     profile = Profile(name=name, raw=raw)
     if validate_profile:

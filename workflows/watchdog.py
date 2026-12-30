@@ -21,7 +21,6 @@ closed, so a stale stamp is not an outage. Nor is time this process did not
 run (the machine slept): silence is then counted from the first pass after it.
 """
 
-import json
 import logging
 import os
 import time
@@ -31,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 import telegram
 import tenant_profile
+from state_file import heartbeat_seen_path, read_json, write_json
 
 logger = logging.getLogger("clawrange.watchdog")
 
@@ -79,10 +79,6 @@ def _parse_window(raw: str) -> tuple[int, int] | None:
 def _active_window() -> tuple[int, int]:
     """HEARTBEAT_WATCH_ACTIVE, else 8-20 (also when it is malformed)."""
     return _parse_window(os.getenv("HEARTBEAT_WATCH_ACTIVE", "")) or DEFAULT_WINDOW
-
-
-def _seen_path() -> str:
-    return os.getenv("HEARTBEAT_SEEN_PATH", "/data/heartbeat_seen.json")
 
 
 def _state_path() -> str:
@@ -139,21 +135,10 @@ def stalled(
     return (now_ts - _silent_since(last_seen, now_dt, awake_since)) >= STALL_SECS
 
 
-def _read_json(path: str) -> dict:
+def _write_state(state: dict) -> bool:
+    path = _state_path()
     try:
-        with open(path) as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _write_json(path: str, data: dict) -> bool:
-    tmp = f"{path}.tmp"
-    try:
-        with open(tmp, "w") as fh:
-            json.dump(data, fh)
-        os.replace(tmp, path)  # atomic: a crash never leaves half a file
+        write_json(path, state)
     except OSError as exc:
         logger.warning("watchdog state write failed (%s): %s", path, exc)
         return False
@@ -179,9 +164,32 @@ def _note_pass(state: dict, now_ts: float) -> float | None:
     gap = last is not None and now_ts - last > PASS_GAP_SECS
     state["last_pass_ts"] = now_ts
     state["awake_since"] = now_ts if gap else awake
-    if not _write_json(_state_path(), state):
+    if not _write_state(state):
         return awake
     return state["awake_since"]
+
+
+def _describe_stall(
+    seen: float | None, arrived: float | None, minutes: int | None
+) -> tuple[str, str]:
+    """What is wrong, and which container to look at.
+
+    ``seen`` is the last completed heartbeat, ``arrived`` the last one that
+    reached the proxy.
+    """
+    hint = "check the OpenClaw container (docker logs msp-openclaw)"
+    if seen is None and arrived is None:
+        detail = "no heartbeat has ever been recorded"
+    elif arrived is not None and (seen is None or float(arrived) > float(seen)):
+        since = f" for {minutes}m" if minutes is not None else ""
+        detail = (
+            f"heartbeats arrive but have not completed{since} during active "
+            "hours (the workflows heartbeat handler is failing)"
+        )
+        hint = "check the workflows container (docker logs msp-workflows)"
+    else:
+        detail = f"no heartbeat for {minutes}m during active hours"
+    return detail, hint
 
 
 async def check(
@@ -202,13 +210,13 @@ async def check(
     if notify is None:
         notify = telegram.notify
 
-    stamp = _read_json(_seen_path())
+    stamp = read_json(heartbeat_seen_path())
     arrived = stamp.get("ts")
     # The completion stamp is written at the end of a successful heartbeat;
     # a handler that raises keeps the arrival stamp fresh but not this one.
     # Files written before it existed only carry "ts".
     seen = stamp.get("done_ts") if "done_ts" in stamp else arrived
-    state = _read_json(_state_path())
+    state = read_json(_state_path())
     last_alert = state.get("last_alert_ts")
     alerting = bool(state.get("alerting"))
     awake_since = _note_pass(state, now_ts)
@@ -234,7 +242,7 @@ async def check(
                 logger.warning("watchdog: recovery notice not delivered; retrying")
                 return None
             state.update(alerting=False, last_alert_ts=None)
-            _write_json(_state_path(), state)
+            _write_state(state)
             return "recovered"
         return None
 
@@ -247,25 +255,13 @@ async def check(
         if seen is None
         else int((now_ts - _silent_since(seen, now_dt, awake_since)) // 60)
     )
-    hint = "check the OpenClaw container (docker logs msp-openclaw)"
-    if seen is None and arrived is None:
-        detail = "no heartbeat has ever been recorded"
-    elif arrived is not None and (seen is None or float(arrived) > float(seen)):
-        since = f" for {minutes}m" if minutes is not None else ""
-        detail = (
-            f"heartbeats arrive but have not completed{since} during active "
-            "hours (the workflows heartbeat handler is failing)"
-        )
-        hint = "check the workflows container (docker logs msp-workflows)"
-    else:
-        detail = f"no heartbeat for {minutes}m during active hours"
-
+    detail, hint = _describe_stall(seen, arrived, minutes)
     ok = await notify(
         f"Heartbeat watchdog: {detail}. Telegram digests are stalled — {hint}."
     )
     if ok:
         state.update(alerting=True, last_alert_ts=now_ts)
-        _write_json(_state_path(), state)
+        _write_state(state)
         return "realerted" if alerting else "alerted"
     # State unchanged, so the next pass retries the alert.
     logger.warning("watchdog: stall alert not delivered (%s); retrying", detail)

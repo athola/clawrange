@@ -181,8 +181,10 @@ def handle(args: str, *, db: Any, cfg: LedgerConfig | None, today: date) -> str:
             return _add(db, cfg, rest, today)
         if verb == "hours":
             return _hours(db, cfg, rest, today)
-        if verb == "undo" and len(rest) == 1 and _INT_RE.fullmatch(rest[0]):
-            result = store.reverse(db, int(rest[0]), today=today)
+        # Replies show ids as #12, so that form is accepted back.
+        entry = rest[0].removeprefix("#") if len(rest) == 1 else ""
+        if verb == "undo" and _INT_RE.fullmatch(entry):
+            result = store.reverse(db, int(entry), today=today)
             row = store.get(db, result["id"]) or {}
             return "Recorded " + _entry_line(row)
         if verb == "list" and len(rest) <= 1:

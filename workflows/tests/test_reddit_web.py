@@ -656,7 +656,7 @@ class TestWebPulse:
     async def test_one_failed_project_is_not_an_outage(
         self, web_pulse, brain_db, monkeypatch
     ):
-        brain_db.upsert_project("other", "o", "r", topics=["x"], subreddits=["a"])
+        brain_db.upsert_project("other", "o", "r", topics=["x"], subreddits=["aa"])
 
         async def fake(query, *a, **kw):
             # skrills' search works; the other project's fails.
@@ -753,9 +753,20 @@ class TestWebPulse:
         alpha = {"slug": "alpha", "topics": ["symlinks"], "subreddits": ["ClaudeAI"]}
         skrills = brain_db.get_project("skrills")
         thread = _cite(NEW_ID, "skills sync with symlinks")
+        settings = pulse._PulseSettings(
+            window="3h",
+            min_relevance=1.0,
+            min_delivery_interval_minutes=15,
+            quiet_hours_start=0,
+            quiet_hours_end=5,
+            quiet_hours_tz=None,
+            web_max_age_days=10,
+            web_max_results=10,
+            web_min_interval_minutes=60,
+        )
         with patch.object(llm, "search_citations", AsyncMock(return_value=[thread])):
             web = await pulse._collect_web_pulse_candidates(
-                brain_db, [alpha, skrills], ["ClaudeAI"], 1.0, 10, 10
+                brain_db, [alpha, skrills], ["ClaudeAI"], settings
             )
         assert web.candidates[NEW_ID][0]["slug"] == "skrills"
 

@@ -68,6 +68,14 @@ SAFE_MODE = (
     "Turn on Safe Mode first (Ctrl+X in the terminal, or the Safe Mode button "
     "in Winbox): RouterOS undoes every change if your session drops."
 )
+# Ends each step taken in Safe Mode. Leaving the session is not enough:
+# RouterOS treats that as a drop.
+SAFE_MODE_RELEASE = (
+    "Log in again from a second session, the way you usually do. If that works, "
+    "press Ctrl+X again in the first one (or click the Safe Mode button off) to "
+    "keep the change. Until then RouterOS undoes it when that session ends. If "
+    "you cannot log in, close the first session: that puts everything back."
+)
 
 # RouterOS IP services by the port the scanner finds open on the router.
 PLAINTEXT_SERVICES = {21: "ftp", 23: "telnet", 80: "www", 8728: "api"}
@@ -222,6 +230,53 @@ def validate_change(raw: Any) -> dict[str, Any]:
     return {"kind": kind}
 
 
+def _plan_kev_reviewed(
+    change: dict[str, Any], before: dict[str, Any], watch: WatchConfig
+) -> tuple[list[str], str]:
+    """The reviewed CVEs after ``change``, and its summary."""
+    cve = change["value"]
+    if change["op"] == "add":
+        if cve in watch.kev_reviewed or cve in before["kev_reviewed"]:
+            raise ValueError(f"{cve} is already marked reviewed")
+        if len(before["kev_reviewed"]) >= OVERRIDE_CAP:
+            raise ValueError(f"at most {OVERRIDE_CAP} CVEs can be marked here")
+        after = sorted({*before["kev_reviewed"], cve})
+        summary = (
+            f"Mark {cve} as reviewed: it is counted, never alerted. Only do "
+            "this once you have checked the running RouterOS is not affected."
+        )
+    else:
+        if cve not in before["kev_reviewed"]:
+            in_profile = cve in watch.kev_reviewed
+            raise ValueError(
+                f"{cve} was not marked reviewed here"
+                + ("; it is set in the profile's local_file" if in_profile else "")
+            )
+        after = [x for x in before["kev_reviewed"] if x != cve]
+        summary = f"Unmark {cve}: it is listed as to-check again."
+    return after, summary
+
+
+def _plan_ignore_entity(
+    change: dict[str, Any], before: dict[str, Any], watch: WatchConfig
+) -> tuple[list[str], str]:
+    """The ignored entities after ``change``, and its summary."""
+    entity = change["value"]
+    if change["op"] == "add":
+        if entity in watch.ignore_entities or entity in before["ignore_entities"]:
+            raise ValueError(f"{entity} is already ignored")
+        if len(before["ignore_entities"]) >= OVERRIDE_CAP:
+            raise ValueError(f"at most {OVERRIDE_CAP} entities can be ignored here")
+        after = sorted({*before["ignore_entities"], entity})
+        summary = f"Ignore {entity}: it will no longer alert when unavailable."
+    else:
+        if entity not in before["ignore_entities"]:
+            raise ValueError(f"{entity} was not ignored here")
+        after = [x for x in before["ignore_entities"] if x != entity]
+        summary = f"Stop ignoring {entity}: it alerts again."
+    return after, summary
+
+
 def plan_change(
     change: dict[str, Any],
     settings: Any,
@@ -242,44 +297,13 @@ def plan_change(
     kind = change["kind"]
     plan: dict[str, Any] = {"kind": kind, "change": change}
     if kind == "kev_reviewed":
-        cve = change["value"]
-        if change["op"] == "add":
-            if cve in watch.kev_reviewed or cve in before["kev_reviewed"]:
-                raise ValueError(f"{cve} is already marked reviewed")
-            if len(before["kev_reviewed"]) >= OVERRIDE_CAP:
-                raise ValueError(f"at most {OVERRIDE_CAP} CVEs can be marked here")
-            after["kev_reviewed"] = sorted({*before["kev_reviewed"], cve})
-            plan["summary"] = (
-                f"Mark {cve} as reviewed: it is counted, never alerted. Only do "
-                "this once you have checked the running RouterOS is not affected."
-            )
-        else:
-            if cve not in before["kev_reviewed"]:
-                in_profile = cve in watch.kev_reviewed
-                raise ValueError(
-                    f"{cve} was not marked reviewed here"
-                    + ("; it is set in the profile's local_file" if in_profile else "")
-                )
-            after["kev_reviewed"] = [x for x in before["kev_reviewed"] if x != cve]
-            plan["summary"] = f"Unmark {cve}: it is listed as to-check again."
+        after["kev_reviewed"], plan["summary"] = _plan_kev_reviewed(
+            change, before, watch
+        )
     elif kind == "ignore_entity":
-        entity = change["value"]
-        if change["op"] == "add":
-            if entity in watch.ignore_entities or entity in before["ignore_entities"]:
-                raise ValueError(f"{entity} is already ignored")
-            if len(before["ignore_entities"]) >= OVERRIDE_CAP:
-                raise ValueError(f"at most {OVERRIDE_CAP} entities can be ignored here")
-            after["ignore_entities"] = sorted({*before["ignore_entities"], entity})
-            plan["summary"] = (
-                f"Ignore {entity}: it will no longer alert when unavailable."
-            )
-        else:
-            if entity not in before["ignore_entities"]:
-                raise ValueError(f"{entity} was not ignored here")
-            after["ignore_entities"] = [
-                x for x in before["ignore_entities"] if x != entity
-            ]
-            plan["summary"] = f"Stop ignoring {entity}: it alerts again."
+        after["ignore_entities"], plan["summary"] = _plan_ignore_entity(
+            change, before, watch
+        )
     elif kind == "threshold":
         name, value = change["name"], change["value"]
         floor = getattr(watch, name)
@@ -430,6 +454,13 @@ def _part_findings(
     values = {"ports": cen.mgmt_ports, "router": cen.router_version, "kev": cen.kev}
     out = []
     for part in unreadable:
+        if part == "clock":
+            text = (
+                "The census is dated in the future, so a scanner that stopped "
+                "would go unnoticed: check its clock and time zone."
+            )
+            out.append(_finding("warn", "census:part:clock", text))
+            continue
         out.append(
             _finding(
                 "warn",
@@ -729,6 +760,7 @@ def _plaintext_step(ports: set[int]) -> dict[str, Any] | None:
         "commands": [f"/ip service disable {n}" for n in names],
         "rollback": [f"/ip service enable {n}" for n in names],
         "check_first": "/ip service print",
+        "finish": SAFE_MODE_RELEASE,
         "caution": f"{SAFE_MODE} Make sure you manage the router another "
         "way (Winbox or SSH) before turning these off.",
     }
@@ -751,6 +783,7 @@ def _admin_step(ports: set[int]) -> dict[str, Any] | None:
         "check_first": "/ip service print detail",
         "example": "address=192.168.88.0/24,100.64.0.0/10 (your LAN plus "
         "a Tailscale or WireGuard range if you manage the router over a VPN)",
+        "finish": SAFE_MODE_RELEASE,
         "caution": f"{SAFE_MODE} List every network you manage from, VPN "
         "included, or you lock yourself out. The rollback clears the "
         "limit; if an address was set before, note it from check_first.",
@@ -776,6 +809,7 @@ def _dns_step(ports: set[int]) -> dict[str, Any] | None:
             '/ip firewall filter remove [find comment="clawrange: no WAN DNS"]'
         ],
         "check_first": "/ip firewall filter print where chain=input; /ip dns print",
+        "finish": SAFE_MODE_RELEASE,
         "caution": f"{SAFE_MODE} Skip this if your input chain already "
         "drops everything from WAN (the RouterOS default config does). If "
         "no device uses the router for DNS, /ip dns set "
@@ -805,10 +839,12 @@ def _update_step(network: dict[str, Any]) -> dict[str, Any] | None:
         ],
         "rollback": ["/system package downgrade"],
         "check_first": "/system package update print; /system routerboard print",
-        "caution": "install reboots the router: the network drops for a "
-        "minute or two. Run the routerboard upgrade and second reboot after "
-        "it comes back, so the firmware matches RouterOS. To roll back, "
-        "first upload the older version's .npk files to Files.",
+        "caution": "Release Safe Mode before this step and leave it off: the "
+        "reboot would undo every step still inside it. install reboots the "
+        "router: the network drops for a minute or two. Run the routerboard "
+        "upgrade and second reboot after it comes back, so the firmware "
+        "matches RouterOS. To roll back, first upload the older version's "
+        ".npk files to Files.",
     }
 
 
@@ -829,6 +865,7 @@ def _mac_access_step() -> dict[str, Any]:
         ],
         "check_first": "/interface list member print where list=LAN; "
         "/tool mac-server print; /ip neighbor discovery-settings print",
+        "finish": SAFE_MODE_RELEASE,
         "caution": f"{SAFE_MODE} Not seen by the census; this is a general "
         "RouterOS hardening step. MAC-Winbox is the usual way back in after "
         "a mistake, so do it last and only if the LAN list (default config) "
@@ -855,9 +892,12 @@ def hardening_plan(summary: dict[str, Any]) -> dict[str, Any]:
     ]
     return {
         "applies_itself": False,
-        "how": f"{SAFE_MODE} ClawRange never logs in to the router. Read each "
-        "step, run check_first, then paste the commands in a RouterOS terminal "
-        "(Winbox > New Terminal, or SSH). Fill in the <placeholders>.",
+        "how": f"{SAFE_MODE} ClawRange never logs in to the router. Take one "
+        "step at a time: read it, run check_first, then paste the commands in "
+        "the RouterOS terminal that is in Safe Mode (Winbox > New Terminal, or "
+        "SSH) and do what finish says. Closing the session before you press "
+        "Ctrl+X again undoes the step; more than 100 changes at once end Safe "
+        "Mode without that safety. Fill in the <placeholders>.",
         "steps": [step for step in steps if step],
         "after": "The next census (within its scan interval) shows the new ports. "
         "If they changed on purpose, accept them as the baseline with "

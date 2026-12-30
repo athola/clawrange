@@ -154,7 +154,9 @@ def _learned_region(learnings: list, kind: str) -> str:
         # and hand-edited learned.yaml).
         target = " ".join((x.get("target") or "General").split())
         content = " ".join(str(x["content"]).split())
-        lines.append(f"- **{target}:** {content}")
+        line = f"- **{target}:** {content}"
+        if line not in lines:  # older databases may hold one approved twice
+            lines.append(line)
     return "\n".join(lines) + "\n"
 
 

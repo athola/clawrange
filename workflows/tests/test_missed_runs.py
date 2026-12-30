@@ -272,13 +272,83 @@ async def test_sleeping_through_the_boot_catch_up_still_runs_it_once(rig):
 
 
 @pytest.mark.asyncio
-async def test_a_missed_maintenance_job_touches_no_schedule(rig):
+async def test_a_missed_maintenance_job_touches_no_schedule(rig, caplog):
     rig.add("rep")
     rig.start()
     try:
-        rig.fire_late("maintenance_prune_alerts", minutes=10)
+        rig.fire_late("maintenance_embed_backfill", minutes=9)
         await rig.settle()
+        assert "was missed by" in caplog.text
         assert (rig.ran, rig.status("rep")) == ([], "ok")
+    finally:
+        rig.scheduler.shutdown(wait=False)
+
+
+def _old_deal(db):
+    db.mark_seen("homelab_deal", "old", "p")
+    db._conn.execute("UPDATE scan_cache SET seen_at = '2000-01-01T00:00:00+00:00'")
+    db._conn.commit()
+
+
+def _old_alert(db):
+    row = db.record_alert("watchdog", "old", True)
+    db._conn.execute(
+        "UPDATE alerts SET updated_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
+        (row,),
+    )
+    db._conn.commit()
+
+
+def _old_rows(db):
+    return db._conn.execute(
+        "SELECT (SELECT count(*) FROM scan_cache) + (SELECT count(*) FROM alerts)"
+    ).fetchone()[0]
+
+
+@pytest.mark.asyncio
+async def test_old_rows_go_when_the_service_starts(rig):
+    """It may have been down at every 04:15."""
+    _old_deal(rig.db)
+    _old_alert(rig.db)
+    rig.start()
+    try:
+        await rig.until(lambda: _old_rows(rig.db) == 0)
+        assert _old_rows(rig.db) == 0
+        # The nightly run stays.
+        job = rig.scheduler.get_job("maintenance_prune_scan_cache")
+        assert (job.next_run_time.hour, job.next_run_time.minute) == (4, 15)
+    finally:
+        rig.scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("job_id", "add"),
+    [
+        ("maintenance_prune_scan_cache", _old_deal),
+        ("maintenance_prune_alerts", _old_alert),
+    ],
+)
+async def test_a_prune_missed_in_sleep_runs_after_waking(rig, job_id, add):
+    rig.start()
+    try:
+        await rig.settle()  # the run at start
+        add(rig.db)
+        rig.fire_late(job_id, hours=4)
+        await rig.until(lambda: _old_rows(rig.db) == 0)
+        assert _old_rows(rig.db) == 0
+    finally:
+        rig.scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_every_schedule_may_start_a_few_minutes_late(rig):
+    """The library's own limit is one second, so a busy loop would lose runs."""
+    rig.add("rep")
+    rig.start()
+    try:
+        job = rig.scheduler.get_job("marketing_rep")
+        assert job.misfire_grace_time == sch.MISFIRE_GRACE_SECONDS == 300
     finally:
         rig.scheduler.shutdown(wait=False)
 

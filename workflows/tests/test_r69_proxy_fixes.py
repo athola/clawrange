@@ -119,11 +119,17 @@ async def test_a_preferred_answer_leaves_the_free_probe_unclaimed(monkeypatch):
     answers = {"claude-sub": ok_reply("sub"), "openrouter": ok_reply("free")}
     calls = _provider(monkeypatch, answers)
     _trip(FREE)
-    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "sub"
+    assert (
+        _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
+        == "sub"
+    )
     assert calls == ["claude-sub"] and _probe_free(FREE)
 
     answers["claude-sub"] = httpx.Response(500, text="down")
-    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
+    assert (
+        _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
+        == "free"
+    )
 
 
 @pytest.mark.asyncio
@@ -135,7 +141,10 @@ async def test_two_requests_at_once_send_one_probe(monkeypatch):
     calls = _provider(monkeypatch, {"claude-sub": slow, "openrouter": slow})
     _trip(FREE)
     replies = await asyncio.gather(
-        *(llm_proxy._handle_non_streaming(dict(BODY)) for _ in range(2))
+        *(
+            llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY)))
+            for _ in range(2)
+        )
     )
     assert calls.count("openrouter") == 1
     # The request that did not get the probe names both tiers, and does not
@@ -156,7 +165,10 @@ async def test_two_requests_at_once_send_one_probe(monkeypatch):
 async def test_a_probe_that_proves_nothing_is_given_back(monkeypatch, reply):
     _provider(monkeypatch, {"claude-sub": reply, "openrouter": ok_reply("free")})
     _trip(SUB)
-    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
+    assert (
+        _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
+        == "free"
+    )
     assert _probe_free(SUB)
 
 
@@ -168,7 +180,9 @@ async def test_a_probe_cancelled_by_the_deadline_is_given_back(monkeypatch):
     _provider(monkeypatch, {"claude-sub": hang, "openrouter": hang})
     _trip(SUB)
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(llm_proxy._handle_non_streaming(dict(BODY)), 0.05)
+        await asyncio.wait_for(
+            llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))), 0.05
+        )
     assert _probe_free(SUB)
 
 
@@ -245,7 +259,10 @@ async def test_a_huge_reset_header_on_the_preferred_tier_still_races(monkeypatch
             "openrouter": ok_reply("free"),
         },
     )
-    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "free"
+    assert (
+        _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
+        == "free"
+    )
 
 
 # ─── What the user reads when nothing answered ───────────────────────
@@ -256,10 +273,101 @@ async def test_a_huge_reset_header_on_the_preferred_tier_still_races(monkeypatch
 async def test_no_tier_available_names_the_paid_way_out(monkeypatch, forced):
     """As when every tier failed: !paid is offered unless a tier was forced."""
     monkeypatch.setattr(llm_proxy, "_available_tiers", AsyncMock(return_value=([], {})))
-    reply = _text(await llm_proxy._handle_non_streaming(dict(BODY), forced))
+    reply = _text(
+        await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY), forced))
+    )
     assert "no LLM tiers are available" in reply
     assert ("!paid" in reply) is (forced is None)
     assert "ry again later." in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forced", [None, "openrouter-paid"])
+async def test_no_credit_is_named_and_paid_is_not_the_way_out(monkeypatch, forced):
+    """!paid uses the same empty account."""
+    monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=0.0))
+    alert = AsyncMock()
+    monkeypatch.setattr(llm, "_balance_guard_alert", alert)
+    monkeypatch.delenv("CLAUDE_BRIDGE_TOKEN")
+    calls = _provider(monkeypatch, {})
+    reply = _text(
+        await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY), forced))
+    )
+    assert "out of credit" in reply and "!paid" not in reply
+    assert ("CLAUDE_BRIDGE_TOKEN not set" in reply) is (forced is None)
+    assert calls == [] and alert.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_race_offers_paid_only_above_the_floor(monkeypatch):
+    down = httpx.Response(500, text="x")
+    _provider(monkeypatch, {"claude-sub": down, "openrouter": down})
+    low = AsyncMock(return_value=llm.OPENROUTER_BALANCE_FLOOR)
+    monkeypatch.setattr(llm, "_check_openrouter_balance", low)
+    reply = _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
+    assert "no tier answered" in reply and "!paid" not in reply
+
+
+TOO_LONG = [
+    httpx.Response(
+        400,
+        json={"error": {"message": "This endpoint's maximum context length is 8192"}},
+    ),
+    httpx.Response(413, json={"error": {"code": "context_length_exceeded"}}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resp", TOO_LONG, ids=["400", "413"])
+async def test_a_conversation_that_is_too_long_closes_no_tier(monkeypatch, resp):
+    _provider(monkeypatch, {"claude-sub": resp, "openrouter": resp})
+    for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+        reply = _text(
+            await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY)))
+        )
+        assert await llm._llm_call("q") is None
+    assert "too long" in reply and "/new" in reply
+    assert llm.tier_failure(SUB) == "conversation too long"
+    assert not llm._circuit_open(FREE, probe=False)
+    assert not llm._circuit_open(SUB, probe=False)
+
+
+@pytest.mark.asyncio
+async def test_another_bad_request_still_counts(monkeypatch):
+    bad = httpx.Response(400, json={"error": {"message": "unknown field"}})
+    _provider(monkeypatch, {"claude-sub": bad, "openrouter": bad})
+    for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+        await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY)))
+    assert llm._circuit_open(SUB, probe=False)
+
+
+@pytest.mark.asyncio
+async def test_the_losers_of_the_race_are_cancelled(monkeypatch):
+    """A slower tier would spend quota and could still count a failure."""
+    slow = asyncio.Event()
+
+    async def hang():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            slow.set()
+            raise
+
+    async def fast():
+        await asyncio.sleep(0.01)  # both have started by now
+        return ok_reply("fast")
+
+    _provider(monkeypatch, {"claude-sub": hang, "openrouter": fast})
+    tiers = [
+        {**t, "preferred": False} for t in llm.CONFIG["tiers"] if not t.get("paid")
+    ]
+    monkeypatch.setitem(llm.CONFIG, "tiers", tiers)
+    assert (
+        _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
+        == "fast"
+    )
+    await asyncio.wait_for(slow.wait(), 1)
+    assert SUB not in llm._circuit_state
 
 
 def test_a_deferral_from_the_retry_survives_the_deadline(client, monkeypatch):
@@ -558,7 +666,7 @@ async def test_a_rate_limited_subscription_is_left_alone_until_its_reset(
     async def ask() -> list[str]:
         calls.clear()
         if path == "chat":
-            await llm_proxy._handle_non_streaming(dict(BODY))
+            await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY)))
         else:
             await llm._llm_call("q")
         return list(calls)
@@ -574,7 +682,12 @@ async def test_a_rate_limited_subscription_is_left_alone_until_its_reset(
 async def test_a_named_tier_is_tried_while_its_limit_lasts(monkeypatch):
     calls = _provider(monkeypatch, {"claude-sub": ok_reply("sub")})
     llm._record_rate_limit(SUB, 3600)
-    assert _text(await llm_proxy._handle_non_streaming(dict(BODY), SUB)) == "sub"
+    assert (
+        _text(
+            await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY), SUB))
+        )
+        == "sub"
+    )
     assert calls == ["claude-sub"]
     assert not llm._circuit_open(SUB)  # the answer proves it is back
 
@@ -584,7 +697,7 @@ async def test_a_limit_with_an_object_as_provider_error_is_still_a_limit(monkeyp
     monkeypatch.delenv("OPENROUTER_API_KEY")
     error = {"message": "x", "metadata": {"raw": {"a": 1}, "provider_name": "P"}}
     _provider(monkeypatch, {"claude-sub": httpx.Response(429, json={"error": error})})
-    reply = _text(await llm_proxy._handle_non_streaming(dict(BODY)))
+    reply = _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
     assert "rate-limited" in reply and "malformed" not in reply
 
 
@@ -597,7 +710,7 @@ async def test_waiting_for_a_reset_reopens_only_the_tiers_it_covered(monkeypatch
     resets = [(FREE, 5), (SUB, 900), ("other", None)]
     for name, secs in resets:
         llm._record_rate_limit(name, secs)
-    await llm_proxy._wait_for_reset(5, resets, None)
+    await llm_proxy._wait_for_reset(5, llm_proxy._ChatRun(BODY, resets=resets))
     still = {n for n, _ in resets if llm._circuit_open(n, probe=False)}
     assert still == {SUB, "other"}
 
@@ -613,11 +726,11 @@ async def test_the_outage_report_names_the_latest_cause(monkeypatch):
     _provider(monkeypatch, answers)
     await llm._llm_call("q")
     answers["claude-sub"] = httpx.Response(429, json={"error": {"message": "limit"}})
-    await llm_proxy._handle_non_streaming(dict(BODY))
+    await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY)))
     await llm._llm_call("q")
     assert llm.tier_failure(SUB) == "rate-limited (breaker open)"
     answers["claude-sub"] = ok_reply("back")
-    await llm_proxy._handle_non_streaming(dict(BODY), SUB)
+    await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY), SUB))
     assert SUB not in llm._tier_failure_reason
 
 
@@ -627,7 +740,7 @@ async def test_a_failure_reply_names_the_tiers_in_the_order_they_were_tried(
 ):
     down = httpx.Response(500, text="x")
     _provider(monkeypatch, {"claude-sub": down, "openrouter": down})
-    reply = _text(await llm_proxy._handle_non_streaming(dict(BODY)))
+    reply = _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
     assert reply.index(SUB) < reply.index(FREE)
     assert "add !paid at the end of your message" in reply.lower()
 
@@ -648,7 +761,9 @@ async def test_a_deferral_is_returned_when_no_tier_does_better(monkeypatch, forc
             "openrouter": ok_reply(DEFERRAL + " Hold on."),
         },
     )
-    reply = _text(await llm_proxy._handle_non_streaming(dict(BODY), forced))
+    reply = _text(
+        await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY), forced))
+    )
     assert reply == (DEFERRAL + " Hold on." if forced else DEFERRAL)
     assert llm._last_tier_used == (forced or SUB)
 
@@ -659,7 +774,10 @@ async def test_a_better_answer_wins_over_a_deferral(monkeypatch):
         monkeypatch,
         {"claude-sub": ok_reply(DEFERRAL), "openrouter": ok_reply("Restart it.")},
     )
-    assert _text(await llm_proxy._handle_non_streaming(dict(BODY))) == "Restart it."
+    assert (
+        _text(await llm_proxy._handle_non_streaming(llm_proxy._ChatRun(dict(BODY))))
+        == "Restart it."
+    )
 
 
 def test_a_deferral_is_returned_when_the_other_tiers_hang(say, monkeypatch):
@@ -743,3 +861,10 @@ async def test_a_balance_nobody_could_read_for_an_hour_is_unknown(monkeypatch, c
     good[0] = True
     clock[0] += 61
     assert await llm.search_allowed()
+
+
+def test_feedback_given_twice_says_it_is_already_waiting(say):
+    first = say("/persona keep answers short")
+    assert first.startswith("Queued persona enhancement")
+    again = say("/persona keep answers short")
+    assert "Queued" not in again and "already" in again

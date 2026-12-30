@@ -12,7 +12,6 @@ import reddit_search
 import reddit_web
 import scheduler
 import telegram
-from crm.sqlite_adapter import SQLiteCRM
 from generators import crm_jobs, morning, pulse
 from reddit_search import RedditPost
 from tests.helpers import crm_profile
@@ -72,10 +71,53 @@ def _impressions(db) -> int:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scores", "starred"),
+    [
+        ([0, 0, 0], []),  # new posts: twice a median of 0 is no bar at all
+        ([1, 1, 4], []),
+        ([1, 1, 5], ["b2"]),
+        # One post found by three queries is one sample, not three.
+        ([9], []),
+        ([2, 2, 2, 9], ["b3"]),
+    ],
+)
+async def test_a_popular_pick_needs_real_points(brain_db, wire, scores, starred):
+    brain_db.upsert_project(
+        "p",
+        "o",
+        "p",
+        topics=[],
+        subreddits=["quietsub"],
+        search_terms=["q1", "q2", "q3"],
+    )
+    for i, score in enumerate(scores):
+        post = _post(f"b{i}", "quietsub")
+        post.title, post.score = f"other {i}", score
+        wire.curated.append(post)
+    await _digest(brain_db)
+    assert [f"b{i}" for i in range(len(scores)) if f"/b{i})" in wire.sent[-1]] == (
+        starred
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_coverage_report_escapes_names(brain_db, wire):
+    _project(brain_db, "my_tool", "quietsub")
+    for sub in ("AI_Agents", "one_hit"):
+        for _ in range(5 if sub == "AI_Agents" else 1):
+            brain_db.record_subreddit_hit(sub, "my_tool")
+    await _digest(brain_db)
+    report = wire.sent[-1]
+    assert "Newly promoted to curated: r/ai\\_agents → my\\_tool" in report
+    assert "r/one\\_hit → my\\_tool (1 hits)" in report
+
+
+@pytest.mark.asyncio
 async def test_a_promotion_waits_for_the_report_that_names_it(brain_db, wire):
     """A failed send used to promote anyway: the project's list changed and
     no later report ever said so."""
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
     brain_db.upsert_schedule("morning_digest", "MD", "morning_digest", "0 8 * * *")
     for _ in range(5):
         brain_db.record_subreddit_hit("newsub", "p")
@@ -117,7 +159,7 @@ async def test_a_post_appears_once_per_digest_and_never_again(brain_db, wire):
 async def test_a_digest_without_reddit_records_no_impressions(
     brain_db, wire, monkeypatch
 ):
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
     monkeypatch.setattr(reddit_search, "retired", lambda: True)
     await _digest(brain_db)
     assert _impressions(brain_db) == 0
@@ -136,7 +178,7 @@ async def test_a_digest_without_reddit_records_no_impressions(
 async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
     brain_db, wire, monkeypatch
 ):
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
 
     async def run_pulse() -> int:
         await pulse.hot_pulse_generator(
@@ -149,23 +191,23 @@ async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
     assert await run_pulse() == 0
 
     web = AsyncMock(
-        return_value=pulse._WebPulse({}, "held", failed_all=False, held=True)
+        return_value=pulse._PulseScan({}, "web search", "held", "10d", held=True)
     )
     monkeypatch.setattr(reddit_web, "configured", lambda: True)
     monkeypatch.setattr(pulse, "_collect_web_pulse_candidates", web)
     assert await run_pulse() == 0
-    web.return_value = pulse._WebPulse({}, "down", failed_all=True, held=False)
+    web.return_value = pulse._PulseScan({}, "web search", "down", "10d", outage=True)
     assert await run_pulse() == 0
-    web.return_value = pulse._WebPulse({}, "ok", failed_all=False, held=False)
+    web.return_value = pulse._PulseScan({}, "web search", "ok", "10d")
     assert await run_pulse() == 1
 
 
 @pytest.mark.asyncio
 async def test_a_pulse_with_an_unreadable_window_says_so(brain_db, wire):
     """It searched the past week instead, and each fire looked like a hit."""
-    _project(brain_db, "p", "x")
+    _project(brain_db, "p", "xx")
     brain_db.upsert_schedule("hot_pulse", "HP", "hot_pulse", "0 * * * *")
-    wire.curated = [_post("zz1", "x")]
+    wire.curated = [_post("zz1", "xx")]
     await pulse.hot_pulse_generator(
         brain_db, window="1 day", quiet_hours_start=0, quiet_hours_end=0
     )
@@ -175,13 +217,11 @@ async def test_a_pulse_with_an_unreadable_window_says_so(brain_db, wire):
 
 
 @pytest.fixture
-def crm(tmp_path):
-    c = SQLiteCRM(str(tmp_path / "crm.db"))
-    c.init()
-    c.upsert(
+def crm(crm):
+    crm.upsert(
         "leads", [{"name": "A_b*", "email": "a_b@x.com", "status": "in_talks"}], "email"
     )
-    return c
+    return crm
 
 
 @pytest.mark.asyncio

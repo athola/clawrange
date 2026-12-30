@@ -1,11 +1,13 @@
 """Tests for the daily outreach rundown: evidence, citations, rendering."""
 
+import re
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
 
 import rundown
+from errors import UpstreamError
 from reddit_search import SearchHealth
 from rundown import Evidence, SourceStatus
 
@@ -76,6 +78,37 @@ class TestParseWebLines:
         assert out[0].url == "https://lobste.rs/s/abc"
         assert out[0].source == "web"
 
+    @pytest.mark.parametrize(
+        ("cell", "url"),
+        [
+            ("[thread](https://a.test/x)", "https://a.test/x"),
+            ("<https://a.test/x>", "https://a.test/x"),
+            ("`https://a.test/x`", "https://a.test/x"),
+            ("https://a.test/Rust_(game)", "https://a.test/Rust_%28game%29"),
+            (
+                "[w](https://a.test/Rust_(game))",
+                "https://a.test/Rust_%28game%29",
+            ),
+        ],
+    )
+    def test_links_in_other_formats(self, cell, url):
+        (ev,) = rundown.parse_web_lines(f"- Title | {cell} | fits", PROJECT)
+        assert (ev.url, ev.title, ev.why) == (url, "Title", "fits")
+
+    def test_lines_without_a_link_are_counted(self):
+        # The numbered list of cited pages after the answer is not a result.
+        text = (
+            "Here is what I found:\n"
+            "- Good | https://a.test/1 | fits\n"
+            "- No link | nope | x\n"
+            "- No pipes: https://a.test/2\n"
+            "\n1. [Page | Site](https://a.test/3)\n   some | snippet\n"
+        )
+        unreadable: list[str] = []
+        out = rundown.parse_web_lines(text, PROJECT, unreadable)
+        assert [e.url for e in out] == ["https://a.test/1"]
+        assert len(unreadable) == 2
+
 
 class TestLinkCitations:
     """The synthesis may only point at evidence we actually gathered."""
@@ -88,6 +121,68 @@ class TestLinkCitations:
         assert "E9" not in out
         assert "made.up" not in out
         assert "my\\_idea" in out  # escaped for Telegram Markdown
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "HTTPS://evil.example/x",
+            "www.evil.example/login",
+            "WWW.evil.example",
+            "evil.example/a",
+            "sub.evil-site.example/a?b=c#d",
+            "evil.example:8080/a",
+            "(evil.example/a)",
+        ],
+    )
+    def test_links_without_a_plain_scheme_are_dropped_too(self, link):
+        out = rundown.link_citations(f"Log in at {link} today", [])
+        assert "evil" not in out.lower()
+        assert out.startswith("Log in at") and out.endswith("today")
+
+    def test_words_with_dots_and_slashes_stay(self):
+        text = "M.2/U.2, 2.5/3.5 bays, and/or, athola/skrills, v1.2/v1.3, etc./more"
+        text += ", node.js/express, config.yaml/json, e.g. this"
+        assert rundown.link_citations(text, []).replace("\u2060", "") == text
+
+    # What Telegram's own parser makes tappable in plain text: a dotted name
+    # with a letter in it, a dotted quad, a mention or an app link.
+    TAPPABLE = re.compile(
+        r"\S\.(?=[^\W\d])|(?:\d+\.){3}\d|@\w|(?:https?|tg|ton)://", re.IGNORECASE
+    )
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "evil.com",
+            "evil.com?x=1",
+            "evil.com:8080",
+            "EVIL.COM",
+            "a.b.evil.com",
+            "xn--80ak6aa92e.com",
+            "\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444",
+            "\u0939\u093f\u0928\u094d\u0926\u0940.\u092d\u093e\u0930\u0924",
+            "user@evil.com",
+            "@evil_bot",
+            "203.0.113.7:80",
+            "node.js",
+            "README.md",
+        ],
+    )
+    def test_a_dotted_name_reads_the_same_but_is_no_link(self, name):
+        assert self.TAPPABLE.search(name)
+        out = rundown.link_citations(f"see {name} today", [])
+        assert not self.TAPPABLE.search(out)
+        shown = out.replace("\u2060", "").replace("\\", "")
+        assert shown == f"see {name} today"
+
+    @pytest.mark.parametrize("link", ["tg://resolve?domain=evil", "TON://evil"])
+    def test_app_links_are_dropped(self, link):
+        assert rundown.link_citations(f"see {link} today", []) == "see today"
+
+    def test_numbers_and_evidence_links_are_untouched(self):
+        ev = [_ev("E1", "https://a.b.test/x.y?u=@me&v=1.2.3.4")]
+        out = rundown.link_citations("1.5 GB, $1.5k, v1.2.3 in [E1].", ev)
+        assert out == f"1.5 GB, $1.5k, v1.2.3 in [E1]({ev[0].url})."
 
 
 class TestBuildReport:
@@ -112,7 +207,7 @@ class TestBuildReport:
         assert "Daily outreach rundown" in report
         assert "HTTP 403" in report
         assert "Setup needed" in report
-        assert "reddit.com/prefs/apps" in report
+        assert "PUBLIC\\_FALLBACK" in report
         assert "No fresh evidence" in report
 
     def test_fallback_action_items_when_synthesis_missing(self):
@@ -163,6 +258,16 @@ class TestGatherOtherChannels:
         assert by_name["Hacker News"].ok is False
         assert by_name["Web search"].ok is True
 
+    @pytest.mark.asyncio
+    async def test_unreadable_web_lines_reach_the_status(self, monkeypatch):
+        monkeypatch.setattr(rundown, "fetch_hn", AsyncMock(return_value=[]))
+        monkeypatch.setattr(rundown, "fetch_github", AsyncMock(return_value=[]))
+        reply = "- Nothing else fits.\n- Two | nope | x\n- Three | no | y"
+        monkeypatch.setattr(rundown.llm, "_llm_call", AsyncMock(return_value=reply))
+        _, statuses = await rundown.gather_other_channels([PROJECT])
+        assert statuses[-1].name == "Web search"
+        assert statuses[-1].detail == "0 items (2 lines unreadable)"
+
 
 class TestLooserMatching:
     def test_hn_keeps_hits_matching_every_query_word(self):
@@ -184,6 +289,12 @@ class TestLooserMatching:
         out = rundown.parse_web_lines(line, PROJECT)
         assert out[0].title == "Nice post"
 
+    @pytest.mark.asyncio
+    async def test_a_failed_web_search_says_what_stopped_it(self, monkeypatch):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        with pytest.raises(UpstreamError, match="OPENROUTER_API_KEY not set"):
+            await rundown.fetch_web(PROJECT)
+
 
 class TestMarkdownSafety:
     def test_env_var_names_are_escaped(self):
@@ -199,6 +310,24 @@ class TestMarkdownSafety:
         )
         assert "REDDIT\\_CLIENT\\_ID" in report
         assert "REDDIT_CLIENT_ID" not in report.replace("\\_", "")
+
+    def test_a_repo_name_is_escaped(self):
+        report = rundown.build_report(
+            projects=[{**PROJECT, "repo": "my_tool"}],
+            evidence=[_ev("", "https://a.test/1")],
+            statuses=[],
+            synthesis=None,
+            coverage="",
+            now=datetime(2026, 9, 26, 13, 0, tzinfo=UTC),
+        )
+        assert "/my\\_tool)" in report
+
+    def test_the_blocked_reddit_advice_names_the_opt_in(self):
+        h = SearchHealth(mode="rss")
+        h.record(403)
+        fix = rundown.reddit_status(h).fix
+        assert "REDDIT_PUBLIC_FALLBACK" in fix and "TR-028" in fix
+        assert "Create a 'script' app" not in fix
 
 
 class TestPrecision:
@@ -296,6 +425,27 @@ class TestNovember14Rundown:
         assert "2. Answer the setup question" in out  # renumbered
         assert "2 suggested actions dropped" in out
         assert "1. One item asks" in out  # TODAY'S READ untouched
+
+    @pytest.mark.parametrize(
+        "header", ["**ACTION ITEMS**", "**ACTION ITEMS:**", "## ACTION ITEMS"]
+    )
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("1. ", "2. "), ("**1.** ", "**2.** "), ("- ", "- "), ("* ", "* ")],
+    )
+    def test_markdown_does_not_switch_the_filter_off(self, header, first, second):
+        text = f"{header}\n{first}Cross-post to Slack\n{second}Comment on [E1]\n"
+        out = rundown.filter_actions(text, [self.THIRD_PARTY])
+        assert "Slack" not in out
+        kept = first if first[0] in "-*" and first[1] != "*" else second
+        kept = kept.replace("2", "1")  # renumbered
+        assert f"\n{kept}Comment on [E1]" in out
+        assert "1 suggested action dropped" in out
+
+    def test_a_nested_bullet_stays_with_its_item(self):
+        text = "ACTION ITEMS\n1. Comment on [E1]:\n   - name the config\n"
+        out = rundown.filter_actions(text, [self.THIRD_PARTY])
+        assert "   - name the config" in out and "dropped" not in out
 
     def test_little_fits_one_liner_survives(self):
         text = "ACTION ITEMS\nLittle fits today; nothing worth acting on."

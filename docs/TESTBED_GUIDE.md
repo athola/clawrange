@@ -101,7 +101,7 @@ routing, marketing scanners, and Telegram formatting.
 | Port already in use | `bind: address already in use` | `lsof -ti :3000 \| xargs kill` (replace 3000 with the conflicting port) |
 | Docker not running | `Cannot connect to Docker daemon` | Start Docker Desktop or run `sudo systemctl start docker` |
 | OpenRouter API key invalid | OpenClaw returns errors, completion tests fail | Check key at https://openrouter.ai/settings/keys. Verify balance > $0. |
-| OpenRouter balance zero | LLM calls return 402 errors | Add credits at https://openrouter.ai/credits |
+| OpenRouter balance zero | `/tier` shows paid tiers skipped; free tiers and the Claude subscription still answer | Add credits at https://openrouter.ai/credits |
 | OpenClaw can't reach Workflows | Tool/proxy calls from OpenClaw fail | Both must be on `msp-network`. Check `docker network ls` and `docker network inspect msp-network`. |
 | DeerFlow using ByteDance endpoints | Research calls go to Doubao/Volcengine | Check `deer-flow/config.yaml`. All models must have `base_url: https://openrouter.ai/api/v1` |
 | Ollama out of memory | `out of memory` or killed process | Use a smaller model: `ollama run llama3.2:1b`. Or close other apps to free RAM. |
@@ -143,10 +143,10 @@ Caddy walkthrough. Key shifts vs. the local testbed:
 | **Domain/SSL** | http://localhost | Real domain with Let's Encrypt SSL via Caddy |
 | **soul.md** | Rendered from the active profile (`starter` by default) | Same; the ops agent's persona renders from `soul-ops.template.md` |
 | **Workflows** | Hot-reload bind mounts | Image-baked code, single uvicorn worker |
-| **Brain DB** | `data/brain/brain.db` (bind mount) | Persistent volume with backup strategy |
-| **Secrets** | `.env` file | Docker secrets or sealed env |
+| **Brain DB** | `data/brain/brain.db` (bind mount) | Same bind mount; back it up yourself |
+| **Secrets** | `.env` file | Same `.env` file; keep it mode 600 |
 | **Monitoring** | Manual test scripts | Uptime Kuma and Telegram alerts (`/tier/notify`) |
-| **DeerFlow** | Optional, local | Runs on Droplet only when needed |
+| **DeerFlow** | Optional, local | Optional, on the node (`make start-prod-full`) |
 | **Ollama** | Test on laptop | Runs on ThinkCentre for air-gapped fallback |
 
 **Tailscale VPN setup** (done separately):
@@ -169,7 +169,11 @@ The persona comes from the active profile. To repoint the stack:
    reloaded into the heartbeat job's scratch on the next OpenClaw start).
    The cadence, active hours and delivery live on the automation job:
    `openclaw automations edit <job-id> --every 15m` inside the container
-   (`openclaw automations list --all` shows the id).
+   (`openclaw automations list --all` shows the id). Tell the watchdog too,
+   in `.env`, then `make restart`: `HEARTBEAT_WATCH_STALL_SECS` must be at
+   least 1.5 times the cadence (1350 for 15m; the default 900 fits 10m) and
+   `HEARTBEAT_WATCH_ACTIVE` must match the job's active hours. Otherwise it
+   reports a healthy stack as stalled.
 4. Re-run `make test` to confirm health, completion, and webhook
    canary still pass.
 

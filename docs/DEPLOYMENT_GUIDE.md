@@ -78,22 +78,33 @@ the whole `.env`:
 # ~/.config/clawrange/claude-bridge.env (mode 600), copied from .env:
 #   CLAUDE_BRIDGE_TOKEN=...
 #   DOCKER_HOST_IP=...
-# ~/.config/systemd/user/clawrange-claude-bridge.service, [Service]
+# ~/.config/systemd/user/clawrange-claude-bridge.service
+[Unit]
+Description=ClawRange Claude subscription bridge
+
+[Service]
 WorkingDirectory=%h/clawrange
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=%h/.config/clawrange/claude-bridge.env
 ExecStart=/usr/bin/python3 scripts/claude_bridge.py
 Restart=always
+# At boot DOCKER_HOST_IP may not exist until Docker is up. With the default
+# of 100 ms, systemd gives up after five tries.
+RestartSec=10
+
+[Install]
+WantedBy=default.target
 ```
 
-Then `systemctl --user enable --now clawrange-claude-bridge`. Rotating
+Then `systemctl --user daemon-reload` and
+`systemctl --user enable --now clawrange-claude-bridge`. Rotating
 `CLAUDE_BRIDGE_TOKEN` in `.env` means updating that file and restarting
 the unit; logs are in `journalctl --user -u clawrange-claude-bridge`.
 
 ### 1.3 Start services in production mode
 
 ```bash
-# Production mode binds to 127.0.0.1 and Tailscale IP only
+# Production mode binds to 127.0.0.1, DOCKER_HOST_IP and the Tailscale IP only
 make start-prod
 
 # Verify ports are bound correctly
@@ -116,7 +127,7 @@ curl -s http://<your-tailscale-ip>:5678/healthz
 
 The workflows `/healthz` always answers 200 while the process serves.
 Read its `status`: `degraded` means something is broken, and `problems`
-names it (`db`, `vector_search`, `scheduler`, `profile`). Without the
+names it (`db`, `vector_search`, `scheduler`, `profile`, `crm`). Without the
 bearer token you get the names only; add
 `-H "Authorization: Bearer $PROXY_AUTH_TOKEN"` for the error detail.
 
@@ -141,11 +152,8 @@ Create a DNS A record:
 |------|------|-------|-----|
 | A | `ai` (or `@`) | `<droplet-public-ip>` | 300 |
 
-If you need to expose workflow webhooks (e.g. Telegram callbacks) on a separate hostname:
-
-| Type | Name | Value | TTL |
-|------|------|-------|-----|
-| A | `webhooks` | `<droplet-public-ip>` | 300 |
+The stack needs no other public name: Telegram is polled, so nothing calls
+back. Add a second record only for a webhook route you write yourself.
 
 ### 2.3 Run the gateway setup script
 
@@ -212,7 +220,7 @@ curl -s https://ai.yourdomain.com/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <your-gateway-token>" \
   -d '{
-    "messages": [{"role": "user", "content": "What homes do you have?"}]
+    "messages": [{"role": "user", "content": "What can you help me with?"}]
   }'
 ```
 

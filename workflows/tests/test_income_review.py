@@ -6,6 +6,8 @@ income_review_generator enqueues a [DRAFT] review task for human
 approval — it never trades or calls exchanges — and pings Telegram.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from generators import GENERATORS, money
@@ -60,6 +62,22 @@ async def test_task_survives_telegram_failure(monkeypatch, brain_db):
     assert len(pending_descs(brain_db=brain_db)) == 1
 
 
+@pytest.mark.asyncio
+async def test_one_review_reads_the_profile_once(monkeypatch, brain_db):
+    """An edit between two reads would mix two versions in one review."""
+    loads = []
+
+    def load(name=None):
+        loads.append(name)
+        return Profile(name="t", raw={"income_review": {"checklist": "Mine."}})
+
+    monkeypatch.setattr("tenant_profile.load_profile", load)
+    monkeypatch.setattr("telegram.notify", AsyncMock(return_value=True))
+    await money.income_review_generator(brain_db, profile_name="t")
+    assert loads == ["t"]
+    assert "Mine." in pending_descs(brain_db=brain_db)[0]
+
+
 # ─── ledger gating (TR-022) ─────────────────────────────────────────
 
 from tenant_profile import Profile  # noqa: E402
@@ -86,7 +104,7 @@ async def test_no_entries_nudges_instead_of_queueing(gated, brain_db):
     await money.income_review_generator(brain_db)
     assert pending_descs(brain_db=brain_db) == []
     assert len(gated) == 1
-    assert "No ledger entries since" in gated[0]
+    assert "No ledger entries yet" in gated[0]
     assert "/ledger add" in gated[0]
 
 
@@ -120,6 +138,48 @@ async def test_cutoff_is_the_last_review(gated, brain_db):
     await money.income_review_generator(brain_db)
     [desc] = pending_descs(brain_db=brain_db)
     assert "income $1.00" in desc and "1 entries" in desc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancelled", "failed", "blocked"])
+async def test_entries_of_an_unfinished_review_reach_the_next_one(
+    gated, brain_db, outcome
+):
+    """GIVEN one review done, then a review that was cancelled or failed
+    THEN the next one covers what that review held, and nothing before it."""
+    log_ledger_entry(brain_db)
+    await money.income_review_generator(brain_db)
+    [done] = brain_db.list_tasks(status="pending")
+    brain_db.complete_task(done["id"], "reviewed")
+    log_ledger_entry(brain_db, amount_minor=100)
+    await money.income_review_generator(brain_db)
+    [lost] = brain_db.list_tasks(status="pending")
+    if outcome == "cancelled":
+        brain_db.cancel_task(lost["id"])
+    else:
+        brain_db.complete_task(lost["id"], "no answer", outcome)
+    await money.income_review_generator(brain_db)
+    [desc] = pending_descs(brain_db=brain_db)
+    assert "income $1.00" in desc and "1 entries" in desc
+
+
+@pytest.mark.asyncio
+async def test_a_review_in_progress_keeps_its_entries(gated, brain_db):
+    log_ledger_entry(brain_db)
+    await money.income_review_generator(brain_db)
+    [task] = brain_db.list_tasks(status="pending")
+    brain_db.claim_task(task["id"])
+    await money.income_review_generator(brain_db)
+    assert pending_descs(brain_db=brain_db) == []
+
+
+@pytest.mark.asyncio
+async def test_the_first_review_covers_old_entries_too(gated, brain_db, monkeypatch):
+    monkeypatch.setattr("ledger.store.utcnow_iso", lambda: "2026-01-02T00:00:00+00:00")
+    log_ledger_entry(brain_db)
+    await money.income_review_generator(brain_db)
+    [desc] = pending_descs(brain_db=brain_db)
+    assert "Ledger, all entries: " in desc and "income $450.00" in desc
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@ PR #69 review fixes still verify, and removed newest rows are noticed."""
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import date
 
 import pytest
@@ -61,6 +62,17 @@ def test_removed_newest_events_are_noticed(brain_db, keep):
     assert paper_service.chain_problem(brain_db)
 
 
+def test_removed_events_are_still_noticed_after_a_new_one(brain_db):
+    event = {"track": "t@1", "rule_hash": "h", "event": "mark", "payload": {}}
+    for day in ("2026-11-13", "2026-11-20", "2026-11-27"):
+        store.insert_events(brain_db, [{**event, "bar_date": day}])
+    brain_db.conn.execute("DROP TRIGGER paper_no_delete")
+    brain_db.conn.execute("DELETE FROM paper_events WHERE id > 1")
+    brain_db.conn.commit()
+    store.insert_events(brain_db, [{**event, "bar_date": "2026-12-04"}])
+    assert store.verify_chain(brain_db) == {"ok": False, "broken_id": 2, "rows": 1}
+
+
 def test_a_rolled_back_batch_is_not_a_missing_event(brain_db):
     event = {"track": "t@1", "rule_hash": "h", "bar_date": "2026-11-27"}
     mark = {**event, "event": "mark", "payload": {}}
@@ -69,7 +81,8 @@ def test_a_rolled_back_batch_is_not_a_missing_event(brain_db):
         store.insert_events(
             brain_db, [{**mark, "bar_date": "2026-12-04"}, mark], strict=True
         )
-    assert store.verify_chain(brain_db) == {"ok": True, "rows": 1}
+    store.insert_events(brain_db, [{**mark, "bar_date": "2026-12-04"}])
+    assert store.verify_chain(brain_db) == {"ok": True, "rows": 2}
 
 
 LEDGER_ROWS = [
@@ -142,17 +155,61 @@ def test_a_ledger_chain_written_by_an_earlier_version_still_verifies(brain_db):
     assert ledger_store.verify_chain(brain_db) == {"ok": True, "checked": 4}
 
 
+def _entry(db, amount, **fields):
+    row = {"effective_date": "2026-11-27", "book": "business", "kind": "income"}
+    row |= {"amount_minor": amount, "counterparty": "acme", **fields}
+    return ledger_store.insert(db, **row)
+
+
+def test_a_refused_entry_leaves_no_gap(brain_db, monkeypatch):
+    """A refused insert gives its id back, so ids without a gap are a fair
+    demand: on every way the ledger can refuse a row, the next id follows."""
+    _entry(brain_db, 100, source="bank", source_id="a")
+    assert _entry(brain_db, 100, source="bank", source_id="a")["id"] is None
+    with pytest.raises(sqlite3.IntegrityError):
+        _entry(brain_db, 100, book=None)
+    with pytest.raises(models.LedgerError):
+        ledger_store.reverse(brain_db, 99)
+    good = {"source_id": "b", "kind": "income", "amount": "5"}
+    good |= {"effective_date": "2026-11-27", "counterparty": "acme"}
+    rows = [good, good, {**good, "source_id": ""}]
+    ledger_store.import_rows(
+        brain_db, rows, source="bank", book="business", max_amount=100
+    )
+    insert_row = ledger_store._insert_row
+
+    def disk_full(conn, row):
+        insert_row(conn, row)
+        raise sqlite3.OperationalError("disk full")
+
+    with monkeypatch.context() as m, pytest.raises(sqlite3.OperationalError):
+        m.setattr(ledger_store, "_insert_row", disk_full)  # the batch rolls back
+        ledger_store.import_rows(
+            brain_db,
+            [{**good, "source_id": "c"}],
+            source="bank",
+            book="business",
+            max_amount=100,
+        )
+    assert _entry(brain_db, 100)["id"] == 3
+    assert ledger_store.verify_chain(brain_db) == {"ok": True, "checked": 3}
+
+
+def test_removed_entries_are_still_noticed_after_a_new_one(brain_db):
+    for n in (1, 2, 3):
+        _entry(brain_db, n)
+    brain_db.conn.execute("DROP TRIGGER ledger_no_delete")
+    brain_db.conn.execute("DELETE FROM ledger_entries WHERE id > 1")
+    brain_db.conn.commit()
+    _entry(brain_db, 4)
+    result = ledger_store.verify_chain(brain_db)
+    assert result == {"ok": False, "checked": 1, "first_bad_id": 2}
+
+
 @pytest.mark.parametrize("keep", [0, 1])
 def test_removed_newest_ledger_entries_are_noticed(brain_db, keep):
     for n in (1, 2, 3):
-        ledger_store.insert(
-            brain_db,
-            effective_date="2026-11-27",
-            book="business",
-            kind="income",
-            amount_minor=n * 100,
-            counterparty="acme",
-        )
+        _entry(brain_db, n * 100)
     brain_db.conn.execute("DROP TRIGGER ledger_no_delete")
     brain_db.conn.execute("DELETE FROM ledger_entries WHERE id > ?", (keep,))
     brain_db.conn.commit()

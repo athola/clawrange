@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+import tenant_profile
 from generators import GENERATORS, money
 from paper import service
 from tenant_profile import Profile
@@ -98,7 +99,7 @@ async def test_paper_activity_alone_still_nudges(paper_env, brain_db, monkeypatc
     monkeypatch.setattr(service, "summary_lines", lambda db, cfg: ["line"])
     await money.income_review_generator(brain_db)
     assert pending_descs(brain_db=brain_db) == []
-    assert "No ledger entries since" in paper_env["sent"][-1]
+    assert "No ledger entries yet" in paper_env["sent"][-1]
 
 
 @pytest.mark.asyncio
@@ -144,12 +145,9 @@ async def test_broken_hash_chain_stops_the_run_and_alerts(
     assert len(paper_env["sent"]) == 1
 
 
-def test_review_lines_name_a_broken_config(monkeypatch, brain_db):
-    monkeypatch.setattr(
-        "tenant_profile.load_profile",
-        lambda *a, **k: Profile(name="t", raw={"paper": {"sleeves": []}}),
-    )
-    (line,) = money._paper_lines(brain_db, None)
+def test_review_lines_name_a_broken_config(brain_db):
+    broken = Profile(name="t", raw={"paper": {"sleeves": []}})
+    (line,) = money._paper_lines(brain_db, broken)
     assert "unavailable" in line
 
 
@@ -160,5 +158,5 @@ def test_review_lines_name_a_broken_chain(paper_env, brain_db, monkeypatch):
     monkeypatch.setattr(
         store, "verify_chain", lambda db: {"ok": False, "broken_id": 7, "rows": 6}
     )
-    lines = money._paper_lines(brain_db, None)
+    lines = money._paper_lines(brain_db, tenant_profile.load_profile())
     assert "fine" in lines and any("hash chain breaks at id 7" in x for x in lines)

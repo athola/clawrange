@@ -50,13 +50,6 @@ _codes = _new_codes()
 _last_obs: tuple[HomelabConfig, Any] | None = None
 
 
-def reset() -> None:
-    """Forget pending codes, the send history and the reused observation."""
-    global _codes, _last_obs
-    _codes = _new_codes()
-    _last_obs = None
-
-
 async def _observe(cfg: HomelabConfig, now: datetime):
     """A live observation, or the last one if it is under OBS_REUSE old.
 
@@ -179,7 +172,8 @@ async def propose(
     with telegram.private():
         sent = await service._send(
             notify,
-            f"ClawRange monitoring change: {escape_markdown(the_plan['summary'])}\n"
+            f"{service.CODE_MARKER}ClawRange monitoring change: "
+            f"{escape_markdown(the_plan['summary'])}\n"
             f"To apply it, give Claude this code within 5 minutes: {code}\n"
             "Ignore this if you did not ask for it.",
         )

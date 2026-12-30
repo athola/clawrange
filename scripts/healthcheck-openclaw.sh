@@ -4,30 +4,17 @@
 # Reports only. Docker acts on the exit code; a probe must never try to
 # restart its own container.
 #
-# This used to also grep the log for "Telegram polling stuck": it took the
-# last "starting provider" line and looked for sendMessage/message_id
-# activity after it. That check could not work. OpenClaw logs sendMessage
-# only when a send FAILS, so a bot that is delivering normally logs nothing
-# and always scored zero activity. Every healthy idle period read as stuck,
-# and with retries=1 the container was marked unhealthy 45s after the grace
-# period and stayed that way (107 consecutive failures observed while
-# /healthz returned ok and digests were being delivered).
+# Two checks: the gateway answers, and sync-heartbeat.sh (run in the
+# background at start) left no failure marker. It writes one, with the cause
+# this script prints, when:
+#   - the heartbeat job could not be found, created or capped to the max-ops
+#     tools, so no safe heartbeat reaches the proxy;
+#   - HEARTBEAT.md could not be loaded into the job's scratch;
+#   - another heartbeat job is enabled, which bypasses the proxy;
+#   - `openclaw secrets audit` failed or found a plaintext credential.
 #
-# It also ran `kill -TERM 1` on that false positive. That never landed
-# (RestartCount stayed 0 -- node as PID 1 did not act on it), but a probe
-# killing PID 1 is the wrong shape regardless: if auto-restart is wanted,
-# that belongs in a restart policy or an autoheal sidecar reacting to the
-# unhealthy status, not in the probe itself.
-#
-# Detecting a wedged Telegram provider needs a positive liveness signal
-# OpenClaw does not currently emit. Reporting real health beats a detector
-# with no true positives and a guaranteed false one.
-#
-# It does check one positive failure signal: sync-heartbeat.sh (run in the
-# background at start) writes a marker when it could not find or create the
-# heartbeat automation job or load HEARTBEAT.md into its scratch. Without
-# that job no heartbeat reaches the proxy, so it is reported as unhealthy
-# with the recorded cause.
+# A stuck Telegram provider is not detected: OpenClaw logs a send only when it
+# fails, so silence in the log is normal.
 
 set -e
 

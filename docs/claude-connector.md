@@ -72,7 +72,8 @@ for up to 7 days (20 at once). If it is still down when the snooze ends,
 it alerts then; if it recovered, nothing is sent. A target must exist: an
 entity Home Assistant lists or a Kuma monitor by name or id (`ha:` and
 `kuma:` prefixes pick one). Quiet mode (up to 4 hours from when it
-started, for a reboot) treats every entity and monitor that way, and also
+started, for a reboot; ended early, a new stretch starts after the next
+watch pass) treats every entity and monitor that way, and also
 holds the watch's other alerts: an unreachable source or a new device
 still true when it ends alerts then. Outbox lines queued before it still
 go out. Neither changes Home Assistant or Uptime Kuma: Kuma's own
@@ -197,7 +198,9 @@ Every call also checks that its path survives unchanged.
    - Funnel: `tailscale funnel --bg 8765` (the first run may ask you to
      allow Funnel in the tailnet policy).
    - Caddy: `mcp.YOUR_DOMAIN { reverse_proxy <node tailscale ip>:8765 }`,
-     and add the Tailscale IP binding to the connector's ports.
+     and add the Tailscale IP binding to the connector's ports. The policy
+     in the deployment guide lets the gateway reach only ports 3000, 5678
+     and 2026, so allow `tag:node:8765` there too.
 6. Check from outside: `curl -s <public URL>/.well-known/oauth-protected-resource/mcp`
    should show `"resource": "<public URL>/mcp"`.
 7. In Claude: Customize > Connectors > Add custom connector, URL

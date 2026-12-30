@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 import app as app_module
 import persona_learning as pl
+import tenant_profile
 from brain_db import BrainDB
 from connectors.base import ConnectorNotConfigured
 from connectors.sources import http_csv, login_scrape
@@ -163,6 +164,31 @@ def test_persona_render_merges_brain_approvals(tmp_path, monkeypatch):
     soul = (out / "soul.md").read_text()
     assert "From overlay." in soul and "From brain." in soul
     assert results == {"soul": True, "identity": True}
+
+
+@pytest.mark.parametrize("with_brain", [True, False])
+def test_host_render_skips_the_entries_boot_skips(
+    tmp_path, monkeypatch, capsys, with_brain
+):
+    (tmp_path / "me").mkdir()
+    (tmp_path / "me" / "profile.yaml").write_text(
+        "profile: me\nassistant: {name: Me}\n"
+    )
+    (tmp_path / "me" / "learned.yaml").write_text(
+        "learned:\n- just a sentence\n- {target: Tone}\n- {kind: [x], content: y}\n"
+        "- {target: Tone, content: Be terse.}\n"
+    )
+    monkeypatch.setattr(tenant_profile, "default_profiles_dir", lambda: tmp_path)
+    brain = tmp_path / "brain.db"
+    if with_brain:
+        BrainDB(str(brain)).init_db()
+    soul = tmp_path / "soul.md"
+    assert _render_script().render("me", str(brain), {"soul": str(soul)}) == {
+        "soul": True
+    }
+    learned = soul.read_text().split("## Learned")[1]
+    assert learned.split() == "- **Tone:** Be terse.".split()
+    assert "cannot read brain" not in capsys.readouterr().err
 
 
 def test_persona_render_warns_without_brain(tmp_path, monkeypatch, capsys):
@@ -509,7 +535,9 @@ def test_copied_chief_of_staff_reflects_under_its_own_name(tmp_path):
     )
     p = load_profile("myassistant", profiles_dir=tmp_path)
     (reflect,) = [s for s in p.schedules if s["kind"] == "persona_reflect"]
-    assert reflect["kwargs"]["profile_name"] == "myassistant"
+    # Unset means the active profile. Stored on the row, the name would
+    # outlive a later switch to another copy.
+    assert "profile_name" not in (reflect.get("kwargs") or {})
 
 
 def _crm(template):
@@ -588,6 +616,9 @@ def test_watch_target_rejects_non_positive_great_price():
 
     with pytest.raises(ValueError, match="great_price"):
         WatchTarget(name="x", query="x", category="gpu", great_price=0)
+    for size in ("24", True, 0, -8, 24.5):
+        with pytest.raises(ValueError, match="memory"):
+            WatchTarget("x", "x", "gpu", great_price=1.0, memory_gb=size)
 
 
 def test_unknown_shipping_is_not_insane():

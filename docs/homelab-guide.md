@@ -63,7 +63,8 @@ still work for direct API callers on port 5678.
   must each be the whole message. The 6-digit code goes straight to Telegram
   from workflows, never through the assistant's reply. It is valid for
   120 s and works once. Three wrong codes cancel the pending action (and
-  Telegram says so); a wrong code with nothing pending does nothing.
+  Telegram says so); a wrong code with nothing pending does nothing, and
+  a code sent again after it was used cancels nothing.
   Codes can be asked for once per 10 s, 20 an hour.
 - **Public health is coarse.** `GET /healthz/homelab` shows per source
   `configured`, `ok` (`null` when unconfigured), `last_success`,
@@ -71,10 +72,13 @@ still work for direct API callers on port 5678.
   top-level `status`, `problems` (names only), `census_when` and
   `last_run`. It goes `degraded` when a source fails, is incomplete, or a
   census file is stale, when no watch ran in 15 minutes, or when this
-  machine has no internet (`offline` in `problems`). It never shows
+  machine has no internet (`offline` in `problems`), or when the stored
+  monitoring changes cannot be read (`settings_unreadable`: the profile's
+  own settings apply until you make a change again). It never shows
   URLs; error text and census `part_errors` need the bearer token.
 - **Outages are outages.** A census with no lease/ARP table, a Kuma reply
-  without heartbeats, or an HTTP 401 count as a failing source (the down
+  without heartbeats or monitors, a Home Assistant answer without any
+  entity, or an HTTP 401 count as a failing source (the down
   alert says "rejected the credentials" for 401/403), never as an empty
   house. Alerts are stored before sending and retried from an outbox.
 - **Offline machine.** When this machine has no internet, a Home Assistant
@@ -176,7 +180,7 @@ checkout.
    were; the homelab versions sit beside them as `*.homelab-ready`. The
    prepared compose declares clawrange's `clawrange-homelab` network as
    external, so that network must exist first (it appears once clawrange
-   runs this branch's compose):
+   runs a compose file that declares it):
 
    ```sh
    docker network inspect clawrange-homelab >/dev/null && echo "network ok"

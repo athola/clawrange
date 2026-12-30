@@ -108,6 +108,30 @@ def db(tmp_path):
     conn.close()
 
 
+@pytest.fixture
+def crm(tmp_path):
+    """An empty SQLite CRM of this test's own."""
+    from crm.sqlite_adapter import SQLiteCRM
+
+    adapter = SQLiteCRM(str(tmp_path / "crm.db"))
+    adapter.init()
+    return adapter
+
+
+@pytest.fixture
+def marketing_persona(monkeypatch):
+    """Run as the marketing tenant: its John-117 persona carries the
+    search_hygiene config, and OPERATOR_NAME names the operator. Persona
+    rules are profile data, so these tests say which profile they test."""
+    import tenant_profile
+
+    monkeypatch.setenv("CLAWRANGE_PROFILE", "marketing")
+    monkeypatch.setenv("OPERATOR_NAME", "Alex")
+    tenant_profile._ACTIVE.clear()
+    yield
+    tenant_profile._ACTIVE.clear()
+
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver", ""}
 _real_getaddrinfo = socket.getaddrinfo
 
@@ -166,6 +190,7 @@ def _reset_proxy_globals(monkeypatch):
     import scheduler
 
     monkeypatch.setattr(scheduler, "_STATE", scheduler._new_state())
+    monkeypatch.setattr("embeddings._wrong_size", set())
     # The alert sink is set by the app lifespan: a test that crashed inside
     # one must not leave every later test writing into its brain.
     monkeypatch.setattr("telegram._alert_sink", None)
@@ -186,11 +211,12 @@ def _isolate_soul_path(tmp_path_factory, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_homelab_codes(monkeypatch):
-    """No pending Home Assistant code or send history from another test."""
-    from homelab import actions, service
+    """No pending code, send history or reused observation from another test."""
+    from homelab import actions, security_service, service
 
     monkeypatch.setattr(service, "_pending", actions.new_codes())
-    monkeypatch.setattr(service, "_issued", {})
+    monkeypatch.setattr(security_service, "_codes", security_service._new_codes())
+    monkeypatch.setattr(security_service, "_last_obs", None)
 
 
 @pytest.fixture(autouse=True)

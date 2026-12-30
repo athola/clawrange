@@ -46,15 +46,20 @@ stop: ## Stop all services
 stop-clean: ## Stop all services and remove volumes
 	@./scripts/stop.sh --all
 
-# Stopping removes the Claude connector, so bring it back if it was running.
-# It needs only workflows, so a start that gave up waiting for OpenClaw does
-# not leave Claude without its endpoint. start's own checks run before the
-# stop: a value `start` refuses must not leave the stack down.
-restart: ## Restart the dev stack, and the Claude connector if it was running
+# Stopping takes DeerFlow and the Claude connector down too, so bring back
+# whichever was running.
+# The connector needs only workflows, so a start that gave up waiting for
+# OpenClaw does not leave Claude without its endpoint. start's own checks run
+# before the stop: a value `start` refuses must not leave the stack down.
+restart: ## Restart the dev stack, with DeerFlow and the Claude connector if they ran
 	@./scripts/start.sh --ensure-soul
 	@connector=$$(docker inspect -f '{{.State.Running}}' msp-connector 2>/dev/null); \
+	start=start; \
+	if [ -n "$$(docker ps -q --filter label=com.docker.compose.project=deer-flow 2>/dev/null)" ]; then \
+		start=start-full; \
+	fi; \
 	$(MAKE) stop || exit 1; \
-	rc=0; $(MAKE) start || rc=1; \
+	rc=0; $(MAKE) $$start || rc=1; \
 	if [ "$$connector" = true ]; then \
 		echo "Starting the Claude connector again (it was running)..."; \
 		$(MAKE) connector-start || rc=1; \
@@ -68,12 +73,14 @@ PROD_COMPOSE := -f docker-compose.yml -f docker-compose.prod.yml
 .PHONY: start-prod start-prod-full stop-prod
 
 # Same soul.md render guard as make start: a missing bind source would make
-# Docker create it as a root-owned directory.
-start-prod: ## Start core stack bound to Tailscale + localhost only
+# Docker create it as a root-owned directory. --skip-core only waits: compose
+# reports success as soon as OpenClaw's container exists, even if it then exits.
+start-prod: ## Start core stack bound to localhost, DOCKER_HOST_IP and Tailscale only
 	@./scripts/start.sh --ensure-soul
 	@docker compose $(PROD_COMPOSE) up -d --build
+	@./scripts/start.sh --skip-core
 	@$(LOAD_ENV); \
-	echo "Services bound to 127.0.0.1 + $${TAILSCALE_IP:-<TAILSCALE_IP unset>} (Tailscale)"
+	echo "Services bound to 127.0.0.1 + $${DOCKER_HOST_IP:-127.0.0.2} + $${TAILSCALE_IP:-<TAILSCALE_IP unset>} (Tailscale)"
 
 start-prod-full: ## Start full stack (prod mode) including DeerFlow
 	@./scripts/start.sh --ensure-soul
@@ -140,14 +147,17 @@ test-todo-live: ## Live /todo + /shop round trip against HA (sentinel items only
 # The task queue API requires a bearer token: export PROXY_AUTH_TOKEN from
 # .env (never printed) and refuse to run without it. The old .env.example
 # placeholder counts as unset (the API rejects it too, see workflows/auth.py).
-# Only the token leaves .env: the bridge's claude session runs on untrusted
-# queue text and inherits the bridge's environment, so the provider keys and
-# bot token must not be in it. TOME_BRIDGE_TIMEOUT etc. come from the shell.
+# Only the token and the port leave .env: the bridge's claude session runs on
+# untrusted queue text and inherits the bridge's environment, so the provider
+# keys and bot token must not be in it. TOME_BRIDGE_TIMEOUT etc. come from the
+# shell.
 TOME_BRIDGE_ENV = $(CHECK_ENV); if [ -f .env ]; then \
 		tok=$$(set -a; . ./.env >/dev/null 2>&1; printf '%s' "$${PROXY_AUTH_TOKEN:-}"); \
 		if [ -n "$$tok" ]; then PROXY_AUTH_TOKEN=$$tok; fi; \
+		WORKFLOWS_PORT=$$(set -a; . ./.env >/dev/null 2>&1; printf '%s' "$${WORKFLOWS_PORT:-}"); \
 	fi; \
-	export PROXY_AUTH_TOKEN; \
+	WORKFLOWS_BASE=$${WORKFLOWS_BASE:-http://localhost:$${WORKFLOWS_PORT:-5678}}; \
+	export PROXY_AUTH_TOKEN WORKFLOWS_BASE; \
 	if [ -z "$${PROXY_AUTH_TOKEN:-}" ] || [ "$${PROXY_AUTH_TOKEN}" = "generate-a-token-here" ]; then \
 		echo "PROXY_AUTH_TOKEN is empty or a placeholder: set a real token in .env (the task queue API requires it)." >&2; \
 		exit 1; \
@@ -248,13 +258,18 @@ validate: ## Validate config files and project structure
 
 .PHONY: profile persona grant grants revoke persona-demo seed-demo persona-export
 
+# The bare echo ends a last line that has no line break; the new setting would
+# otherwise become part of that value.
 profile: ## Render a profile's persona files (as make persona) + set it in .env (PROFILE=<name>)
 	@$(NEED_PROFILE)
 	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$$PROFILE_ARG"
 	@if [ -f .env ]; then \
 		if grep -q '^CLAWRANGE_PROFILE=' .env; then \
 			sed -i.bak "s/^CLAWRANGE_PROFILE=.*/CLAWRANGE_PROFILE=$$PROFILE_ARG/" .env && rm -f .env.bak; \
-		else echo "CLAWRANGE_PROFILE=$$PROFILE_ARG" >> .env; fi; \
+		else \
+			if [ -n "$$(tail -c 1 .env)" ]; then echo >> .env; fi; \
+			echo "CLAWRANGE_PROFILE=$$PROFILE_ARG" >> .env; \
+		fi; \
 		echo "set CLAWRANGE_PROFILE=$$PROFILE_ARG in .env"; \
 	else echo "no .env yet — run 'make setup' first (CLAWRANGE_PROFILE not set)"; fi
 
@@ -309,7 +324,7 @@ lint: ## Run all linters: ShellCheck (scripts) + ruff + mypy (Python)
 	@command -v shellcheck >/dev/null 2>&1 || { \
 		echo "ERROR: shellcheck not installed (apt install shellcheck / brew install shellcheck)" >&2; \
 		exit 1; }
-	@shellcheck --severity=warning scripts/*.sh scripts/tests/*.sh workflows/*.sh && echo "All scripts pass ShellCheck"
+	@shellcheck --severity=warning scripts/*.sh scripts/tests/*.sh workflows/*.sh openclaw/*.sh && echo "All scripts pass ShellCheck"
 	@uv run ruff check .
 	@uv run ruff format --check .
 	@uv run mypy workflows scripts tests

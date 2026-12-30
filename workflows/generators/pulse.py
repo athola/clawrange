@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from zoneinfo import ZoneInfo
 
 import llm
@@ -46,6 +46,31 @@ _LAST_HOT_PULSE_DELIVERY_AT: datetime | None = None
 _HOT_PULSE_IN_QUIET_HOURS: bool = False
 
 
+class Pick(NamedTuple):
+    """A post, the project that claimed it, its literal-match relevance and
+    the search query that found it, which the message groups by."""
+
+    project: dict
+    post: RedditPost
+    rel: float
+    query: str
+
+
+@dataclass(frozen=True)
+class _PulseSettings:
+    """What one fire was asked for: the generator's keyword arguments."""
+
+    window: str
+    min_relevance: float
+    min_delivery_interval_minutes: int
+    quiet_hours_start: int
+    quiet_hours_end: int
+    quiet_hours_tz: str | None
+    web_max_age_days: int
+    web_max_results: int
+    web_min_interval_minutes: int
+
+
 # Quiet-hours check (patchable by name in tests): the shared hour window.
 _is_quiet_hours = tenant_profile.hour_in_window
 
@@ -64,9 +89,10 @@ def _render_pick_lines(
     # title can't break or inject into the `[title](url)` link.
     title = rundown._clean_title(post.title) or "(untitled)"
     star = "★ " if is_bonus else ""
+    facts = post_picks._pick_facts(post, topics, terms, is_bonus)
     return [
         f"  • {star}[{title}]({post.url})",
-        f"    {post_picks._pick_facts(post, topics, terms, is_bonus)}",
+        f"    {rundown._escape_md(facts)}",
         f"    Why: {post_picks._comment_angle(post)}",
     ]
 
@@ -75,13 +101,16 @@ def _pulse_gated(
     brain_db,
     now: datetime,
     schedule_id: str,
-    min_delivery_interval_minutes: int,
-    quiet_hours_start: int,
-    quiet_hours_end: int,
-    quiet_hours_tz: str | None,
+    settings: _PulseSettings,
 ) -> bool:
     """True when this fire must not scan or send: quiet hours, or too soon
-    after the last delivery. Records why on the schedule row."""
+    after the last delivery. Records why on the schedule row.
+
+    Telegram delivery is throttled to once per
+    `min_delivery_interval_minutes` (default 15min). A throttled fire
+    skips the search and Telegram and only updates the schedule's
+    last_run/last_status, so the operator can see the schedule is alive.
+    """
     global _HOT_PULSE_IN_QUIET_HOURS
 
     # Quiet-hours gate: skip Reddit + Telegram entirely when the
@@ -93,25 +122,25 @@ def _pulse_gated(
     # per night. On the first non-quiet fire after the window the
     # flag clears and the normal flow resumes (and naturally rewrites
     # last_status with "ok"/"throttled" as part of delivery).
-    quiet_hours_tz = quiet_hours_tz or tenant_profile.operator_timezone()
-    in_quiet = _is_quiet_hours(now, quiet_hours_start, quiet_hours_end, quiet_hours_tz)
+    tz = settings.quiet_hours_tz or tenant_profile.operator_timezone()
+    start, end = settings.quiet_hours_start, settings.quiet_hours_end
+    in_quiet = _is_quiet_hours(now, start, end, tz)
     if in_quiet:
         if not _HOT_PULSE_IN_QUIET_HOURS:
-            local_now = now.astimezone(ZoneInfo(quiet_hours_tz)).strftime("%H:%M")
+            local_now = now.astimezone(ZoneInfo(tz)).strftime("%H:%M")
             common._record_status(
                 brain_db,
                 schedule_id,
-                f"quiet hours (entered at {local_now} {quiet_hours_tz}, "
-                f"resume {quiet_hours_end:02d}:00)",
+                f"quiet hours (entered at {local_now} {tz}, resume {end:02d}:00)",
                 when=now,
             )
             _HOT_PULSE_IN_QUIET_HOURS = True
             logger.info(
                 "hot_pulse: entering quiet hours (%02d:00-%02d:00 %s), "
                 "suppressing delivery until window ends",
-                quiet_hours_start,
-                quiet_hours_end,
-                quiet_hours_tz,
+                start,
+                end,
+                tz,
             )
         return True
     if _HOT_PULSE_IN_QUIET_HOURS:
@@ -122,19 +151,20 @@ def _pulse_gated(
     # min_delivery_interval_minutes. On throttled fires we skip the scan
     # and Telegram and just update the schedule status, so the operator
     # sees the schedule is still alive.
+    min_interval = settings.min_delivery_interval_minutes
     if _LAST_HOT_PULSE_DELIVERY_AT is not None:
         elapsed_min = (now - _LAST_HOT_PULSE_DELIVERY_AT).total_seconds() / 60.0
-        if elapsed_min < min_delivery_interval_minutes:
+        if elapsed_min < min_interval:
             common._record_status(
                 brain_db,
                 schedule_id,
-                f"throttled ({elapsed_min:.1f}m of {min_delivery_interval_minutes}m)",
+                f"throttled ({elapsed_min:.1f}m of {min_interval}m)",
                 when=now,
             )
             logger.info(
                 "hot_pulse: throttled — %.1fm since last delivery (min interval %dm)",
                 elapsed_min,
-                min_delivery_interval_minutes,
+                min_interval,
             )
             return True
     return False
@@ -145,7 +175,7 @@ async def hot_pulse_generator(
     project_slugs: list[str] | None = None,
     extra_subreddits: list[str] | None = None,
     max_per_project: int = 25,
-    window: str = "15m",
+    window: str = "3h",
     min_relevance: float = 1.0,
     min_delivery_interval_minutes: int = 15,
     quiet_hours_start: int = 0,
@@ -159,63 +189,29 @@ async def hot_pulse_generator(
 ) -> None:
     """Reddit pulse for brand-new comment candidates.
 
-    While Reddit is retired (TR-028) the pulse reads Reddit through web
-    search instead (TR-029, `_collect_web_pulse_candidates`): one paid
-    search per project, at most once per `web_min_interval_minutes`
-    however often it is fired, threads kept when their post id is within
-    `web_max_age_days` (at most 10) of today's estimated newest id, and
-    `window` unused. The gates, relevance floor, dedup and delivery below
-    are the same.
+    Gates the fire (`_pulse_gated`), searches (`_scan_for_pulse`), then
+    records the cycle and delivers its picks (`_report_pulse`).
 
-    Telegram delivery is throttled to once per
-    `min_delivery_interval_minutes` (default 15min). A throttled fire
-    skips the search and Telegram and only updates the schedule's
-    last_run/last_status, so the operator can see the schedule is alive.
-
-    Per project, searches the union of that project's subreddits +
-    the AI-coding extras for posts created in the last `window`
-    (default 15m). High-precision filter: a post must literally match
-    a project topic (rel 1.0) or search_term (rel 1.5) in title or
-    snippet — `min_relevance` (default 1.0) is the floor. The 15min
-    upvote sample is too small to fall back on popularity, so the
-    operator's stated rule applies: surface only the highly relevant,
-    let the 24h morning_digest's popular-bonus tier handle the
-    less-relevant-but-popular case.
-
-    `max_per_project` defaults to 25 — effectively uncapped for any
-    realistic window. The operator wants every relevant post
-    surfaced, not a top-3 truncation; on the rare cycle where many
-    posts match, the cap prevents a runaway message.
-
-    Dedup is via scan_cache `kind="reddit_pulse"` — a separate
-    namespace from the morning_digest's `kind="reddit_post"`. That
-    means a post seen by the pulse will still be eligible for the
-    next morning_digest. Within the pulse's own stream, dedup also
-    means a post caught at fire N (still 5min old) won't re-report
-    at fires N+1 (10min old) and N+2 (15min old) — each post lands
-    in Telegram exactly once.
-
-    The Telegram message uses the same 3-line per-pick rendering as
-    the morning_digest. No comment-draft tasks are queued; the
-    direct Reddit URL is enough for the operator to click through
-    and write their own reply.
+    The default `window` is longer than the seeded two-hour schedule, so a
+    late fire leaves no gap; dedup keeps the overlap from repeating a post.
 
     Skips Telegram delivery silently when no fresh picks exist
     (logged as a heartbeat WARNING so the cron is still observable).
     """
-    global _LAST_HOT_PULSE_DELIVERY_AT
-
     now = datetime.now(UTC)
-
-    if _pulse_gated(
-        brain_db,
-        now,
-        schedule_id,
+    settings = _PulseSettings(
+        window=window,
+        min_relevance=min_relevance,
         min_delivery_interval_minutes=min_delivery_interval_minutes,
         quiet_hours_start=quiet_hours_start,
         quiet_hours_end=quiet_hours_end,
         quiet_hours_tz=quiet_hours_tz,
-    ):
+        web_max_age_days=web_max_age_days,
+        web_max_results=web_max_results,
+        web_min_interval_minutes=web_min_interval_minutes,
+    )
+
+    if _pulse_gated(brain_db, now, schedule_id, settings):
         return
 
     plan = post_picks._scan_plan(brain_db, project_slugs, extra_subreddits, "hot_pulse")
@@ -232,18 +228,30 @@ async def hot_pulse_generator(
             logger.warning("hot_pulse: window: %s", exc)
             return
 
-    scan = await _scan_for_pulse(
-        brain_db,
-        projects,
-        scan_subreddits,
-        window,
-        min_relevance,
-        web_max_age_days,
-        web_max_results,
-        web_min_interval_minutes,
-    )
+    scan = await _scan_for_pulse(brain_db, projects, scan_subreddits, settings)
     if scan.searched and not scan.held and not scan.outage:
         post_picks._record_impressions(brain_db, scan_subreddits, project_sub_sets)
+    await _report_pulse(
+        brain_db, schedule_id, projects, scan_subreddits, scan, max_per_project, now
+    )
+
+
+async def _report_pulse(
+    brain_db,
+    schedule_id: str,
+    projects: list[dict],
+    scan_subreddits: list[str],
+    scan: _PulseScan,
+    max_per_project: int,
+    now: datetime,
+) -> None:
+    """Record the cycle on the schedule row and send its picks, if any.
+
+    Only a full delivery marks the picks seen and starts the throttle, which
+    counts from `now`, the start of the fire.
+    """
+    global _LAST_HOT_PULSE_DELIVERY_AT
+
     by_project, by_project_by_category = _cap_pulse_picks(
         scan.candidates, max_per_project
     )
@@ -254,13 +262,7 @@ async def hot_pulse_generator(
     # fires bypass run_schedule_now (which is what normally writes
     # those fields), so without this the schedule looks stale and the
     # operator can't distinguish "scheduler dead" from "no fresh hits".
-    if scan.held:
-        status = f"{scan.source} held, 0 picks ({scan.note})"
-    elif scan.outage:
-        status = f"{scan.source} outage, 0 picks ({scan.note})"
-    else:
-        status = f"ok ({n_picks} picks; {scan.note})"
-    common._record_status(brain_db, schedule_id, status)
+    common._record_status(brain_db, schedule_id, scan.status(n_picks))
 
     if not any(by_project.values()):
         # Quiet pulse — no Telegram noise. Logged at WARNING level
@@ -312,11 +314,17 @@ def _mark_pulse_delivered(
     where the same post otherwise pingpongs between projects on consecutive
     fires (loser project's is_seen(post, slug) check returns False because
     only the owner was marked).
+
+    Dedup is via scan_cache `kind="reddit_pulse"` — a separate
+    namespace from the morning_digest's `kind="reddit_post"`. That
+    means a post seen by the pulse will still be eligible for the
+    next morning_digest. Within the pulse's own stream, dedup also
+    means a post still inside the window at the next fire is not
+    reported again — each post lands in Telegram exactly once.
     """
     for slug, picks in by_project.items():
         for post, _rel in picks:
-            for s in slugs:
-                brain_db.mark_seen("reddit_pulse", post.id, s)
+            common.mark_seen_everywhere(brain_db, "reddit_pulse", post.id, slugs)
             brain_db.record_subreddit_hit(post.subreddit, slug)
 
 
@@ -324,7 +332,7 @@ def _mark_pulse_delivered(
 class _PulseScan:
     """One fire's candidates, where they came from and how the search went."""
 
-    candidates: dict[str, tuple[dict, RedditPost, float, str]]
+    candidates: dict[str, Pick]
     source: str
     note: str
     window_label: str
@@ -332,62 +340,65 @@ class _PulseScan:
     held: bool = False
     searched: bool = True
 
+    def status(self, n_picks: int) -> str:
+        """The schedule row's text for this fire."""
+        if self.held:
+            return f"{self.source} held, 0 picks ({self.note})"
+        if self.outage:
+            return f"{self.source} outage, 0 picks ({self.note})"
+        return f"ok ({n_picks} picks; {self.note})"
+
 
 async def _scan_for_pulse(
     brain_db,
     projects: list[dict],
     scan_subreddits: list[str],
-    window: str,
-    min_relevance: float,
-    web_max_age_days: int,
-    web_max_results: int,
-    web_min_interval_minutes: int,
+    settings: _PulseSettings,
 ) -> _PulseScan:
-    """Search Reddit, or the web while Reddit is retired."""
+    """Search Reddit, or the web while Reddit is retired.
+
+    While Reddit is retired (TR-028) the pulse reads Reddit through web
+    search instead (TR-029, `_collect_web_pulse_candidates`): one paid
+    search per project, at most once per `web_min_interval_minutes`
+    however often it is fired, threads kept when their post id is within
+    `web_max_age_days` (at most 10) of today's estimated newest id, and
+    `window` unused. The gates, relevance floor, dedup and delivery
+    are the same.
+    """
     if reddit_search.retired() and not reddit_web.configured():
         return _PulseScan(
             {},
             "reddit",
             "reddit retired; web search not configured",
-            window,
+            settings.window,
             searched=False,
         )
     if reddit_search.retired():
-        web = await _collect_web_pulse_candidates(
-            brain_db,
-            projects,
-            scan_subreddits,
-            min_relevance,
-            web_max_age_days,
-            web_max_results,
-            web_min_interval_minutes,
-        )
-        days = min(web_max_age_days, reddit_web.MAX_AGE_DAYS_CAP)
-        return _PulseScan(
-            web.candidates,
-            "web search",
-            web.note,
-            f"{days}d, via web search",
-            outage=web.failed_all,
-            held=web.held,
+        return await _collect_web_pulse_candidates(
+            brain_db, projects, scan_subreddits, settings
         )
     # One health spans the fire so an outage is visible in the status
     # row instead of reading as a quiet "0 picks" cycle.
     health = reddit_search.SearchHealth()
-    candidates = await _collect_pulse_candidates(
-        brain_db, projects, scan_subreddits, health, window, min_relevance
+    candidates, searches, failures = await _collect_pulse_candidates(
+        brain_db, projects, scan_subreddits, health, settings
     )
+    note = health.summary() if health.requests else "no reddit requests"
+    if failures:
+        note += f"; {len(failures)}/{searches} searches failed: {failures[0]}"
     return _PulseScan(
         candidates,
         "reddit",
-        health.summary() if health.requests else "no reddit requests",
-        window,
-        outage=health.requests > 0 and health.ok == 0,
+        note,
+        settings.window,
+        # A crash before the first request leaves nothing in `health`.
+        outage=(health.requests > 0 and health.ok == 0)
+        or (searches > 0 and len(failures) == searches),
     )
 
 
 def _keep_best_match(
-    best_for_post: dict[str, tuple[dict, RedditPost, float, str]],
+    best_for_post: dict[str, Pick],
     project: dict,
     post: RedditPost,
     rel: float,
@@ -395,8 +406,8 @@ def _keep_best_match(
 ) -> None:
     """Give a pulse post to the project it matches best; the first wins ties."""
     prior = best_for_post.get(post.id)
-    if prior is None or rel > prior[2]:
-        best_for_post[post.id] = (project, post, rel, query)
+    if prior is None or rel > prior.rel:
+        best_for_post[post.id] = Pick(project, post, rel, query)
 
 
 async def _collect_pulse_candidates(
@@ -404,30 +415,37 @@ async def _collect_pulse_candidates(
     projects: list[dict],
     scan_subreddits: list[str],
     health: reddit_search.SearchHealth,
-    window: str,
-    min_relevance: float,
-) -> dict[str, tuple[dict, RedditPost, float, str]]:
+    settings: _PulseSettings,
+) -> tuple[dict[str, Pick], int, list[str]]:
     """Unseen posts in the window that clear `min_relevance`, each routed
-    to its best-matching project.
+    to its best-matching project. Also returns how many searches ran and one
+    reason per failed search.
 
-    Each entry tracks the project that claimed the post, the post object,
-    the literal-match relevance (>= 1.0 for keyword hits, 0.5 for
-    Reddit-search-only baseline), and the search query that brought the
-    post back. The query becomes the "category bucket" the render groups by.
+    Per project, searches the union of that project's subreddits +
+    the AI-coding extras for posts created in the last `window`.
+    High-precision filter: a post must literally match
+    a project topic (rel 1.0) or search_term (rel 1.5) in title or
+    snippet — `min_relevance` (default 1.0) is the floor. The few hours'
+    upvote sample is too small to fall back on popularity, so the
+    operator's stated rule applies: surface only the highly relevant,
+    let the 24h morning_digest's popular-bonus tier handle the
+    less-relevant-but-popular case.
     """
-    best_for_post: dict[str, tuple[dict, RedditPost, float, str]] = {}
+    best_for_post: dict[str, Pick] = {}
+    searches = 0
+    failures: list[str] = []
     for project in projects:
         slug = project["slug"]
         topics = project_list(project, "topics")
         terms = project_list(project, "search_terms")
-        queries = (terms or topics or [slug])[:3]
 
-        for query in queries:
+        for query in rundown.queries(project, 3):
+            searches += 1
             try:
                 posts = await reddit_search.search_subreddits(
                     query,
                     scan_subreddits,
-                    since=window,
+                    since=settings.window,
                     sort="new",
                     limit_per_sub=10,
                     health=health,
@@ -437,49 +455,23 @@ async def _collect_pulse_candidates(
                 logger.warning(
                     "hot_pulse: search failed for %s/%s: %s", slug, query, exc
                 )
+                failures.append(type(exc).__name__)
                 continue
 
             for post in posts:
                 if brain_db.is_seen("reddit_pulse", post.id, slug):
                     continue
                 rel = post_picks._score_relevance(post, topics, terms)
-                if rel < min_relevance:
+                if rel < settings.min_relevance:
                     continue
                 _keep_best_match(best_for_post, project, post, rel, query)
-    return best_for_post
+    return best_for_post, searches, failures
 
 
-@dataclass
-class _WebPulse:
-    """What the web-search pulse found: routed candidates and a status note."""
-
-    candidates: dict[str, tuple[dict, RedditPost, float, str]]
-    note: str
-    failed_all: bool
-    held: bool = False
-
-
-async def _collect_web_pulse_candidates(
-    brain_db,
-    projects: list[dict],
-    scan_subreddits: list[str],
-    min_relevance: float,
-    max_age_days: int,
-    max_results: int,
-    min_interval_minutes: int = 60,
-) -> _WebPulse:
-    """The pulse's candidates from web search, while Reddit is retired.
-
-    One search per project over its first three search terms (or topics),
-    limited to the scanned subreddits, at most once per
-    `min_interval_minutes` and never while the balance floor holds (both
-    read as held). The stored mark moves up first (reddit_web.advance);
-    then threads more than `max_age_days` below today's estimated newest
-    id, seen ones and ones under `min_relevance` drop out, and each thread
-    goes to its best-matching project. A search that fails is counted, and
-    when every search failed the run is an outage.
-    """
-    now = reddit_web.utcnow()
+async def _web_search_hold(
+    brain_db, now: datetime, min_interval_minutes: int
+) -> str | None:
+    """Why the paid web search must not run now, or None when it may."""
     last = brain_db.get_mark(reddit_web.LAST_SEARCH_MARK)
     if last and min_interval_minutes > 0:
         try:
@@ -487,24 +479,26 @@ async def _collect_web_pulse_candidates(
         except (ValueError, TypeError):
             since = None
         if since is not None and 0 <= since < min_interval_minutes:
-            note = (
+            return (
                 f"last web search {since:.0f}m ago, "
                 f"min interval {min_interval_minutes}m"
             )
-            return _WebPulse({}, note, failed_all=False, held=True)
     if not await llm.search_allowed():
-        note = f"held by the balance floor (balance {llm.describe_balance()})"
-        return _WebPulse({}, note, failed_all=False, held=True)
-    # Stamped before the searches: a failed search is billed too.
-    brain_db.set_mark(reddit_web.LAST_SEARCH_MARK, now.isoformat())
+        return f"held by the balance floor (balance {llm.describe_balance()})"
+    return None
 
+
+async def _search_web_per_project(
+    projects: list[dict], scan_subreddits: list[str], max_results: int
+) -> tuple[list[tuple[dict, str, RedditPost]], int, list[str]]:
+    """One web search per project over its first three search terms (or
+    topics), limited to the scanned subreddits. Returns the (project, query,
+    post) hits, the number of pages cited and one reason per failed search."""
     found: list[tuple[dict, str, RedditPost]] = []
     failures: list[str] = []
     cited = 0
     for project in projects:
-        terms = project_list(project, "search_terms")
-        topics = project_list(project, "topics")
-        query = ", ".join((terms or topics or [project["slug"]])[:3])
+        query = ", ".join(rundown.queries(project, 3))
         try:
             result = await reddit_web.search(query, scan_subreddits, max_results)
         except UpstreamError as exc:
@@ -519,6 +513,38 @@ async def _collect_web_pulse_candidates(
             continue
         cited += result.cited
         found.extend((project, query, post) for post in result.posts)
+    return found, cited, failures
+
+
+async def _collect_web_pulse_candidates(
+    brain_db,
+    projects: list[dict],
+    scan_subreddits: list[str],
+    settings: _PulseSettings,
+) -> _PulseScan:
+    """The pulse's candidates from web search, while Reddit is retired.
+
+    One search per project (`_search_web_per_project`), at most once per
+    `web_min_interval_minutes` and never while the balance floor holds (both
+    read as held). The stored mark moves up first (reddit_web.advance);
+    then threads more than `web_max_age_days` below today's estimated newest
+    id, seen ones and ones under `min_relevance` drop out, and each thread
+    goes to its best-matching project. A search that fails is counted, and
+    when every search failed the run is an outage.
+    """
+    now = reddit_web.utcnow()
+    max_age_days = settings.web_max_age_days
+    days = min(max_age_days, reddit_web.MAX_AGE_DAYS_CAP)
+    label = f"{days}d, via web search"
+    held = await _web_search_hold(brain_db, now, settings.web_min_interval_minutes)
+    if held:
+        return _PulseScan({}, "web search", held, label, held=True)
+    # Stamped before the searches: a failed search is billed too.
+    brain_db.set_mark(reddit_web.LAST_SEARCH_MARK, now.isoformat())
+
+    found, cited, failures = await _search_web_per_project(
+        projects, scan_subreddits, settings.web_max_results
+    )
 
     stored = reddit_web.load_mark(brain_db.get_mark(reddit_web.NEWEST_MARK))
     mark = reddit_web.advance(stored, [post for _, _, post in found], now)
@@ -529,7 +555,7 @@ async def _collect_web_pulse_candidates(
         for p in reddit_web.fresh([p for _, _, p in found], mark, now, max_age_days)
     }
 
-    best_for_post: dict[str, tuple[dict, RedditPost, float, str]] = {}
+    best_for_post: dict[str, Pick] = {}
     for project, query, post in found:
         slug = project["slug"]
         if post.id not in fresh_ids or brain_db.is_seen("reddit_pulse", post.id, slug):
@@ -537,7 +563,7 @@ async def _collect_web_pulse_candidates(
         rel = post_picks._score_relevance(
             post, project_list(project, "topics"), project_list(project, "search_terms")
         )
-        if rel < min_relevance:
+        if rel < settings.min_relevance:
             continue
         _keep_best_match(best_for_post, project, post, rel, query)
 
@@ -551,11 +577,17 @@ async def _collect_web_pulse_candidates(
         note += f", newest {age:.1f}d"
     if failures:
         note += f"; {len(failures)}/{len(projects)} searches failed: {failures[0]}"
-    return _WebPulse(best_for_post, note, failed_all=len(failures) == len(projects))
+    return _PulseScan(
+        best_for_post,
+        "web search",
+        note,
+        label,
+        outage=len(failures) == len(projects),
+    )
 
 
 def _cap_pulse_picks(
-    best_for_post: dict[str, tuple[dict, RedditPost, float, str]],
+    best_for_post: dict[str, Pick],
     max_per_project: int,
 ) -> tuple[
     dict[str, list[tuple[RedditPost, float]]],
@@ -565,6 +597,11 @@ def _cap_pulse_picks(
 
     Cap first, then render and mark seen from the same capped picks: a
     post that was cut must stay unseen so a later fire can surface it.
+
+    `max_per_project` defaults to 25 — effectively uncapped for any
+    realistic window. The operator wants every relevant post
+    surfaced, not a top-3 truncation; on the rare cycle where many
+    posts match, the cap prevents a runaway message.
     """
     by_project: dict[str, list[tuple[RedditPost, float]]] = {}
     for project, post, rel, query in best_for_post.values():
@@ -597,9 +634,12 @@ def _render_pulse(
     """The pulse message, with category buckets per project.
 
     Within each project block, picks subdivide by the search query that
-    brought them back. Each pick is also tagged 📌 (literal phrase match,
-    rel >= 1.0) or ◇ (semantic-only match via Reddit's search ranking,
-    rel == 0.5) so the operator can tell precision tiers at a glance.
+    brought them back.
+
+    The Telegram message uses the same 3-line per-pick rendering as
+    the morning_digest. No comment-draft tasks are queued; the
+    direct Reddit URL is enough for the operator to click through
+    and write their own reply.
     """
     lines = [f"*Hot pulse — fresh posts (last {window})*", ""]
     for project in projects:
@@ -609,20 +649,18 @@ def _render_pulse(
             continue
         topics = project_list(project, "topics")
         terms = project_list(project, "search_terms")
-        lines.append(f"*{slug}* ({project['owner']}/{project['repo']})")
+        repo = rundown._escape_md(f"{project['owner']}/{project['repo']}")
+        lines.append(f"*{slug}* ({repo})")
         # Sort categories by total pick count desc (most active first).
         sorted_cats = sorted(cat_map.items(), key=lambda kv: len(kv[1]), reverse=True)
         for category, cat_picks in sorted_cats:
             cat_picks_sorted = sorted(
                 cat_picks, key=post_picks._engagement_rank, reverse=True
             )
-            lines.append(f'  Category: "{category}"')
-            for post, rel in cat_picks_sorted:
-                tier = "📌" if rel >= 1.0 else "◇"
+            lines.append(f'  Category: "{rundown._escape_md(category)}"')
+            for post, _rel in cat_picks_sorted:
                 pick_lines = _render_pick_lines(post, topics, terms, is_bonus=False)
-                # Replace the bullet with our tier marker on line 0,
-                # leave the facts/why lines alone.
-                pick_lines[0] = pick_lines[0].replace("  • ", f"  • {tier} ", 1)
+                pick_lines[0] = pick_lines[0].replace("  • ", "  • 📌 ", 1)
                 lines.extend(pick_lines)
         lines.append("")
     return "\n".join(lines).strip()

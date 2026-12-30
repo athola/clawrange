@@ -1,7 +1,9 @@
 import pytest
 
 import persona_learning as pl
+import tenant_profile
 from brain_db import BrainDB
+from persona import compose_persona
 
 
 def test_propose_rejects_bad_kind(db):
@@ -26,6 +28,39 @@ def test_propose_creates_draft_and_pending(db):
     assert row["status"] == "pending" and row["task_id"]
     task = db.get_task(row["task_id"])
     assert task["description"].startswith("[DRAFT]")
+
+
+def test_the_same_learning_is_queued_once_unless_rejected(db):
+    first = pl.propose(db, "cos", "persona", "Tone", "Be terse.", "reflect")
+    assert "duplicate" not in first
+    again = pl.propose(db, "cos", "persona", "Tone", " Be terse. ", "feedback")
+    assert (again["id"], again["duplicate"]) == (first["id"], True)
+    assert len(db.list_tasks()) == 1
+    pl.approve(db, "cos", first["id"], render_fn=lambda lrn: None)
+    again = pl.propose(db, "cos", "persona", "Tone", "Be terse.", "reflect")
+    assert (again["id"], again["status"]) == (first["id"], "approved")
+    # Another kind, target or profile is another learning.
+    pl.propose(db, "cos", "identity", "Tone", "Be terse.", "feedback")
+    pl.propose(db, "cos", "persona", "", "Be terse.", "feedback")
+    pl.propose(db, "other", "persona", "Tone", "Be terse.", "feedback")
+    assert len(db.list_tasks()) == 4
+    pl.reject(db, "cos", first["id"])
+    new = pl.propose(db, "cos", "persona", "Tone", "Be terse.", "feedback")
+    assert new["id"] != first["id"] and new["status"] == "pending"
+
+
+def test_a_learning_approved_twice_is_exported_and_rendered_once(db):
+    """Older databases can hold two approved copies."""
+    for _ in range(2):
+        row = db.create_learning("cos", "persona", "Tone", "Be terse.", "reflect")
+        db.set_learning_status(row["id"], "approved")
+    row = db.create_learning("cos", "identity", "Tone", "Be terse.", "feedback")
+    db.set_learning_status(row["id"], "approved")
+    kinds = [e["kind"] for e in pl.export_overlay(db, "cos")]
+    assert sorted(kinds) == ["identity", "persona"]
+    profile = tenant_profile.Profile("cos", {"assistant": {"name": "A"}})
+    text = compose_persona(profile, db.list_learnings(profile="cos"))
+    assert text.count("Be terse.") == 1
 
 
 def test_approve_invokes_render_with_approved(db):
@@ -118,6 +153,12 @@ def test_seed_overlay_skips_invalid_items(db):
     assert len(db.list_learnings(profile="cos")) == 1
 
 
+def test_export_keeps_an_entry_it_cannot_read(db):
+    """Export rewrites the file, and a slip in a hand edit is not a deletion."""
+    broken = ["just a sentence", {"target": "Tone"}]
+    assert pl.export_overlay(db, "cos", existing=broken) == broken
+
+
 def test_load_overlay_reads_learned_yaml(tmp_path, monkeypatch):
     import tenant_profile
 
@@ -156,8 +197,8 @@ def test_scan_signals_disabled_by_default(db, monkeypatch):
 
 def test_scan_signals_enabled_returns_proposals(db, monkeypatch):
     monkeypatch.setenv("PERSONA_SIGNAL_LEARNING", "1")
-    for _ in range(3):
-        pl.propose(db, "cos", "persona", "Tone", "Be terse.", "feedback")
+    for i in range(3):
+        pl.propose(db, "cos", "persona", "Tone", f"Be terse ({i}).", "feedback")
     out = pl.scan_signals(db, "cos")
     # 3+ pending on the same target must surface exactly one meta-proposal
     assert len(out) == 1
@@ -168,8 +209,16 @@ def test_scan_signals_enabled_returns_proposals(db, monkeypatch):
 
 def test_scan_signals_below_threshold_proposes_nothing(db, monkeypatch):
     monkeypatch.setenv("PERSONA_SIGNAL_LEARNING", "1")
-    for _ in range(2):
-        pl.propose(db, "cos", "persona", "Tone", "Be terse.", "feedback")
+    for i in range(2):
+        pl.propose(db, "cos", "persona", "Tone", f"Be terse ({i}).", "feedback")
+    assert pl.scan_signals(db, "cos") == []
+
+
+def test_scan_signals_ignores_feedback_without_a_target(db, monkeypatch):
+    """Chat feedback names no target: three unrelated messages are no topic."""
+    monkeypatch.setenv("PERSONA_SIGNAL_LEARNING", "1")
+    for text in ("Be terse.", "Use metric units.", "Greet me in the morning."):
+        pl.propose(db, "cos", "persona", "", text, "feedback")
     assert pl.scan_signals(db, "cos") == []
 
 

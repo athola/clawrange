@@ -192,3 +192,73 @@ class TestBackfill:
         out = asyncio.run(embeddings.backfill(db, _cfg(EMBED_DIM="4")))
         assert out["failed"] == 1 and "rejected" not in out
         assert len(db.missing_embeddings(10)) == 1
+
+    def _answers(self, monkeypatch, status_for):
+        """A provider whose status depends on the inputs. Returns the list of
+        requests it got."""
+        calls: list[list[str]] = []
+        good = _fake_request(4)
+
+        async def fake(inputs, cfg):
+            calls.append(list(inputs))
+            status = status_for(inputs)
+            return await good(inputs, cfg) if status == 200 else httpx.Response(status)
+
+        monkeypatch.setattr(embeddings, "request", fake)
+        monkeypatch.setattr(embeddings, "BATCH", 4)
+        return calls
+
+    def _pages(self, db, texts):
+        for i, text in enumerate(texts):
+            db.upsert_page(f"p/{i}", f"P{i}", "note", text)
+
+    def _run(self, db, **cfg):
+        cfg = _cfg(**{"EMBED_DIM": "4", **cfg})
+        return asyncio.run(embeddings.backfill(db, cfg))
+
+    @staticmethod
+    def _poisoned(status):
+        return lambda inputs: status if any("POISON" in t for t in inputs) else 200
+
+    def test_a_chunk_that_always_fails_does_not_block_the_rest(self, db, monkeypatch):
+        """The oldest chunks come first, so they are first in line every run."""
+        self._pages(db, ["POISON", *(f"body {i}" for i in range(11))])
+        self._answers(monkeypatch, self._poisoned(500))
+        assert self._run(db) == {"stored": 8, "failed": 4, "pruned": 0}
+
+    def test_an_outage_ends_the_run_at_the_second_batch(self, db, monkeypatch):
+        self._pages(db, [f"body {i}" for i in range(20)])
+        calls = self._answers(monkeypatch, lambda inputs: 503)
+        assert self._run(db)["failed"] == 20
+        assert len(calls) == 2
+
+    def test_a_moderated_chunk_is_marked_like_any_refused_one(self, db, monkeypatch):
+        self._pages(db, ["POISON", *(f"body {i}" for i in range(7))])
+        self._answers(monkeypatch, self._poisoned(403))
+        assert self._run(db) == {"stored": 7, "rejected": 1, "pruned": 0}
+        assert db.missing_embeddings(10) == []
+
+    def test_a_key_that_runs_out_during_a_run_marks_nothing(self, db, monkeypatch):
+        """OpenRouter answers 403 for that as well as for moderation."""
+        self._pages(db, [f"body {i}" for i in range(8)])
+        calls = self._answers(
+            monkeypatch, lambda inputs: 200 if len(calls) == 1 else 403
+        )
+        out = self._run(db)
+        assert out["stored"] == 4 and "rejected" not in out
+        assert len(db.missing_embeddings(10)) == 4
+
+    def test_a_model_with_another_size_is_paid_for_once(self, db, monkeypatch, caplog):
+        self._pages(db, [f"body {i}" for i in range(12)])
+        calls = []
+        monkeypatch.setattr(embeddings, "request", _fake_request(3, calls))
+        monkeypatch.setattr(embeddings, "BATCH", 4)
+        for _ in range(3):
+            # Still a failure each time, so the health report keeps it.
+            assert self._run(db) == {"stored": 0, "failed": 12, "pruned": 0}
+        assert len(calls) == 1
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1 and "3" in errors[0] and "EMBED_DIM is 4" in errors[0]
+        # Another size is another question.
+        monkeypatch.setattr(embeddings, "request", _fake_request(4))
+        assert self._run(db, EMBED_MODEL="other/model")["stored"] == 12

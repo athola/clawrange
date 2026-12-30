@@ -26,7 +26,7 @@ _TODO_ENTITY = re.compile(r"todo\.[a-z0-9_]+")
 # ordinary text ("-18C bags", "1.5 l milk"), so those need a space after them.
 _BULLET = re.compile(r"^(?:[•◦▪‣●○·]\s*|(?:[-*]|\d{1,3}[.)])(?:\s+|$))")
 _OPEN_BOX = re.compile(r"^(?:☐|\[ \])\s*")
-_DONE_MARK = re.compile(r"^(?:[✓✔☑]|\[[xX]\])")
+_DONE_MARK = re.compile(r"^(?:[✓✔☑✅]|\[[xX]\])")
 
 
 def parse_todo_lists(raw: Any) -> tuple[tuple[str, str], ...]:
@@ -70,9 +70,9 @@ def split_items(word: str, text: str) -> tuple[list[str], int]:
     Each returned string still goes through ``clean_item``.
     """
     # One item per line, so a list pasted below /todo works. Within a line,
-    # /shop splits on "," and ";" (shopping items rarely hold a comma); a
+    # /shop splits on ";" and on "," unless it is inside a number ("1,5 l"); a
     # todo often does ("call mum, ask about Sunday"), so /todo splits on ";".
-    sep = r"[,;]" if word == "shop" else ";"
+    sep = r";|,(?!\d)|(?<!\d)," if word == "shop" else ";"
     items: list[str] = []
     skipped = 0
     for line in text.splitlines():

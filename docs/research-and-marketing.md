@@ -61,10 +61,12 @@ curl -s http://localhost:5678/healthz/research | jq .
 ```
 
 Returns `{configured_count, total_channels, status, channels: {...}}`
-where each channel reports `configured`, `source`, and (when not
-configured) a `reason` like `GITHUB_PAT not set`. `discourse_web` and
-`triz` report source `openrouter-online` and are configured only when
-`OPENROUTER_API_KEY` is set. This route is public. Use it to
+where each channel reports `source`, `configured` (its keys are set),
+`usable` (it can answer) and, when not configured, a `reason`. `code` is
+usable without `GITHUB_PAT`, at a lower rate limit, so a missing token does
+not explain empty results. `discourse_web` and `triz` report source
+`openrouter-online` and need `OPENROUTER_API_KEY`. `status` is `degraded`
+when a default channel cannot run. This route is public. Use it to
 diagnose empty `/research` responses before chasing logic bugs.
 
 The shell wrapper `scripts/tests/research.sh` (also exposed as
@@ -156,7 +158,8 @@ curl -s http://localhost:5678/research/sessions/<id> \
 
 The `session_id` is short (12 chars) and is included in every
 `/research` response. The assistant uses this to recall earlier work
-without re-running the fanout.
+without re-running the fanout. `errors` names the channels that failed;
+it is `null` for sessions stored before they were kept.
 
 ### Heavy research via tome
 
@@ -185,9 +188,9 @@ The bridge:
    as a subprocess (timeout default 1800s), and posts the output
    back via `/task/{id}/result`.
 4. Marks tasks `failed` with diagnostic on timeout (rc=124) or
-   non-zero exit. A topic over 300 characters or with control
-   characters is failed without running. When the `claude` CLI is
-   missing, tasks stay pending and a one-pass run exits 2.
+   non-zero exit. A task with no topic, or a topic over 300 characters
+   or with a line break or other control character, is failed without
+   running. When the `claude` CLI is missing, tasks stay pending and a one-pass run exits 2.
 
 The topic is queue text, so the bridged session is locked down: only
 the `WebSearch`, `WebFetch`, `Skill` and `Agent` tools exist and are
@@ -216,19 +219,30 @@ Setup options:
 - **Always-on**: run `make tome-bridge-watch` in a tmux/screen pane,
   or wire it into a systemd user unit / launchd job. A unit that runs
   the script directly gets no `.env`, so give it a file holding only
-  the token (mode 600) rather than `EnvironmentFile=` on `.env`:
+  what it needs (mode 600) rather than `EnvironmentFile=` on `.env`:
 
   ```ini
-  # ~/.config/systemd/user/clawrange-tome-bridge.service, [Service]
+  # ~/.config/systemd/user/clawrange-tome-bridge.service
+  [Unit]
+  Description=ClawRange tome research bridge
+
+  [Service]
   WorkingDirectory=%h/clawrange
   Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-  # Contains one line: PROXY_AUTH_TOKEN=<value from .env>
+  # Contains PROXY_AUTH_TOKEN=<value from .env>. If .env sets another
+  # WORKFLOWS_PORT, add WORKFLOWS_BASE=http://localhost:<port> as well.
   EnvironmentFile=%h/.config/clawrange/tome-bridge.env
   ExecStart=/usr/bin/python3 scripts/tome_bridge.py --watch --interval 60
   Restart=always
+  RestartSec=10
+
+  [Install]
+  WantedBy=default.target
   ```
 
-  Rotating `PROXY_AUTH_TOKEN` in `.env` means updating that file and
+  Then `systemctl --user daemon-reload` and
+  `systemctl --user enable --now clawrange-tome-bridge`; it starts
+  without a login only after `loginctl enable-linger $USER`. Rotating `PROXY_AUTH_TOKEN` in `.env` means updating that file and
   running `systemctl --user restart clawrange-tome-bridge`. Read the log
   with `journalctl --user -u clawrange-tome-bridge`.
 - **Per-task timeout**: `TOME_BRIDGE_TIMEOUT=600 make tome-bridge`.
@@ -239,7 +253,9 @@ The bridge has zero dependencies beyond Python stdlib and the
 ## Marketing Orchestrator (extended)
 
 The `marketing` profile seeds five projects on first boot of the
-workflows service (the default `starter` profile seeds none):
+workflows service (the default `starter` profile seeds none). A seeded
+project or schedule that you delete is not seeded again; to have it back,
+add it with the same slug or id. The five projects:
 
 | Slug | Purpose | Key subreddits |
 |------|---------|----------------|
@@ -512,8 +528,9 @@ The income loop (TR-014) reviews money weekly. Its input is the ledger
   The proxy drops both the replies and your `/ledger` messages
   (string or content-part turns) from the history it forwards, and
   redacts them in its log line. The weekly review task sees totals only.
-  Not covered: a summary OpenClaw writes on its own (compaction) that
-  folds earlier turns into one message.
+  Summaries OpenClaw asks for or stores are covered too. The limit left:
+  a part you quote from a reply that is no longer in the request cannot
+  be recognized.
 - **It is not your books.** Lenders read business bank statements, tax
   returns and accounting-software P&L. Use the ledger for the weekly
   loop, and keep a separate business bank account.

@@ -58,8 +58,8 @@ connectors:
       auth:
         kind: bearer               # none | api_key | bearer | basic | login_form
         token: ${PORTAL_TOKEN}
-        # api_key: {header: X-API-Key, value: ${PORTAL_API_KEY}}
-        # basic: {username: ${PORTAL_USERNAME}, password: ${PORTAL_PASSWORD}}
+        # api_key: {header: X-API-Key, value: "${PORTAL_API_KEY}"}
+        # basic: {username: "${PORTAL_USERNAME}", password: "${PORTAL_PASSWORD}"}
         # login_form:
         #   login_url: ${PORTAL_LOGIN_URL}
         #   username_field: username

@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import alert_catchup
 import telegram
 
 
@@ -100,6 +101,24 @@ def test_notify_long_records_the_parts_that_failed_on_their_own(monkeypatch, log
     )
     assert (sent_n, total) == (2, 3)
     assert log == [("other", "a\nc", True), ("other", "(part 2 of 3) b", False)]
+
+
+def test_notify_long_says_up_front_that_several_parts_are_missing(monkeypatch, log):
+    """The catch-up quotes only the start of a row, so parts named further
+    down would never reach the owner."""
+
+    async def one_only(text):
+        return text == "c"
+
+    monkeypatch.setattr(telegram, "_send", one_only)
+    monkeypatch.setattr(telegram, "split_text", lambda t: ["a" * 400, "b", "c", "d"])
+    asyncio.run(telegram.notify_long("abcd", attempts=1, _sleep=AsyncMock()))
+    source, text, delivered = log[1]
+    assert not delivered
+    assert text.startswith("(parts 1, 2 and 4 of 4 missing)\n(part 1 of 4) aaa")
+    assert "(part 4 of 4) d" in text
+    row = {"source": source, "text": text, "created_at": "2026-01-04T18:00:00+00:00"}
+    assert "(parts 1, 2 and 4 of 4 missing)" in alert_catchup._line(row, "UTC")
 
 
 def test_notify_long_records_a_report_that_never_left_once(monkeypatch, log):
@@ -586,6 +605,8 @@ def test_tier_notify_records_as_tier(client, log, sent, monkeypatch):
 
     monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=None))
     assert client.post("/tier/notify").json()["sent"] is True
+    # Logged as it reads, without the Markdown escapes of the send.
+    assert "claude_bridge.py" in log[0][1]
     assert [row[0] for row in log] == ["tier"]
 
 

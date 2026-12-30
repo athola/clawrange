@@ -25,6 +25,56 @@ logger = logging.getLogger("clawrange.generators")
 # ─── Homelab deals ───────────────────────────────────────────────────
 
 
+def _judge_listings(
+    brain_db,
+    listings: list[deals.Listing],
+    targets: list[deals.WatchTarget],
+    history: dict[str, deals.PriceStats | None],
+) -> tuple[
+    list[deals.Deal],
+    list[tuple[deals.Listing, deals.WatchTarget]],
+    list[tuple[deals.Listing, deals.WatchTarget]],
+    int,
+]:
+    """Judge each matched listing against `history` and record its price.
+
+    Returns the new deals, the misses (closest to their target first), the
+    unseen leads, which matched a target but gave no price, and how many
+    deals an earlier report already had. One of those is new again when its
+    price has fallen clearly (`deals.RESEND_AT`).
+    """
+    found: list[deals.Deal] = []
+    misses: list[tuple[deals.Listing, deals.WatchTarget]] = []
+    leads: list[tuple[deals.Listing, deals.WatchTarget]] = []
+    still_live = 0
+    for listing in listings:
+        target = deals.match_target(listing, targets)
+        if target is None:
+            continue
+        key = f"{listing.source}:{listing.listing_id}"
+        total = listing.total
+        if total is None:
+            if not brain_db.is_seen("deal", key):
+                leads.append((listing, target))
+            continue
+        brain_db.record_deal_observation(
+            listing.source, listing.listing_id, target.name, total, title=listing.title
+        )
+        deal = deals.classify(listing, target, history[target.name])
+        if deal is None:
+            misses.append((listing, target))
+            continue
+        if brain_db.is_seen("deal", key):
+            # None: reported before prices were kept, so no drop to measure.
+            deal.reported_at = brain_db.seen_price("deal", key)
+            if deal.reported_at is None or total > deals.RESEND_AT * deal.reported_at:
+                still_live += 1
+                continue
+        found.append(deal)
+    misses.sort(key=lambda lt: (lt[0].total or 0) / lt[1].great_price)
+    return found, misses, leads, still_live
+
+
 async def homelab_deals_generator(
     brain_db,
     profile_name: str | None = None,
@@ -49,29 +99,9 @@ async def homelab_deals_generator(
     # Medians skip observations today's rules reject (see history_stats).
     history = deals.history_stats(brain_db.deal_observations(), targets)
 
-    found: list[deals.Deal] = []
-    misses: list[tuple[deals.Listing, deals.WatchTarget]] = []
-    leads: list[tuple[deals.Listing, deals.WatchTarget]] = []
-    for listing in listings:
-        target = deals.match_target(listing, targets)
-        if target is None:
-            continue
-        key = f"{listing.source}:{listing.listing_id}"
-        total = listing.total
-        if total is None:
-            if not brain_db.is_seen("deal", key):
-                leads.append((listing, target))
-            continue
-        brain_db.record_deal_observation(
-            listing.source, listing.listing_id, target.name, total, title=listing.title
-        )
-        deal = deals.classify(listing, target, history[target.name])
-        if deal is None:
-            misses.append((listing, target))
-        elif not brain_db.is_seen("deal", key):
-            found.append(deal)
-    misses.sort(key=lambda lt: (lt[0].total or 0) / lt[1].great_price)
-
+    found, misses, leads, still_live = _judge_listings(
+        brain_db, listings, targets, history
+    )
     clean, flagged = deals.order_and_number(
         found, block.get("max_per_target") or deals.MAX_PER_TARGET
     )
@@ -92,6 +122,7 @@ async def homelab_deals_generator(
         more=deals.overflow_counts(found, shown),
         goal=block.get("goal", ""),
         title=block.get("title") or "Deal rundown",
+        still_live=still_live,
     )
     sent, total_msgs = await telegram.notify_long(report)
 
@@ -105,7 +136,8 @@ async def homelab_deals_generator(
         logger.warning("homelab_deals: %s; not marking seen", status)
         return
     for d in shown:
-        brain_db.mark_seen("deal", f"{d.listing.source}:{d.listing.listing_id}")
+        key = f"{d.listing.source}:{d.listing.listing_id}"
+        brain_db.mark_seen("deal", key, price=d.total)
     for listing, _t in leads[: deals.MAX_LEADS]:
         brain_db.mark_seen("deal", f"{listing.source}:{listing.listing_id}")
     logger.info("homelab_deals: %s", status)

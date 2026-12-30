@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+  # Any base: a stacked pull request targets the branch below it, not main.
   pull_request:
-    branches: [main]
 
 # Every job only reads the repository.
 permissions:
@@ -86,7 +86,7 @@ jobs:
       # Same hook as the local commit gate: rendered personas and local-*
       # profiles hold operator identity and must never be committed.
       - name: Operator-private files not committed
-        run: uvx --from pre-commit==4.4.0 pre-commit run forbid-operator-private --all-files
+        run: uv run pre-commit run forbid-operator-private --all-files
 
       - name: requirements.txt matches uv.lock
         run: |
@@ -104,8 +104,23 @@ jobs:
       - name: Run validation suite
         run: uv run python tests/validate_stack.py
 
+      # One test scans .env.example with the repository's own rules. Same
+      # version as .pre-commit-config.yaml; the sum is from its release page.
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 3 -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p gitleaks-bin
+          tar -xzf gitleaks.tar.gz -C gitleaks-bin gitleaks
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+      # -rfs also lists skips, so a test that stops running is seen.
       - name: Run test suite
-        run: uv run pytest -q -rf -n auto
+        run: uv run pytest -q -rfs -n auto
 
       - name: Claude connector tests (auth gate over HTTP)
         run: make connector-test

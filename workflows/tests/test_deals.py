@@ -60,9 +60,70 @@ class TestParsePrice:
             ("Mac Studio USD 2.499k", 2499.0),
             ("Tesla $500 K80 24GB", 500.0),
             ("Rail $20kit", 20.0),
+            ("RTX 3090 $700", 700.0),
+            ("RTX 3090 $1,299.99", 1299.99),
+            ("RTX 3090 $1.2k", 1200.0),
+            ("[H] RTX 3090 [W] $700 PayPal", 700.0),
+            ("RTX 3090 US$700 OBO", 700.0),
+            ("Dell R740 $700 off-lease", 700.0),
+            ("Dell R740 $700 off lease", 700.0),
+            ("RTX 3090 $700, 30% off", 700.0),
+            ("RTX 3090 $700 - coupon SAVE10", 700.0),
+            ("RTX 3090 $700 with gift card", 700.0),
+            ("RTX 3090 $700 after rebate", 700.0),
+            ("RTX 3090 $700, credit card or PayPal", 700.0),
+            ("Huge savings! RTX 3090 $700", 700.0),
+            ("Model A $900 workstation", 900.0),
         ],
     )
-    def test_first_dollar_amount(self, text, expected):
+    def test_the_asking_price(self, text, expected):
+        assert deals.parse_price(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Save $800 on NVIDIA RTX 4090",
+            "Save up to $800 on RTX 4090",
+            "Savings of $800 on RTX 4090",
+            "$300 off RTX 4090",
+            "$300-off RTX 4090",
+            "$300 instant savings on RTX 4090",
+            "RTX 4090 GPU + $500 gift card",
+            "RTX 4090 with $500 Best Buy gift card",
+            "RTX 4090, $100 mail-in rebate",
+            "RTX 4090, $100 store credit",
+            "RTX 4090 $99/mo",
+            "RTX 4090 $99 per month",
+            "C$900 RTX 4090",
+            "RTX 4090 CAD $900",
+            "RTX 4090 AU$900",
+            "RTX 4090 $900 CAD",
+            "RTX 4090 $700 each",
+            "RTX 4090 $700/ea shipped",
+            "RTX 4090 $700 shipped each",
+            "Exos drives $15/TB",
+            "RTX 4090 was $900",
+            "RTX 4090 was $1,999, $700 off",
+            "RTX 4090 MSRP $1,599",
+        ],
+    )
+    def test_other_amounts_are_not_the_price(self, text):
+        assert deals.parse_price(text) is None
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("RTX 4090 $1,299 ($300 off)", 1299.0),
+            ("RTX 4090 $1,599 + $100 gift card", 1599.0),
+            ("Save $800: RTX 4090 now $1,199", 1199.0),
+            ("RTX 4090 $1,200 or $99/mo", 1200.0),
+            ("RTX 3090 $700 ($700.00)", 700.0),
+            ("RTX 3090 was $900 now $700", None),
+            ("RTX 3090 $700 each or $1300 for both", None),
+            ("M2 Max $1.2k, M2 Ultra $1.5k", None),
+        ],
+    )
+    def test_titles_with_several_amounts(self, text, expected):
         assert deals.parse_price(text) == expected
 
 
@@ -350,7 +411,43 @@ class TestHomelabDealsGenerator:
 
         self.sent.clear()
         await homelab_deals_generator(db)
+        second = "\n".join(self.sent)
+        assert "https://s.test/d" not in second
+        assert "No listing beat a target" not in second
+        assert "1 deal already reported is still live" in second
+
+    @pytest.mark.asyncio
+    async def test_a_clear_price_drop_is_reported_again(self, db, monkeypatch):
+        from generators.homelab_jobs import homelab_deals_generator
+
+        told = []
+        for price in (700.0, 650.0, 630.0, 630.0, 720.0, 600.0):
+            self.sent.clear()
+            deal = _listing(
+                "RTX 3090", price=price, url="https://s.test/d", listing_id="d1"
+            )
+            self._gather(monkeypatch, [deal])
+            await homelab_deals_generator(db)
+            told.append("https://s.test/d" in "\n".join(self.sent))
+            if price == 630.0 and told[-1]:
+                assert "was $700 when last reported" in "\n".join(self.sent)
+        # 10% under the price it was sent at, and never twice for one price.
+        assert told == [True, False, True, False, False, False]
+
+    @pytest.mark.asyncio
+    async def test_a_deal_marked_before_prices_were_kept_stays_quiet(
+        self, db, monkeypatch
+    ):
+        from generators.homelab_jobs import homelab_deals_generator
+
+        db.mark_seen("deal", "ebay:d1")
+        deal = _listing(
+            "RTX 3090", price=400.0, url="https://s.test/d", listing_id="d1"
+        )
+        self._gather(monkeypatch, [deal])
+        await homelab_deals_generator(db)
         assert "https://s.test/d" not in "\n".join(self.sent)
+        assert "1 deal already reported is still live" in "\n".join(self.sent)
 
     @pytest.mark.asyncio
     async def test_failed_delivery_is_recorded_and_not_marked_seen(
@@ -955,13 +1052,15 @@ class TestHistoryPrune:
             ("3", "L40S 48GB", 900, ""),  # under the floor
             ("4", "L40S 48GB", 5400, ""),  # legacy, no title: keep
             ("5", "Retired target", 100, "anything"),  # target gone
+            ("6", "L40S 48GB", 5100, "$5,100 off NVIDIA L40S 48GB"),  # no price
+            ("7", "L40S 48GB", 5300, "NVIDIA L40S 48GB $5,300 shipped"),  # keep
         ]
         for lid, target, price, title in rows:
             db.record_deal_observation("eBay", lid, target, price, title=title)
         stats = deals.history_stats(db.deal_observations(), [self.L40S])
-        assert stats["L40S 48GB"].samples == 2  # rows 1 and 4
+        assert stats["L40S 48GB"].samples == 3  # rows 1, 4 and 7
         assert stats["L40S 48GB"].median == 5300
-        assert len(db.deal_observations()) == 5  # filtered, never deleted
+        assert len(db.deal_observations()) == 7  # filtered, never deleted
 
 
 class TestSynthesizeFailureIsLogged:

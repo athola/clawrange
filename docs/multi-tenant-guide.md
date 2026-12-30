@@ -63,8 +63,8 @@ paper: {...}             # paper-trading sleeves, never real orders (optional)
 
 `${VAR}` tokens in any value are resolved from the environment at load time.
 An **unset variable resolves to `""`** and the affected connector or CRM is
-treated as *unconfigured*. It logs a warning and is skipped rather than
-crashing boot. Put real secrets in `.env` (see `.env.example`), never in the
+treated as *unconfigured*. The service still starts, and each run of that
+connector's sync records an error (`no url configured`) until it is set. Put real secrets in `.env` (see `.env.example`), never in the
 committed profile.
 
 ## 2. Persona (`assistant`)
@@ -123,8 +123,8 @@ Auth is declared under `source.auth`:
 auth:
   kind: bearer
   token: ${PORTAL_TOKEN}
-# api_key: {header: X-API-Key, value: ${PORTAL_API_KEY}}
-# basic:   {username: ${PORTAL_USERNAME}, password: ${PORTAL_PASSWORD}}
+# api_key: {header: X-API-Key, value: "${PORTAL_API_KEY}"}
+# basic:   {username: "${PORTAL_USERNAME}", password: "${PORTAL_PASSWORD}"}
 # login_form:
 #   login_url: ${PORTAL_LOGIN_URL}
 #   username_field: username
@@ -176,7 +176,9 @@ sink:
 ```
 
 A sync that fetched rows but could store none of them (no row survived the
-transform, or none has the `upsert_key`) is an error, not "0 written". One
+transform, none has the `upsert_key`, or the CRM refused each one) is an
+error, not "0 written". `written` counts new and changed leads only, so an
+hourly sync of an unchanged export writes nothing and sends no message. One
 connector runs once at a time: a second start while it runs is refused
 (409 from the API, a `skipped` status on the schedule).
 
@@ -210,7 +212,11 @@ so switching backends is a one-line profile change:
   and creates only the new ones. Add an `update` endpoint such as
   `"PATCH /leads/{id}"` to update existing records; without it they are
   skipped, so a re-sync never duplicates remote leads. An update leaves
-  out `created_at`. A list response must be a list of records or
+  out `created_at`, and none is sent when the CRM already returns the same
+  values. A record the CRM refuses (a 4xx such as 422) is counted as
+  `rejected` and the others still go; the schedule's status shows an error
+  until it is fixed. A refused login, a wrong path, a rate limit or an outage
+  ends the run. A list response must be a list of records or
   `{"results": [...]}`; anything else is an error. So is a lookup that finds
   no match in a reply that says it has more pages: a `Link` header, or
   `next`, `next_page` or `has_more`, or a `total`, `total_count` or `count`
@@ -292,12 +298,16 @@ Profiles are validated at load time. A setting that could never work is a
   parameters, so each template needs a default for every one);
 - a query template whose SQL is empty, not read-only, malformed or uses a
   parameter it does not declare, or whose parameter default is invalid;
-- with `adapter: rest`, an endpoint that is not `METHOD /path`, or a
-  connector's object without `create` and `list`.
+- with `adapter: rest`, an endpoint that is not `METHOD /path`, an `update`
+  path with a placeholder other than `{id}`, or a connector's object without
+  `create` and `list`;
+- an `api_key` or `basic` auth block that is text, not a mapping;
+- an `assistant.owner` that is not a mapping, `capabilities` that are not a
+  list of text, or a `persona_markdown` that is not text.
 
 A setting that is only ignored is logged as a warning: a repeated connector,
 schedule or template name (the first is used), a digest query that cannot
-run while others can, a mapping to a field the
+run while others can, a `crm_digest` with `adapter: rest`, a mapping to a field the
 SQLite CRM does not store, and SQL that names a table or column the bundled
 schema lacks (your database may have it).
 
@@ -308,15 +318,17 @@ schema lacks (your database may have it).
 | `POST /crm/query` `{prompt}` | NL question → `{answer, template, params, rows}` |
 | `POST /crm/query/run` `{template, params}` | run a template directly |
 | `GET  /crm/templates` | list available templates |
-| `GET  /crm/leads?status=&limit=` | list leads (502 when a REST CRM fails) |
-| `POST /crm/sync/{connector_id}` | run a connector now |
+| `GET  /crm/leads?status=&limit=` | list leads → `{rows, truncated}`; `truncated` says there are more (502 when a REST CRM fails, 409 when it has no `list` endpoint) |
+| `POST /crm/sync/{connector_id}` | run a connector now → `{fetched, kept, written, new, changed, rejected}` |
 | `GET  /healthz/crm` | adapter health and configured connectors |
 
 All but `GET /healthz/crm` need `Authorization: Bearer $PROXY_AUTH_TOKEN`.
 `/healthz/crm` is public, so it reports only `status`, `adapter` and
 `leads` from the adapter (never the DB path, REST base URL or raw error
 text), plus connector and template names. It returns 503 when the adapter
-reports an error. A marketing-only deployment exposes none of these.
+reports an error. A database that cannot be opened does not stop the
+service: `/healthz` lists `crm` under `problems`, and it is tried again on
+each use. A marketing-only deployment exposes none of these.
 
 ## 7. Try it offline (no real portal)
 
@@ -332,6 +344,15 @@ host and writes to `CRM_DB_PATH`: a value on the command line wins, then
 the one in `.env`, then the default `data/crm/crm.db`. The container reads
 `data/brain/crm.db`, so run `CRM_DB_PATH=data/brain/crm.db make seed-demo`
 (or set it in `.env`) to seed the database the running stack uses.
+
+On Linux the container runs as root and creates `crm.db` on its first start
+with this profile. After that `make seed-demo` stops with "attempt to write a
+readonly database"; seed from a one-off container instead:
+
+```bash
+docker compose run --rm --no-deps -e PYTHONPATH=/app \
+  -v "$PWD/scripts:/scripts:ro" --entrypoint python workflows /scripts/seed_demo.py
+```
 
 ## 8. Outreach and deal policy
 
@@ -544,8 +565,11 @@ make persona-export PROFILE=chief-of-staff
 
 This writes `config/profiles/chief-of-staff/learned.yaml`. On boot,
 `seed_from_profile` reads that overlay back into the brain (a bad or partial
-overlay is skipped with a warning, never crashing boot), so the file and the
-live store stay in sync. Edit either side and re-export/re-seed.
+overlay is skipped with a warning, never crashing boot). The file can only
+add: a line you edit or delete there stays approved in the brain, and an
+edited one then renders twice. To change or remove a learning,
+`POST /persona/proposals/{id}/reject` it (`GET /persona/proposals` lists the
+ids), propose the new wording, then export.
 
 `make persona` and `make profile` render on the host from both sides:
 approvals in `data/brain/brain.db` merged with `learned.yaml`, so

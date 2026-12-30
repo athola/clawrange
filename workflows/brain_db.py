@@ -62,6 +62,54 @@ def _content_hash(title: str, compiled: str) -> str:
     return hashlib.sha256(f"{title}\x00{compiled}".encode()).hexdigest()
 
 
+def _split_long_paragraph(para: str, max_words: int) -> list[str]:
+    """Pieces of at most ``max_words``, cut at sentence boundaries."""
+    sentences = []
+    for sent in re.split(r"(?<=[.!?])\s+", para):
+        # Unpunctuated text (logs, JSON, run-on prose) is one huge
+        # "sentence": cut it into max_words windows.
+        sw_words = sent.split()
+        if len(sw_words) <= max_words:
+            sentences.append(sent)
+            continue
+        for i in range(0, len(sw_words), max_words):
+            sentences.append(" ".join(sw_words[i : i + max_words]))
+    pieces: list[str] = []
+    sent_buf: list[str] = []
+    sent_words = 0
+    for sent in sentences:
+        sw = len(sent.split())
+        if sent_words + sw <= max_words:
+            sent_buf.append(sent)
+            sent_words += sw
+        else:
+            if sent_buf:
+                pieces.append(" ".join(sent_buf))
+            sent_buf = [sent]
+            sent_words = sw
+    if sent_buf:
+        pieces.append(" ".join(sent_buf))
+    return pieces
+
+
+def _with_overlap(raw_chunks: list[str], overlap_words: int) -> list[str]:
+    """Each chunk after the first, led by the end of the one before it."""
+    if overlap_words <= 0 or len(raw_chunks) <= 1:
+        return raw_chunks
+
+    result = [raw_chunks[0]]
+    for i in range(1, len(raw_chunks)):
+        prev_words = raw_chunks[i - 1].split()
+        overlap = (
+            " ".join(prev_words[-overlap_words:])
+            if len(prev_words) > overlap_words
+            else raw_chunks[i - 1]
+        )
+        result.append(f"{overlap}\n\n{raw_chunks[i]}")
+
+    return result
+
+
 def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> list[str]:
     """Split text into chunks using paragraph boundaries with word-count limits.
 
@@ -96,34 +144,11 @@ def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> lis
                 raw_chunks.append("\n\n".join(current))
             # If single paragraph exceeds max_words, split at sentence boundaries
             if len(words) > max_words:
-                sentences = []
-                for sent in re.split(r"(?<=[.!?])\s+", para):
-                    # Unpunctuated text (logs, JSON, run-on prose) is one huge
-                    # "sentence": cut it into max_words windows.
-                    sw_words = sent.split()
-                    if len(sw_words) <= max_words:
-                        sentences.append(sent)
-                        continue
-                    for i in range(0, len(sw_words), max_words):
-                        sentences.append(" ".join(sw_words[i : i + max_words]))
-                sent_buf: list[str] = []
-                sent_words = 0
-                for sent in sentences:
-                    sw = len(sent.split())
-                    if sent_words + sw <= max_words:
-                        sent_buf.append(sent)
-                        sent_words += sw
-                    else:
-                        if sent_buf:
-                            raw_chunks.append(" ".join(sent_buf))
-                        sent_buf = [sent]
-                        sent_words = sw
-                if sent_buf:
-                    current = [" ".join(sent_buf)]
-                    current_words = sent_words
-                else:
-                    current = []
-                    current_words = 0
+                pieces = _split_long_paragraph(para, max_words)
+                raw_chunks.extend(pieces[:-1])
+                # The last piece stays open: the next paragraph may still fit.
+                current = pieces[-1:]
+                current_words = sum(len(piece.split()) for piece in current)
             else:
                 current = [para]
                 current_words = len(words)
@@ -134,21 +159,7 @@ def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> lis
     if not raw_chunks:
         return []
 
-    # Add overlap from previous chunk
-    if overlap_words <= 0 or len(raw_chunks) <= 1:
-        return raw_chunks
-
-    result = [raw_chunks[0]]
-    for i in range(1, len(raw_chunks)):
-        prev_words = raw_chunks[i - 1].split()
-        overlap = (
-            " ".join(prev_words[-overlap_words:])
-            if len(prev_words) > overlap_words
-            else raw_chunks[i - 1]
-        )
-        result.append(f"{overlap}\n\n{raw_chunks[i]}")
-
-    return result
+    return _with_overlap(raw_chunks, overlap_words)
 
 
 MAX_SEARCH_LIMIT = 100
@@ -236,6 +247,31 @@ def rrf_fuse(
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
 
+class NameTaken(sqlite3.IntegrityError):
+    """Another row already holds this name or repo; the text says which."""
+
+
+# Reddit's own rule. The names go into a web search's site filter
+# (reddit.com/r/<name>), where a wrong one finds nothing and says nothing.
+SUBREDDIT_PATTERN = r"^[A-Za-z0-9_]{2,21}$"
+
+
+def _bare_subreddit(name: str) -> str:
+    """The name without spaces around it or a leading "r/"."""
+    return re.sub(r"^/?r/", "", name.strip(), flags=re.IGNORECASE)
+
+
+def clean_subreddits(names: list[str]) -> list[str]:
+    """Bare names, each once. ValueError for one no subreddit can have."""
+    out: dict[str, str] = {}
+    for name in names:
+        bare = _bare_subreddit(name)
+        if not re.fullmatch(SUBREDDIT_PATTERN, bare):
+            raise ValueError(f"not a subreddit name: {name!r}")
+        out.setdefault(bare.lower(), bare)
+    return list(out.values())
+
+
 def project_list(project: dict[str, Any] | None, key: str) -> list[str]:
     """Decode a project's JSON-list column (topics, subreddits, search_terms).
 
@@ -243,16 +279,16 @@ def project_list(project: dict[str, Any] | None, key: str) -> list[str]:
     empty list (logged), so one bad row can't abort a whole generator run.
     """
     raw = (project or {}).get(key)
-    if isinstance(raw, list):
-        return [str(x) for x in raw]
     try:
-        value = json.loads(raw or "[]")
+        value = raw if isinstance(raw, list) else json.loads(raw or "[]")
     except (TypeError, ValueError):
         logging.getLogger("clawrange.brain").warning(
             "project %s: malformed %s column", (project or {}).get("slug"), key
         )
         return []
-    return [str(x) for x in value] if isinstance(value, list) else []
+    items = [str(x) for x in value] if isinstance(value, list) else []
+    # Older versions stored these names as typed.
+    return [_bare_subreddit(s) for s in items] if key == "subreddits" else items
 
 
 class BrainDB:
@@ -277,7 +313,10 @@ class BrainDB:
     def init_db(self) -> None:
         """Create what is missing, then bring an older database up to date."""
         self._create_core_tables()
+        self._create_fts_triggers()
         self._create_marketing_tables()
+        self._create_alert_table()
+        self._create_research_tables()
         self._create_state_tables()
         self._create_ledger_tables()
         self._create_paper_tables()
@@ -360,6 +399,10 @@ class BrainDB:
                 USING fts5(slug, title, compiled);
         """)
         conn.execute(_EMBEDDING_REJECTS_DDL)
+
+    def _create_fts_triggers(self) -> None:
+        """Keep the full-text index in step with pages."""
+        conn = self._conn
         # FTS5 sync triggers — standalone FTS, managed via triggers
         conn.execute("""
             CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
@@ -381,7 +424,7 @@ class BrainDB:
         """)
 
     def _create_marketing_tables(self) -> None:
-        """Marketing orchestrator, alert log and research tables."""
+        """Projects, schedules and what the scanners remember between runs."""
         conn = self._conn
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS projects (
@@ -427,17 +470,24 @@ class BrainDB:
                 external_id  TEXT NOT NULL,
                 project_slug TEXT,
                 seen_at      TEXT NOT NULL,
+                price        REAL,  -- what a deal cost when it was reported
                 PRIMARY KEY(kind, external_id, project_slug)
             );
 
             -- One value per name, for state a source keeps between runs
-            -- (the newest Reddit post id the web search has returned).
+            -- (the newest Reddit post id the web search has returned), and
+            -- what the owner deleted (see was_removed).
             CREATE TABLE IF NOT EXISTS source_marks (
                 name       TEXT PRIMARY KEY,
                 value      TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+        """)
 
+    def _create_alert_table(self) -> None:
+        """The log of messages sent to Telegram."""
+        conn = self._conn
+        conn.executescript("""
             -- Every message sent to Telegram (TR-030), so the Claude
             -- connector can show the same alerts. A failed send retried
             -- with the same text updates its row (attempts). Pruned daily
@@ -453,7 +503,12 @@ class BrainDB:
                 caught_up_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_alerts_updated ON alerts(updated_at);
+        """)
 
+    def _create_research_tables(self) -> None:
+        """Subreddit yield per project, and saved research sessions."""
+        conn = self._conn
+        conn.executescript("""
             CREATE TABLE IF NOT EXISTS subreddit_stats (
                 subreddit       TEXT NOT NULL,
                 project_slug    TEXT NOT NULL,
@@ -475,7 +530,8 @@ class BrainDB:
                 channels     TEXT NOT NULL DEFAULT '[]',
                 status       TEXT NOT NULL DEFAULT 'pending',
                 created_at   TEXT NOT NULL,
-                updated_at   TEXT NOT NULL
+                updated_at   TEXT NOT NULL,
+                errors       TEXT
             );
 
             CREATE TABLE IF NOT EXISTS research_findings (
@@ -600,7 +656,11 @@ class BrainDB:
             """)
 
     def _run_migrations(self) -> None:
-        """Add columns that databases from older versions lack."""
+        """Add columns that databases from older versions lack.
+
+        Each ALTER commits by itself, so a start killed half way leaves only
+        the first ones: every step checks for itself whether it is done.
+        """
         conn = self._conn
         # Databases created before claimed_at existed: add it in place. The
         # stale-active reaper needs the claim time, not the creation time.
@@ -618,6 +678,10 @@ class BrainDB:
                 "ALTER TABLE deal_observations ADD COLUMN title TEXT NOT NULL"
                 " DEFAULT ''"
             )
+        # Marks from before the price was kept stay valid without one.
+        seen_cols = {r[1] for r in conn.execute("PRAGMA table_info(scan_cache)")}
+        if "price" not in seen_cols:
+            conn.execute("ALTER TABLE scan_cache ADD COLUMN price REAL")
         # The promotion window, apart from the totals the digest shows. It
         # starts where the old rule counted from: the first hit.
         sub_cols = {r[1] for r in conn.execute("PRAGMA table_info(subreddit_stats)")}
@@ -626,16 +690,34 @@ class BrainDB:
                 "ALTER TABLE subreddit_stats ADD COLUMN window_hits INTEGER"
                 " NOT NULL DEFAULT 0"
             )
+        if "window_start_at" not in sub_cols:
             conn.execute("ALTER TABLE subreddit_stats ADD COLUMN window_start_at TEXT")
-            conn.execute(
-                "UPDATE subreddit_stats SET window_hits = hits,"
-                " window_start_at = first_hit_at"
-            )
+        # Every hit recorded since the columns exist sets the window's start.
+        conn.execute(
+            "UPDATE subreddit_stats SET window_hits = hits,"
+            " window_start_at = first_hit_at"
+            " WHERE window_start_at IS NULL AND first_hit_at IS NOT NULL"
+        )
+        # NULL for sessions stored before: whether a channel failed is unknown.
+        session_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(research_sessions)")
+        }
+        if "errors" not in session_cols:
+            conn.execute("ALTER TABLE research_sessions ADD COLUMN errors TEXT")
 
     # ─── Internal helpers ────────────────────────────────────────
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         return dict(row)
+
+    def _write_unique(self, taken: str, sql: str, params: tuple) -> None:
+        """Run a write; a value another row must not share is NameTaken."""
+        try:
+            self._conn.execute(sql, params)
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorname != "SQLITE_CONSTRAINT_UNIQUE":
+                raise
+            raise NameTaken(taken) from exc
 
     # ─── Page CRUD ───────────────────────────────────────────────
 
@@ -1435,8 +1517,11 @@ class BrainDB:
         search_terms: list[str] | None = None,
         posture: str = "",
     ) -> dict[str, Any]:
+        """Create or replace a project. ValueError for a subreddit name that
+        cannot exist, NameTaken when another project tracks the repo."""
         now = utcnow_iso()
-        self._conn.execute(
+        self._write_unique(
+            f"another project already tracks {owner}/{repo}",
             """INSERT INTO projects (slug, owner, repo, topics, subreddits,
                search_terms, posture, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1450,13 +1535,14 @@ class BrainDB:
                 owner,
                 repo,
                 json.dumps(topics or []),
-                json.dumps(subreddits or []),
+                json.dumps(clean_subreddits(subreddits or [])),
                 json.dumps(search_terms or []),
                 posture,
                 now,
                 now,
             ),
         )
+        self._note_removal("project", slug, removed=False)
         self._conn.commit()
         result = self.get_project(slug)
         assert result is not None, "project not found after write"
@@ -1464,6 +1550,8 @@ class BrainDB:
 
     def delete_project(self, slug: str) -> bool:
         cursor = self._conn.execute("DELETE FROM projects WHERE slug = ?", (slug,))
+        if cursor.rowcount:
+            self._note_removal("project", slug, removed=True)
         self._conn.commit()
         return cursor.rowcount > 0
 
@@ -1510,8 +1598,11 @@ class BrainDB:
         cron: str,
         kwargs: dict | None = None,
     ) -> dict[str, Any]:
+        """Create or replace a schedule. NameTaken when another one, with
+        another id, has the name."""
         now = utcnow_iso()
-        self._conn.execute(
+        self._write_unique(
+            f"another schedule is already named '{name}'",
             """INSERT INTO schedules (id, name, kind, cron, kwargs,
                created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1521,6 +1612,7 @@ class BrainDB:
                  updated_at=excluded.updated_at""",
             (schedule_id, name, kind, cron, json.dumps(kwargs or {}), now, now),
         )
+        self._note_removal("schedule", schedule_id, removed=False)
         self._conn.commit()
         result = self.get_schedule(schedule_id)
         assert result is not None, "schedule not found after write"
@@ -1553,6 +1645,8 @@ class BrainDB:
         cursor = self._conn.execute(
             "DELETE FROM schedules WHERE id = ?", (schedule_id,)
         )
+        if cursor.rowcount:
+            self._note_removal("schedule", schedule_id, removed=True)
         self._conn.commit()
         return cursor.rowcount > 0
 
@@ -1630,15 +1724,28 @@ class BrainDB:
     # ─── Scan Cache (dedup) ─────────────────────────────────────
 
     def mark_seen(
-        self, kind: str, external_id: str, project_slug: str | None = None
+        self,
+        kind: str,
+        external_id: str,
+        project_slug: str | None = None,
+        price: float | None = None,
     ) -> None:
+        # Without a project every call adds a row: NULLs never conflict.
         self._conn.execute(
             """INSERT OR IGNORE INTO scan_cache (kind, external_id,
-               project_slug, seen_at)
-               VALUES (?, ?, ?, ?)""",
-            (kind, external_id, project_slug, utcnow_iso()),
+               project_slug, seen_at, price)
+               VALUES (?, ?, ?, ?, ?)""",
+            (kind, external_id, project_slug, utcnow_iso(), price),
         )
         self._conn.commit()
+
+    def seen_price(self, kind: str, external_id: str) -> float | None:
+        """The lowest price this item was marked seen at, None if none is known."""
+        row = self._conn.execute(
+            "SELECT MIN(price) FROM scan_cache WHERE kind=? AND external_id=?",
+            (kind, external_id),
+        ).fetchone()
+        return row[0]
 
     def is_seen(
         self, kind: str, external_id: str, project_slug: str | None = None
@@ -1671,6 +1778,23 @@ class BrainDB:
             (name, value, utcnow_iso()),
         )
         self._conn.commit()
+
+    def _note_removal(self, kind: str, key: str, *, removed: bool) -> None:
+        """Remember that the owner deleted a project or schedule, or forget it
+        because it exists again. Part of the caller's transaction."""
+        name = f"removed:{kind}:{key}"
+        self._conn.execute("DELETE FROM source_marks WHERE name = ?", (name,))
+        if removed:
+            now = utcnow_iso()
+            self._conn.execute(
+                "INSERT INTO source_marks (name, value, updated_at) VALUES (?, ?, ?)",
+                (name, now, now),
+            )
+
+    def was_removed(self, kind: str, key: str) -> bool:
+        """Whether the owner deleted this project or schedule, so seeding must
+        not bring it back."""
+        return self.get_mark(f"removed:{kind}:{key}") is not None
 
     def prune_scan_cache(self, max_age_days: int = 14) -> int:
         now = datetime.now(UTC)
@@ -1959,7 +2083,7 @@ class BrainDB:
     def mark_subreddit_promoted(self, subreddit: str, project_slug: str) -> None:
         """Stamp the (sub, project) row as promoted. Caller is
         responsible for also adding the sub to the project's
-        `subreddits` JSON array via upsert_project."""
+        `subreddits` JSON array via add_project_subreddit."""
         sub = subreddit.lower().strip()
         self._conn.execute(
             """UPDATE subreddit_stats
@@ -1972,15 +2096,23 @@ class BrainDB:
     # ─── Research Sessions (multi-source orchestrator audit trail) ─
 
     def create_research_session(
-        self, topic: str, channels: list[str]
+        self, topic: str, channels: list[str], errors: dict[str, str] | None = None
     ) -> dict[str, Any]:
+        """``errors`` maps a channel that failed to the reason."""
         now = utcnow_iso()
         session_id = str(uuid.uuid4())[:12]
         self._conn.execute(
             "INSERT INTO research_sessions "
-            "(id, topic, channels, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, 'pending', ?, ?)",
-            (session_id, topic, json.dumps(channels), now, now),
+            "(id, topic, channels, errors, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+            (
+                session_id,
+                topic,
+                json.dumps(channels),
+                json.dumps(errors or {}),
+                now,
+                now,
+            ),
         )
         self._conn.commit()
         return self.get_research_session(session_id) or {}
@@ -2038,6 +2170,7 @@ class BrainDB:
             return None
         session = self._row_to_dict(row)
         session["channels"] = json.loads(session.get("channels") or "[]")
+        session["errors"] = json.loads(session["errors"] or "null")
         finding_rows = self._conn.execute(
             "SELECT * FROM research_findings WHERE session_id=? ORDER BY id ASC",
             (session_id,),
@@ -2053,7 +2186,7 @@ class BrainDB:
 
     def list_research_sessions(self, limit: int = 25) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT s.id, s.topic, s.channels, s.status, s.created_at, "
+            "SELECT s.id, s.topic, s.channels, s.errors, s.status, s.created_at, "
             "       s.updated_at, "
             "       (SELECT COUNT(*) FROM research_findings rf "
             "          WHERE rf.session_id = s.id) AS finding_count "
@@ -2066,6 +2199,7 @@ class BrainDB:
         for r in rows:
             d = self._row_to_dict(r)
             d["channels"] = json.loads(d.get("channels") or "[]")
+            d["errors"] = json.loads(d["errors"] or "null")
             out.append(d)
         return out
 

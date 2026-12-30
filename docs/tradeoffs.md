@@ -33,7 +33,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 | TR-008 | specify | accepted | Brain is SQLite (FTS5 and sqlite-vec) in the workflows container, not a separate vector DB |
 | TR-007 | execute | accepted | Workflows keeps running as root; persona renders copy the target's mode and owner |
 | TR-006 | execute | accepted | `/healthz` stays 200 while degraded; the body, boot alert and logs carry the state |
-| TR-005 | execute | proposed | Keyword fallback ORs terms; hybrid with vectors unchanged until the eval shows a win |
+| TR-005 | execute | accepted | Keyword fallback ORs terms; hybrid with vectors unchanged until the eval shows a win |
 | TR-004 | execute | superseded | Keep per-file dev mounts; directory mount blocked by the nested soul.md bind (resolved: soul.md moved to `/opt`) |
 | TR-003 | plan | accepted | Regression-lock marketing seeds (RED equivalence test) before deleting constants |
 | TR-002 | specify | accepted | Minimal CRMAdapter interface and templated-SQL only (no LLM raw SQL) |
@@ -572,7 +572,7 @@ is not built.
   tiers and emerging-subreddit discovery. Keyless tests now need the
   opt-in flag, which `conftest.py` sets for the whole suite.
 - **Evidence**: `retired()`, `RETIRED_REASON` and `RedditRetired` in
-  `workflows/reddit_search.py`; callers in `generators.py`, `research.py`,
+  `workflows/reddit_search.py`; callers in `generators/`, `research.py`,
   `research_router.py`, `app.py`, `chat_commands.py`, `deal_sources.py`
   and `rundown.reddit_status`; `workflows/tests/test_reddit_retired.py`.
   Devvit sources: `docs/guides/faq.mdx`, `docs/devvit_rules.md` and
@@ -748,11 +748,21 @@ is not built.
   New tracks store `history_from`, the first bar the source offered at
   registration. It tells a source that cut its history from an asset still
   in warm-up.
+- **Fill model 2**: a fill is never priced before its signal was stored: it
+  takes the raw open of the first bar that opens afterwards. The first model
+  could fill at a price already past when the decision was written. The cost
+  is one week of delay for crypto and late fills after a missed run. Every
+  sleeve started a new track; old ones stay stored, still verify and are
+  labelled "do not compare". Results depend on the bars and on when signals
+  were stored, so a backtest must step week by week with its own store times.
+  A rule put back after an edit resumes its old track and is marked, not
+  blocked.
 - **Late and missing data**: a week whose Friday price is missing for every
   ticker waits until a later bar shows that the week is over, so a holiday
   week is recorded after the next Monday's prices. A hash chain alone cannot
   show that its newest rows were deleted, so the paper and ledger checks also
-  compare the last id with SQLite's own counter. Someone who can edit the
+  compare the last id with SQLite's own counter and refuse a gap in the ids.
+  `INSERT OR IGNORE` is therefore banned on both tables: it uses up an id. Someone who can edit the
   database file can reset that counter too: it catches a mistake, not a
   determined editor.
 - **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
@@ -790,9 +800,19 @@ is not built.
   sets `reverses_id`, with no separate `reversal` kind, so totals net
   across months. The store lives on the brain connection (`BrainDB.conn`),
   not in a separate file. A `/ledger` line anywhere in a message is handled
-  or refused in code: it never reaches the LLM, its history or the logs.
-  A leading metadata block that quotes a marked reply (a Telegram quote)
-  is dropped from user turns too.
+  or refused in code: it never reaches the LLM, its history or the logs. So
+  is a ledger reply the owner forwards or pastes, known by its marker or by a
+  whole line of a reply in the same request. Pasted lines with no marker, once
+  that reply has left the request, are forwarded.
+  Everything OpenClaw adds to a user turn is checked too
+  (`workflows/openclaw_envelope.py`): quotes, reply chains, recent
+  messages, summary requests and stored summaries lose their private
+  messages. A quoted part without a marker is matched against the private
+  turns of the same request, so a very short ordinary quote ("ok") can be
+  hidden too. Once the original has left the request, such a part cannot
+  be recognized and is forwarded. The formats are OpenClaw's own: rebuild
+  the fixture with `workflows/tests/fixtures/openclaw/context.mjs` on
+  every upgrade.
 - **Deferred**: paper-trading books (superseded: paper results got their
   own store, TR-023), bank adapters (bank CSV export, Plaid, SimpleFIN or
   Actual), monthly reconciliation, and accounting exports.
@@ -950,10 +970,22 @@ is not built.
 - **Changed by TR-032**: `security_status` and `hardening_plan` add the
   new-device window, per-CVE KEV detail and the plan to what the owner's
   Claude reads. The same limits hold.
-- **Negative consequences**: the marker filter only covers string content;
-  if OpenClaw ever reformats stored assistant turns, the strip misses them.
-  A quoted reply is dropped from a user turn only when OpenClaw puts it in
-  a leading metadata block.
+- **Changed by TR-022**: the filter reads every form OpenClaw 2026.11.6
+  writes, content parts and quotes included. The limit left is a part
+  quoted after its message has gone.
+- **Joined messages**: OpenClaw puts a message that got no answer in front of
+  the next one, and collects queued ones outside Telegram. Nothing marks where
+  the next message begins, so every blank line before new context or a `/` is
+  tried. One private command among them refuses the whole turn.
+- **Alerts and reports have no marker**, so the proxy compares quotes with
+  the homelab rows of the alert log (30 days). Codes are never logged; those
+  messages start with `[homelab]` instead. A quote of under 8 letters or
+  digits of an alert is not recognized: nearly any short word stands somewhere
+  in a month of alerts. A message with a line of 16 or more letters and digits
+  equal to a line of a private reply is refused, even an innocent one. When
+  the alert log cannot be read, chat fails instead of sending unchecked.
+- **Negative consequences**: a new OpenClaw format can get past the filter,
+  so its fixture is rebuilt when the image is bumped.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,
   the `homelab-census` network in `docker-compose.yml`,
   `HOMELAB_REPLY_MARKER` and its proxy test.
@@ -991,8 +1023,8 @@ is not built.
 - **Borrowed rules**: PSD2 dynamic linking (approval bound to the literal
   action), rail interlocking (deny on any failure), the nuclear weak-link
   idea (repeated failure disables actuation instead of allowing guesses).
-- **Negative consequences**: codes and lockout state are in memory, so a
-  restart clears them. A non-admin `clawrange` HA user is recommended;
+- **Negative consequences**: pending codes are in memory, so a restart
+  clears them. A non-admin `clawrange` HA user is recommended;
   HA's read-only group may not be selectable in its UI.
 - **Evidence**: `workflows/homelab/actions.py`, `service.request_action`
   and `confirm_action`, `workflows/tests/test_homelab_actions.py`.
@@ -1180,7 +1212,7 @@ is not built.
   - The strategy doc is `config/profiles/marketing/income-strategy.md`,
     not `docs/income-strategy.md`.
   - The review checklist is the profile's `income_review` block, with a
-    generic default in `generators.py`.
+    generic default in `generators/money.py`.
 - **Deferred**: an `!income` command family (status, review, propose) and
   a ccxt exchange adapter: balance reads first, a paper engine, then
   approval-gated orders with trade-only keys. Both wait on a funded
@@ -1449,7 +1481,8 @@ is not built.
 ## TR-005: Measure retrieval offline before tuning it
 
 - **Phase**: execute
-- **Status**: proposed
+- **Status**: accepted; the eval gates every push. Chunk size (chunk-150
+  below) is still open.
 - **Decision (Y-statement)**: In the context of brain search quality, facing
   levers that the literature says help (RRF k and weights, contextual
   headers, chunk size, Matryoshka truncation), we decided to **gate changes on

@@ -8,8 +8,12 @@ never needs tmux or a logged-in claude.
 import http.client
 import json
 import os
+import signal
+import socket
+import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -605,6 +609,15 @@ class TestHttp:
         assert status == 503
         assert "rate" not in data["error"]["message"].lower()
 
+    def test_a_finished_request_gives_its_slot_back(self, serve):
+        """Else the bridge answers "busy" for good, which trips no breaker."""
+        runner = FakeRunner(error=cb.BridgeError(502, "claude exited"))
+        port = serve(runner, slot_wait=0.05)
+        assert _post(port, _body())[0] == 502
+        runner.error = None
+        assert _post(port, _body())[0] == 200
+        assert _post(port, _body())[0] == 200
+
     def test_caller_hangup_reaches_runner(self, serve):
         """The proxy cancels the losing side of a race; the session should
         be killed rather than finish a reply nobody reads."""
@@ -836,6 +849,58 @@ class TestCleanup:
         assert not transcript.exists()
         assert ("kill-server",) in runner.calls
 
+    def test_the_conversation_is_readable_by_its_owner_only(self, tmp_path):
+        runner = RecordingRunner(tmp_path)
+        modes = {}
+
+        def tmux(*args):
+            if args[0] == "new-session":
+                prompt = next(runner.reqdir.glob("*/prompt.txt"))
+                for path in (prompt, prompt.parent, runner.reqdir, runner.workdir):
+                    modes[path.name] = path.stat().st_mode & 0o777
+                modes["state"] = runner.reqdir.parent.stat().st_mode & 0o777
+            return cb.subprocess.CompletedProcess(args, 1, "", "no")
+
+        runner._tmux = tmux
+        with pytest.raises(cb.BridgeError):
+            runner.run("prompt", "sonnet")
+        assert modes.pop("prompt.txt") == 0o600
+        assert len(modes) == 4 and set(modes.values()) == {0o700}
+
+    def test_a_request_after_the_stop_leaves_nothing(self, tmp_path):
+        """A queued request gets its slot while the last sweep is running."""
+        runner = RecordingRunner(tmp_path)
+        runner.stop()
+        with pytest.raises(cb.BridgeError) as exc:
+            runner.run("prompt", "sonnet")
+        assert (exc.value.status, exc.value.code) == (503, "busy")
+        assert list(runner.reqdir.iterdir()) == []
+        assert not [c for c in runner.calls if c[0] == "new-session"]
+
+    def test_the_sweep_at_start_does_not_stop_the_bridge(self, tmp_path):
+        runner = RecordingRunner(tmp_path)
+        runner.sweep()
+        with pytest.raises(cb.BridgeError, match="no reply"):
+            runner.run("prompt", "sonnet", timeout=0.01)
+        assert [c for c in runner.calls if c[0] == "new-session"]
+
+    def test_the_transcript_goes_before_the_folder_that_names_it(
+        self, tmp_path, monkeypatch
+    ):
+        """Cut short in between, the next sweep can still find it."""
+        runner = RecordingRunner(tmp_path)
+        sid = "0123abcd-0000-0000-0000-000000000000"
+        (runner.reqdir / sid).mkdir()
+        transcript = runner.projects / "-work" / f"{sid}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("{}")
+        seen = []
+        monkeypatch.setattr(
+            cb.shutil, "rmtree", lambda *a, **k: seen.append(transcript.exists())
+        )
+        runner._cleanup(sid, "ccb-0123abcd")
+        assert seen == [False]
+
     def test_failed_start_still_cleans_up(self, tmp_path):
         runner = RecordingRunner(tmp_path, fail_start=True)
         with pytest.raises(FileNotFoundError):
@@ -901,6 +966,192 @@ class TestLingeringSession:
             assert not transcript.exists()
         finally:
             runner.proc.kill()
+
+
+# ─── the whole program, with stand-ins for tmux and claude ────────
+
+# new-session keeps a session "up" until kill-session, so a running request
+# waits. kill-server is slow, as a real stop is: a queued request then gets
+# its slot while the last sweep is still busy.
+FAKE_TMUX = """#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  *new-session*) : > "{up}" ;;
+  *kill-session*) rm -f "{up}" ;;
+  *capture-pane*|*display-message*) [ -f "{up}" ] || exit 1 ;;
+  *kill-server*) sleep 1 ;;
+esac
+exit 0
+"""
+
+
+class Bridge:
+    """scripts/claude_bridge.py in a process that can reach no real tmux."""
+
+    def __init__(self, tmp_path):
+        self.bin = tmp_path / "bin"
+        self.bin.mkdir()
+        self.state = tmp_path / "state"
+        self.req = self.state / "req"
+        self.req.mkdir(parents=True)
+        self.projects = tmp_path / ".claude" / "projects" / "-work"
+        self.projects.mkdir(parents=True)
+        self.log = tmp_path / "tmux.log"
+        for tool in ("sh", "rm", "sleep"):
+            found = cb.shutil.which(tool)
+            assert found
+            (self.bin / tool).symlink_to(found)
+        tmux = FAKE_TMUX.format(log=self.log, up=tmp_path / "up")
+        for name, text in (("tmux", tmux), ("claude", "#!/bin/sh\nexit 0\n")):
+            (self.bin / name).write_text(text)
+            (self.bin / name).chmod(0o755)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.env = {
+            "PATH": str(self.bin),
+            "HOME": str(tmp_path),
+            "CLAUDE_BRIDGE_TOKEN": "tok",
+            "CLAUDE_BRIDGE_PORT": str(self.port),
+            "CLAUDE_BRIDGE_STATE": str(self.state),
+            "CLAUDE_BRIDGE_CONCURRENCY": "1",
+        }
+        self.proc: subprocess.Popen[str] | None = None
+
+    def leave(self, sid: str) -> None:
+        """What a killed bridge leaves: a prompt file and a transcript."""
+        (self.req / sid).mkdir()
+        (self.req / sid / "prompt.txt").write_text("private words")
+        (self.projects / f"{sid}.jsonl").write_text("{}")
+
+    def left(self) -> list[str]:
+        return [p.name for d in (self.req, self.projects) for p in d.iterdir()]
+
+    def start(self, *prefix: str, **env: str) -> list[str]:
+        """Run it until it listens; returns its log so far."""
+        self.proc = subprocess.Popen(
+            [*prefix, sys.executable, cb.__file__],
+            env={**self.env, **env},
+            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            text=True,
+        )
+        assert self.proc.stderr is not None
+        lines = []
+        for line in self.proc.stderr:
+            lines.append(line)
+            if "listening on" in line:
+                return lines
+        raise AssertionError("".join(lines))
+
+    def post(self) -> None:
+        threading.Thread(
+            target=_post_in_background, args=(self.port, _body()), daemon=True
+        ).start()
+
+    def stop(self, sig: int) -> int:
+        assert self.proc is not None
+        self.proc.send_signal(sig)
+        return self.proc.wait(timeout=20)
+
+
+@pytest.fixture
+def bridge(tmp_path):
+    b = Bridge(tmp_path)
+    yield b
+    if b.proc is not None:
+        b.proc.kill()
+        b.proc.wait()
+        assert b.proc.stderr is not None
+        b.proc.stderr.close()
+
+
+def _wait_until(true, seconds=10.0):
+    end = time.monotonic() + seconds
+    while not true():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.02)
+
+
+OLD, NEW = (f"{n}123abcd-0000-0000-0000-000000000000" for n in "01")
+
+
+class TestMain:
+    @pytest.mark.parametrize(
+        "sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=lambda s: s.name
+    )
+    def test_leftovers_go_at_start_and_at_every_kind_of_stop(self, bridge, sig):
+        bridge.leave(OLD)
+        assert "removed 1 request(s)" in "".join(bridge.start())
+        assert bridge.left() == []
+        bridge.leave(NEW)
+        assert bridge.stop(sig) == 0
+        assert bridge.left() == []
+
+    def test_a_stop_while_it_says_it_listens_still_cleans_up(self, bridge, tmp_path):
+        """The signal lands right after the handlers are set, before the
+        server loop runs."""
+        early = tmp_path / "early.py"
+        early.write_text(
+            "import logging, os, runpy, signal, sys\n"
+            "def stop(record):\n"
+            "    if record.getMessage().startswith('listening on'):\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return True\n"
+            "logging.getLogger('claude_bridge').addFilter(stop)\n"
+            "runpy.run_path(sys.argv[1], run_name='__main__')\n"
+        )
+        done = subprocess.run(
+            [sys.executable, str(early), cb.__file__],
+            env=bridge.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert done.returncode == 0, done.stderr
+        assert "Traceback" not in done.stderr
+
+    def test_a_queued_request_leaves_nothing_behind_a_stop(self, bridge):
+        bridge.start()
+        bridge.post()
+        _wait_until(lambda: list(bridge.req.glob("*/prompt.txt")))
+        bridge.post()
+        time.sleep(0.5)  # it now waits for the slot
+        assert bridge.stop(signal.SIGTERM) == 0
+        assert bridge.left() == []
+        assert bridge.log.read_text().count("new-session") == 1
+
+    def test_a_second_signal_does_not_cut_the_cleanup_short(self, bridge):
+        """A closed terminal hangs up twice: from the kernel and the shell."""
+        bridge.start()
+        bridge.leave(NEW)
+        before = bridge.log.read_text().count("kill-session")
+        bridge.proc.send_signal(signal.SIGHUP)
+        _wait_until(lambda: bridge.log.read_text().count("kill-session") > before)
+        assert bridge.stop(signal.SIGHUP) == 0
+        assert bridge.left() == []
+
+    def test_nohup_keeps_it_running_after_a_hangup(self, bridge):
+        nohup = cb.shutil.which("nohup")
+        if nohup is None:
+            pytest.skip("nohup missing")
+        bridge.start(nohup)
+        before = bridge.log.read_text()
+        bridge.proc.send_signal(signal.SIGHUP)
+        time.sleep(0.5)
+        assert bridge.log.read_text() == before  # no cleanup has begun
+        assert bridge.proc.poll() is None
+        assert bridge.stop(signal.SIGTERM) == 0
+
+    def test_it_never_listens_on_every_interface(self, bridge):
+        listening = bridge.start(DOCKER_HOST_IP="0.0.0.0")[-1]
+        assert "listening on 127.0.0.1 port" in listening
+
+    def test_the_docker_address_is_added_to_loopback(self, bridge):
+        if sys.platform == "darwin":
+            pytest.skip("macOS has no 127.0.0.2")
+        listening = bridge.start(DOCKER_HOST_IP="127.0.0.2")[-1]
+        assert "listening on 127.0.0.1, 127.0.0.2 port" in listening
 
 
 class TestTrailingSystem:

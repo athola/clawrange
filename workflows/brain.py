@@ -1,7 +1,8 @@
 """Brain API router — thin wrapper over brain_db operations.
 
-Contract-first: all logic lives in brain_db.py. This module
-only handles HTTP serialization, validation, and routing.
+Contract-first: storage and ranking live in brain_db.py. This module
+handles HTTP serialization, validation and routing; its search route also
+embeds the query and falls back to keywords when it cannot.
 
 IMPORTANT: Routes with sub-paths (timeline, links, tags, versions)
 MUST be defined before the catch-all {slug:path} routes, otherwise
@@ -12,7 +13,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, field_validator
+from pydantic import AfterValidator, BaseModel, StringConstraints, field_validator
 
 import brain_db
 import embeddings
@@ -23,6 +24,21 @@ from brain_db import BrainDB, LinkType, PageType, clamp_limit
 
 # What may follow a slug in a page's URL (the routes below).
 SUB_RESOURCES = frozenset({"timeline", "links", "tags", "versions", "chunks", "graph"})
+
+
+def _one_segment(v: str) -> str:
+    if "/" in v or v in (".", ".."):
+        raise ValueError('must not hold "/" or be "." or ".."')
+    return v
+
+
+# A name that ends a URL. One with "/", or one a client folds away, could be
+# created and then never read or deleted.
+PathSegment = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1),
+    AfterValidator(_one_segment),
+]
 
 
 class PageCreate(BaseModel):
@@ -57,7 +73,7 @@ class LinkCreate(BaseModel):
 
 
 class TagsUpdate(BaseModel):
-    tags: list[str]
+    tags: list[PathSegment]
 
 
 # SQLite reads a negative LIMIT as "no limit", and a number past 64 bits is an
@@ -66,15 +82,12 @@ Limit = Annotated[int, Query(ge=1, le=1000)]
 LinkId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 
 
-# ─── Router Factory ───────────────────────────────────────────────
+# ─── Routes, by subject ───────────────────────────────────────────
 
 
-def create_brain_router(db: BrainDB) -> APIRouter:
-    router = APIRouter(tags=["brain"])
+def _add_search_route(router: APIRouter, db: BrainDB) -> None:
+    """Search (no slug conflict), embedding the query unless mode is keyword."""
 
-    # ─── Fixed-suffix routes FIRST (before catch-all {slug:path}) ──
-
-    # Search (no slug conflict)
     @router.get("/search")
     async def search(q: str = "", mode: str = "hybrid", limit: int = 10):
         if not q.strip():
@@ -123,6 +136,10 @@ def create_brain_router(db: BrainDB) -> APIRouter:
             body["fallback"] = fallback
         return body
 
+
+def _add_listing_routes(router: APIRouter, db: BrainDB) -> None:
+    """The routes with no slug in their path."""
+
     # Tags listing (no slug conflict)
     @router.get("/tags")
     def list_all_tags():
@@ -145,9 +162,10 @@ def create_brain_router(db: BrainDB) -> APIRouter:
             raise HTTPException(400, f"Invalid page_type: {body.page_type}")
         return db.upsert_page(body.slug, body.title, pt, body.compiled)
 
-    # ─── Sub-resource routes (MUST come before catch-all) ─────────
 
-    # Timeline
+def _add_timeline_routes(router: APIRouter, db: BrainDB) -> None:
+    """A page's timeline."""
+
     @router.post("/pages/{slug:path}/timeline")
     def append_timeline(slug: str, body: TimelineCreate):
         if not db.get_page(slug):
@@ -161,7 +179,10 @@ def create_brain_router(db: BrainDB) -> APIRouter:
         entries = db.get_timeline(slug, limit)
         return {"entries": entries, "total": len(entries)}
 
-    # Links
+
+def _add_link_routes(router: APIRouter, db: BrainDB) -> None:
+    """Typed links between pages."""
+
     @router.post("/pages/{slug:path}/links")
     def add_link(slug: str, body: LinkCreate):
         if not db.get_page(slug):
@@ -187,7 +208,10 @@ def create_brain_router(db: BrainDB) -> APIRouter:
             raise HTTPException(404, "Link not found")
         return {"deleted": True}
 
-    # Tags
+
+def _add_tag_routes(router: APIRouter, db: BrainDB) -> None:
+    """One page's tags."""
+
     @router.post("/pages/{slug:path}/tags")
     def set_tags(slug: str, body: TagsUpdate):
         if not db.get_page(slug):
@@ -208,6 +232,10 @@ def create_brain_router(db: BrainDB) -> APIRouter:
         db.remove_tag(slug, tag_name)
         return {"tags": db.get_tags(slug)}
 
+
+def _add_version_and_chunk_routes(router: APIRouter, db: BrainDB) -> None:
+    """What the store derives from a page: old versions and search chunks."""
+
     # Page versions
     @router.get("/pages/{slug:path}/versions")
     def get_page_versions(slug: str):
@@ -224,7 +252,10 @@ def create_brain_router(db: BrainDB) -> APIRouter:
         chunks = db.get_chunks(slug)
         return {"chunks": chunks, "total": len(chunks)}
 
-    # Graph traversal
+
+def _add_graph_route(router: APIRouter, db: BrainDB) -> None:
+    """The pages reachable from one page over its links."""
+
     @router.get("/pages/{slug:path}/graph")
     def traverse_graph(slug: str, depth: int = 2, link_type: str | None = None):
         if not db.get_page(slug):
@@ -245,7 +276,9 @@ def create_brain_router(db: BrainDB) -> APIRouter:
             "truncated": len(nodes) >= brain_db.MAX_GRAPH_NODES,
         }
 
-    # ─── Catch-all slug routes LAST ──────────────────────────────
+
+def _add_page_routes(router: APIRouter, db: BrainDB) -> None:
+    """One page by slug. ``{slug:path}`` matches any URL below /pages/."""
 
     @router.get("/pages/{slug:path}")
     def get_page(slug: str):
@@ -261,5 +294,26 @@ def create_brain_router(db: BrainDB) -> APIRouter:
         if not db.delete_page(slug):
             raise HTTPException(404, "Page not found")
         return {"deleted": True}
+
+
+# ─── Router Factory ───────────────────────────────────────────────
+
+
+def create_brain_router(db: BrainDB) -> APIRouter:
+    router = APIRouter(tags=["brain"])
+
+    # ─── Fixed-suffix routes FIRST (before catch-all {slug:path}) ──
+    _add_search_route(router, db)
+    _add_listing_routes(router, db)
+
+    # ─── Sub-resource routes (MUST come before catch-all) ─────────
+    _add_timeline_routes(router, db)
+    _add_link_routes(router, db)
+    _add_tag_routes(router, db)
+    _add_version_and_chunk_routes(router, db)
+    _add_graph_route(router, db)
+
+    # ─── Catch-all slug routes LAST ──────────────────────────────
+    _add_page_routes(router, db)
 
     return router

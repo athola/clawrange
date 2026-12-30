@@ -11,12 +11,12 @@ writes its own in one transaction.
 
 from __future__ import annotations
 
-import functools
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Any
 
+from chain_store import brain_locked, last_hash, verify
 from clock import utcnow_iso
 from ledger import models
 from ledger.models import LedgerError
@@ -29,16 +29,9 @@ def _as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(zip(_COLUMNS, row, strict=True)) if row is not None else None
 
 
-def _last_hash(conn: sqlite3.Connection) -> str:
-    row = conn.execute(
-        "SELECT hash FROM ledger_entries ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    return row[0] if row else ""
-
-
 def _insert_row(conn: sqlite3.Connection, row: dict[str, Any]) -> int:
     """Chain and insert one complete row; caller owns the transaction."""
-    prev = _last_hash(conn)
+    prev = last_hash(conn, "ledger_entries")
     digest = models.chain_hash(row, prev_hash=prev)
     fields = (*models.CANONICAL_FIELDS, "prev_hash", "hash")
     cur = conn.execute(
@@ -159,29 +152,16 @@ def _list_recent(conn: sqlite3.Connection, *, limit: int) -> list[dict[str, Any]
 
 
 def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Recompute every hash in id order; report the first broken row.
-
-    The chain alone cannot show that the newest rows were removed, so the
-    last id is also checked against SQLite's own counter. That catches a
-    deletion, not a restored older database or an edited counter.
-    """
-    prev = ""
-    checked = newest = 0
-    for raw in conn.execute(f"{_SELECT} ORDER BY id"):
-        row = _as_dict(raw)
-        assert row is not None
-        if row["prev_hash"] != prev or row["hash"] != models.chain_hash(
-            row, prev_hash=prev
-        ):
-            return {"ok": False, "checked": checked, "first_bad_id": row["id"]}
-        prev, newest = row["hash"], row["id"]
-        checked += 1
-    issued = conn.execute(
-        "SELECT seq FROM sqlite_sequence WHERE name = 'ledger_entries'"
-    ).fetchone()
-    if issued and issued[0] > newest:
-        return {"ok": False, "checked": checked, "first_bad_id": newest + 1}
-    return {"ok": True, "checked": checked}
+    """Recompute every hash in id order; report the first bad or missing row."""
+    cur = conn.execute(f"{_SELECT} ORDER BY id")
+    ok, checked, bad_id = verify(
+        conn,
+        "ledger_entries",
+        (dict(zip(_COLUMNS, r, strict=True)) for r in cur),
+        lambda row, prev: models.chain_hash(row, prev_hash=prev),
+    )
+    result = {"ok": ok, "checked": checked}
+    return result if ok else {**result, "first_bad_id": bad_id}
 
 
 def _count_since(conn: sqlite3.Connection, since: str) -> int:
@@ -289,23 +269,12 @@ def _import_rows(
     return {"inserted": inserted, "duplicates": duplicates, "rejected": rejected}
 
 
-def _brain_locked(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Public form: ``fn(db, ...)`` runs ``fn(db.conn, ...)`` under db.lock."""
-
-    @functools.wraps(fn)
-    def wrapper(db: Any, *args: Any, **kwargs: Any) -> Any:
-        with db.lock:
-            return fn(db.conn, *args, **kwargs)
-
-    return wrapper
-
-
-insert = _brain_locked(_insert)
-get = _brain_locked(_get)
-reverse = _brain_locked(_reverse)
-list_recent = _brain_locked(_list_recent)
-verify_chain = _brain_locked(_verify_chain)
-count_since = _brain_locked(_count_since)
-totals = _brain_locked(_totals)
-month_totals = _brain_locked(_month_totals)
-import_rows = _brain_locked(_import_rows)
+insert = brain_locked(_insert)
+get = brain_locked(_get)
+reverse = brain_locked(_reverse)
+list_recent = brain_locked(_list_recent)
+verify_chain = brain_locked(_verify_chain)
+count_since = brain_locked(_count_since)
+totals = brain_locked(_totals)
+month_totals = brain_locked(_month_totals)
+import_rows = brain_locked(_import_rows)

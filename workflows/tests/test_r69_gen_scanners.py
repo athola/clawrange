@@ -118,7 +118,7 @@ class TestRedditBlockPage:
         self._reddit(monkeypatch, BLOCK_PAGES[1])
         monkeypatch.setattr(pulse, "_LAST_HOT_PULSE_DELIVERY_AT", None)
         monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: False)
-        brain_db.upsert_project("p", "o", "r", topics=["plugin"], subreddits=["a"])
+        brain_db.upsert_project("p", "o", "r", topics=["plugin"], subreddits=["aa"])
         brain_db.upsert_schedule("hot_pulse", "H", "hot_pulse", "0 * * * *")
         await pulse.hot_pulse_generator(brain_db)
         status = brain_db.get_schedule("hot_pulse")["last_status"]

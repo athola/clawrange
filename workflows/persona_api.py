@@ -18,6 +18,7 @@ from persona import (
     render_all,
     target_writable,
 )
+from scheduler import status_kind
 
 
 class Proposal(BaseModel):
@@ -46,9 +47,49 @@ def reflect_now(brain_db, profile_name) -> int:
     status = _run_reflection(brain_db, profile_name)
     # Flagged outcome-signal source; a no-op unless PERSONA_SIGNAL_LEARNING.
     pl.scan_signals(brain_db, profile_name)
-    if isinstance(status, str) and status.startswith("error"):
+    if isinstance(status, str) and status_kind(status) == "error":
         raise UpstreamError(status)
     return len(brain_db.list_learnings(profile=profile_name, status="pending"))
+
+
+def _add_proposal_routes(
+    router: APIRouter, brain_db, profile_provider, render_fn
+) -> None:
+    """Queue, list and decide learnings; a decision re-renders via ``render_fn``."""
+
+    @router.post("/persona/propose")
+    def propose(body: Proposal):
+        p = profile_provider()
+        try:
+            return pl.propose(
+                brain_db, p.name, body.kind, body.target, body.content, body.source
+            )
+        except UnicodeEncodeError:  # a ValueError too; app.py answers 422
+            raise
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.get("/persona/proposals")
+    def proposals(status: str | None = None):
+        p = profile_provider()
+        rows = brain_db.list_learnings(profile=p.name, status=status)
+        return {"proposals": rows, "total": len(rows)}
+
+    @router.post("/persona/proposals/{learning_id}/approve")
+    def approve(learning_id: str):
+        p = profile_provider()
+        try:
+            return pl.approve(brain_db, p.name, learning_id, render_fn=render_fn)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @router.post("/persona/proposals/{learning_id}/reject")
+    def reject(learning_id: str):
+        p = profile_provider()
+        try:
+            return pl.reject(brain_db, p.name, learning_id, render_fn=render_fn)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
 
 
 def create_persona_router(brain_db, profile_provider, render_targets_fn) -> APIRouter:
@@ -66,37 +107,7 @@ def create_persona_router(brain_db, profile_provider, render_targets_fn) -> APIR
         targets = render_targets_fn(p)
         return render_all(p, targets, approved)
 
-    @router.post("/persona/propose")
-    def propose(body: Proposal):
-        p = _profile()
-        try:
-            return pl.propose(
-                brain_db, p.name, body.kind, body.target, body.content, body.source
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-
-    @router.get("/persona/proposals")
-    def proposals(status: str | None = None):
-        p = _profile()
-        rows = brain_db.list_learnings(profile=p.name, status=status)
-        return {"proposals": rows, "total": len(rows)}
-
-    @router.post("/persona/proposals/{learning_id}/approve")
-    def approve(learning_id: str):
-        p = _profile()
-        try:
-            return pl.approve(brain_db, p.name, learning_id, render_fn=_render)
-        except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-
-    @router.post("/persona/proposals/{learning_id}/reject")
-    def reject(learning_id: str):
-        p = _profile()
-        try:
-            return pl.reject(brain_db, p.name, learning_id, render_fn=_render)
-        except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+    _add_proposal_routes(router, brain_db, profile_provider, _render)
 
     @router.post("/persona/render")
     def render():

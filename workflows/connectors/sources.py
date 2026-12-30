@@ -30,9 +30,16 @@ FETCH_TIMEOUT_S = 30.0  # portal exports can be slow to generate
 
 def _text(resp: httpx.Response) -> str:
     """The body without a byte-order mark, which would otherwise become part
-    of the first column's name."""
+    of the first column's name. When the portal names no charset, bytes that
+    are not UTF-8 are read as cp1252, which Excel writes."""
     if resp.content.startswith(codecs.BOM_UTF8):
         return resp.content.decode("utf-8-sig", errors="replace")
+    if resp.charset_encoding is None:
+        try:
+            return resp.content.decode("utf-8")
+        except UnicodeDecodeError:
+            logger.warning("export is not UTF-8 and names no charset: read as cp1252")
+            return resp.content.decode("cp1252", errors="replace")
     return resp.text
 
 

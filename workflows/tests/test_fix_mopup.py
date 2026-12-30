@@ -172,15 +172,6 @@ def _crm_profile():
     )
 
 
-@pytest.fixture()
-def crm(tmp_path):
-    from crm.sqlite_adapter import SQLiteCRM
-
-    c = SQLiteCRM(str(tmp_path / "crm.db"))
-    c.init()
-    return c
-
-
 @pytest.fixture(autouse=True)
 def quiet_telegram(monkeypatch):
     monkeypatch.setattr(telegram, "notify_long", AsyncMock(return_value=(1, 1)))

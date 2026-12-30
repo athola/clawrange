@@ -171,8 +171,50 @@ async def test_quiet_cannot_be_stretched_past_four_hours(brain_db):
         await service.quiet(brain_db, 240, T0 + timedelta(minutes=60))
     out = await service.quiet(brain_db, 180, T0 + timedelta(minutes=60))
     assert out["quiet_until"] == (T0 + timedelta(minutes=240)).isoformat()
-    await service.quiet(brain_db, 0, T0 + timedelta(minutes=61))
-    await service.quiet(brain_db, 240, T0 + timedelta(minutes=62))  # a new one
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["by hand", "by time"])
+async def test_a_new_quiet_stretch_needs_a_watch_pass_in_between(
+    brain_db, monkeypatch, ended
+):
+    """Ending and restarting it would else keep held alerts back for good."""
+
+    async def observe(cfg, now, **kw):
+        return kuma_obs(1, now)
+
+    monkeypatch.setattr(sources, "observe", observe)
+
+    def at(minutes):
+        return T0 + timedelta(minutes=minutes)
+
+    await service.quiet(brain_db, 240, T0)
+    await service.run_watch(brain_db, KUMA_ONLY, now=at(235), notify=Sink())
+    if ended == "by hand":
+        await service.quiet(brain_db, 0, at(239))
+        await service.quiet(brain_db, 0, at(240))  # ending it twice changes nothing
+    await snooze(brain_db, "Router", now=at(240))  # rewrites the same row
+    with pytest.raises(ValueError, match="next watch pass"):
+        await service.quiet(brain_db, 240, at(241))
+    await service.run_watch(brain_db, KUMA_ONLY, now=at(242), notify=Sink())
+    out = await service.quiet(brain_db, 240, at(243))
+    assert out["quiet_until"] == at(483).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_quiet_ended_early_can_go_on_within_its_four_hours(brain_db):
+    await service.quiet(brain_db, 30, T0)
+    await service.quiet(brain_db, 0, T0 + timedelta(minutes=10))
+    out = await service.quiet(brain_db, 60, T0 + timedelta(minutes=12))
+    assert out["quiet_until"] == (T0 + timedelta(minutes=72)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_watch_does_not_block_a_later_quiet_stretch(brain_db):
+    await service.quiet(brain_db, 240, T0)
+    next_day = T0 + timedelta(hours=20)
+    out = await service.quiet(brain_db, 240, next_day)
+    assert out["quiet_until"] == (next_day + timedelta(hours=4)).isoformat()
 
 
 # ─── the watch ──────────────────────────────────────────────────────

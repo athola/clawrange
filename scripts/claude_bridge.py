@@ -68,6 +68,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol
@@ -506,6 +507,10 @@ class TmuxRunner:
         self.env = child_env(dict(os.environ))
         home = Path(self.env.get("HOME", str(Path.home())))
         self.projects = home / ".claude" / "projects"
+        # Held while a request writes its prompt and starts its session, so
+        # the last sweep sees every one there will ever be.
+        self._starting = threading.Lock()
+        self._stopping = False
 
     def _tmux(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -530,16 +535,21 @@ class TmuxRunner:
         session_id = str(uuid.uuid4())
         name = self._session_name(session_id)
         req = self.reqdir / session_id
-        req.mkdir(mode=0o700)
         try:
-            prompt_file = req / "prompt.txt"
-            prompt_file.write_text(prompt)
-            prompt_file.chmod(0o600)
-            argv = build_command(self.claude_bin, session_id, str(prompt_file), model)
-            started = self._tmux(
-                "new-session", "-d", "-s", name, "-x", "200", "-y", "50",
-                "-c", str(self.workdir), *argv,
-            )  # fmt: skip
+            with self._starting:
+                if self._stopping:
+                    raise BridgeError(503, "bridge is stopping", "busy")
+                req.mkdir(mode=0o700)
+                prompt_file = req / "prompt.txt"
+                prompt_file.write_text(prompt)
+                prompt_file.chmod(0o600)
+                argv = build_command(
+                    self.claude_bin, session_id, str(prompt_file), model
+                )
+                started = self._tmux(
+                    "new-session", "-d", "-s", name, "-x", "200", "-y", "50",
+                    "-c", str(self.workdir), *argv,
+                )  # fmt: skip
             if started.returncode != 0:
                 raise BridgeError(502, f"tmux: {started.stderr.strip()[:200]}")
             return self._await_reply(session_id, name, cancelled, timeout)
@@ -580,14 +590,15 @@ class TmuxRunner:
     def _cleanup(self, session_id: str, name: str) -> None:
         """Remove one session's traces; each step runs even if one fails."""
         self._end_session(name)
-        # The prompt file holds the whole conversation, the transcript too.
-        shutil.rmtree(self.reqdir / session_id, ignore_errors=True)
+        # The prompt file holds the whole conversation, the transcript too. The
+        # directory goes last: its name is how a later sweep finds both.
         try:
             transcript = self._transcript(session_id)
             if transcript:
                 transcript.unlink(missing_ok=True)
         except OSError:
             logger.warning("could not remove transcript for %s", session_id)
+        shutil.rmtree(self.reqdir / session_id, ignore_errors=True)
 
     def sweep(self) -> int:
         """Clear what a stopped bridge left behind; return the count.
@@ -604,6 +615,16 @@ class TmuxRunner:
         except (OSError, subprocess.SubprocessError):
             pass
         return len(left)
+
+    def stop(self) -> None:
+        """Refuse new sessions, then clear the ones there are.
+
+        A queued request gets its slot as soon as the sweep ends the running
+        one, and would leave a prompt file the sweep never saw.
+        """
+        with self._starting:
+            self._stopping = True
+        self.sweep()
 
     def _await_reply(
         self,
@@ -700,6 +721,120 @@ _DEADLINE_MARGIN = 1.5
 _MIN_RUN = 3.0
 
 
+@dataclass(frozen=True)
+class Shared:
+    """What every request on one listener uses."""
+
+    expected: bytes  # the whole Authorization header
+    runner: Runner
+    limit: threading.BoundedSemaphore
+    slot_wait: float
+
+
+class BridgeHandler(BaseHTTPRequestHandler):
+    """Answers one connection. ``make_server`` subclasses it to set ``shared``."""
+
+    shared: Shared
+    server_version = "claude-bridge"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        logger.debug(format, *args)
+
+    def _send(self, status: int, payload: dict) -> None:
+        data = json.dumps(payload).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass  # the caller hung up; nothing to tell it
+
+    def _caller_gone(self) -> bool:
+        """True once the client closed its end (a lost proxy race).
+
+        A client sends nothing after its request body, so a readable
+        socket that peeks empty means EOF.
+        """
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
+    def _error(self, status: int, message: str, code: str | None = None) -> None:
+        self._send(status, {"error": {"message": message, "code": code or status}})
+
+    def _budget(self) -> float | None:
+        """Seconds the caller will wait, less the margin; None if unsaid."""
+        try:
+            return float(self.headers["X-Deadline-Seconds"]) - _DEADLINE_MARGIN
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def do_GET(self) -> None:
+        if self.path == "/healthz":
+            self._send(200, {"status": "ok"})
+        else:
+            self._error(404, "not found")
+
+    def do_POST(self) -> None:
+        if self.path != "/v1/chat/completions":
+            return self._error(404, "not found")
+        sent = self.headers.get("Authorization", "").encode()
+        if not hmac.compare_digest(sent, self.shared.expected):
+            return self._error(401, "unauthorized")
+        received = time.monotonic()
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._error(400, "bad Content-Length")
+        if length <= 0 or length > MAX_BODY_BYTES:
+            return self._error(413 if length > 0 else 400, "bad body length")
+        try:
+            body = json.loads(self.rfile.read(length))
+        except ValueError:
+            return self._error(400, "body is not JSON")
+        if not isinstance(body, dict):
+            return self._error(400, "body must be an object")
+        budget = self._budget()
+        if budget is not None and budget < _MIN_RUN:
+            return self._error(504, "deadline too short to start", "timeout")
+        slot_wait = self.shared.slot_wait
+        wait = slot_wait if budget is None else min(slot_wait, budget - _MIN_RUN)
+        # 503 with code "busy", not 429: the proxy trips a breaker on the
+        # first 429, and a full local queue clears once a session ends.
+        if not self.shared.limit.acquire(timeout=max(wait, 0.0)):
+            return self._error(503, "bridge busy", "busy")
+        started = time.monotonic()
+        status = 200
+        try:
+            left = None if budget is None else budget - (started - received)
+            if self._caller_gone():
+                raise BridgeError(499, "caller went away")
+            if left is not None and left < _MIN_RUN:
+                raise BridgeError(504, "deadline passed in the queue", "timeout")
+            self._send(200, complete(body, self.shared.runner, self._caller_gone, left))
+        except BridgeError as exc:
+            status = exc.status
+            self._error(exc.status, exc.message, exc.code)
+        except Exception:
+            status = 500
+            logger.exception("bridge request failed")
+            self._error(500, "bridge internal error")
+        finally:
+            self.shared.limit.release()
+            logger.info(
+                "model=%s status=%s %.1fs",
+                body.get("model"),
+                status,
+                time.monotonic() - started,
+            )
+
+
 def make_server(
     host: str,
     port: int,
@@ -714,106 +849,10 @@ def make_server(
     if not token:
         raise ValueError("CLAUDE_BRIDGE_TOKEN is empty")
     limit = slots if slots is not None else threading.BoundedSemaphore(concurrency)
-    expected = f"Bearer {token}".encode()
+    served = Shared(f"Bearer {token}".encode(), runner, limit, slot_wait)
 
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "claude-bridge"
-
-        def log_message(self, format: str, *args: Any) -> None:
-            logger.debug(format, *args)
-
-        def _send(self, status: int, payload: dict) -> None:
-            data = json.dumps(payload).encode()
-            try:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            except OSError:
-                pass  # the caller hung up; nothing to tell it
-
-        def _caller_gone(self) -> bool:
-            """True once the client closed its end (a lost proxy race).
-
-            A client sends nothing after its request body, so a readable
-            socket that peeks empty means EOF.
-            """
-            try:
-                readable, _, _ = select.select([self.connection], [], [], 0)
-                if not readable:
-                    return False
-                return self.connection.recv(1, socket.MSG_PEEK) == b""
-            except OSError:
-                return True
-
-        def _error(self, status: int, message: str, code: str | None = None) -> None:
-            self._send(status, {"error": {"message": message, "code": code or status}})
-
-        def _budget(self) -> float | None:
-            """Seconds the caller will wait, less the margin; None if unsaid."""
-            try:
-                return float(self.headers["X-Deadline-Seconds"]) - _DEADLINE_MARGIN
-            except (KeyError, TypeError, ValueError):
-                return None
-
-        def do_GET(self) -> None:
-            if self.path == "/healthz":
-                self._send(200, {"status": "ok"})
-            else:
-                self._error(404, "not found")
-
-        def do_POST(self) -> None:
-            if self.path != "/v1/chat/completions":
-                return self._error(404, "not found")
-            sent = self.headers.get("Authorization", "").encode()
-            if not hmac.compare_digest(sent, expected):
-                return self._error(401, "unauthorized")
-            received = time.monotonic()
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                return self._error(400, "bad Content-Length")
-            if length <= 0 or length > MAX_BODY_BYTES:
-                return self._error(413 if length > 0 else 400, "bad body length")
-            try:
-                body = json.loads(self.rfile.read(length))
-            except ValueError:
-                return self._error(400, "body is not JSON")
-            if not isinstance(body, dict):
-                return self._error(400, "body must be an object")
-            budget = self._budget()
-            if budget is not None and budget < _MIN_RUN:
-                return self._error(504, "deadline too short to start", "timeout")
-            wait = slot_wait if budget is None else min(slot_wait, budget - _MIN_RUN)
-            # 503 with code "busy", not 429: the proxy trips a breaker on the
-            # first 429, and a full local queue clears once a session ends.
-            if not limit.acquire(timeout=max(wait, 0.0)):
-                return self._error(503, "bridge busy", "busy")
-            started = time.monotonic()
-            status = 200
-            try:
-                left = None if budget is None else budget - (started - received)
-                if self._caller_gone():
-                    raise BridgeError(499, "caller went away")
-                if left is not None and left < _MIN_RUN:
-                    raise BridgeError(504, "deadline passed in the queue", "timeout")
-                self._send(200, complete(body, runner, self._caller_gone, left))
-            except BridgeError as exc:
-                status = exc.status
-                self._error(exc.status, exc.message, exc.code)
-            except Exception:
-                status = 500
-                logger.exception("bridge request failed")
-                self._error(500, "bridge internal error")
-            finally:
-                limit.release()
-                logger.info(
-                    "model=%s status=%s %.1fs",
-                    body.get("model"),
-                    status,
-                    time.monotonic() - started,
-                )
+    class Handler(BridgeHandler):
+        shared = served
 
     return ThreadingHTTPServer((host, port), Handler)
 
@@ -858,21 +897,32 @@ def main() -> int:
     for srv in servers[1:]:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
+    # systemd stops the unit with SIGTERM, a closed terminal hangs it up;
+    # without this the finally below never runs and prompt files and sessions
+    # outlive the bridge. Under nohup a hangup stays ignored.
+    stops = [signal.SIGTERM, signal.SIGINT]
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        stops.append(signal.SIGHUP)
+
     def _stop(signum: int, frame: object) -> None:
+        # A second signal (a terminal often hangs up twice) must not cut the
+        # cleanup short.
+        for sig in stops:
+            signal.signal(sig, signal.SIG_IGN)
         raise KeyboardInterrupt
 
-    # systemd stops the unit with SIGTERM; without this the finally below
-    # never runs and prompt files and sessions outlive the bridge.
-    signal.signal(signal.SIGTERM, _stop)
-    logger.info("listening on %s port %d", ", ".join(hosts), port)
+    # Set inside the try: a stop can land before the server loop runs.
     try:
+        for sig in stops:
+            signal.signal(sig, _stop)
+        logger.info("listening on %s port %d", ", ".join(hosts), port)
         servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         for srv in servers:
             srv.server_close()
-        runner.sweep()
+        runner.stop()
     return 0
 
 

@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import server  # noqa: E402
 from fastmcp import Client  # noqa: E402
+from fastmcp.exceptions import ToolError  # noqa: E402
 
 
 def _ctx(login):
@@ -67,10 +68,52 @@ def test_tools_call_workflows_with_token(monkeypatch):
             assert not any("delete" in n for n in names)
             await c.call_tool("brain_search", {"q": "patio"})
             await c.call_tool("task_create", {"description": "check sealer"})
+            await c.call_tool("homelab_status", {})
+            await c.call_tool("hardening_plan", {})
+            await c.call_tool("crm_query", {"prompt": "how many leads?"})
 
     asyncio.run(run())
     assert calls[0][:2] == ("GET", "/brain/search")
     assert calls[1][2]["json"]["source"] == "user"
+    assert calls[2:] == [
+        ("GET", "/homelab/status", {}),
+        ("GET", "/homelab/security/plan", {}),
+        ("POST", "/crm/query", {"json": {"prompt": "how many leads?"}}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "says", "sent"),
+    [
+        (httpx.ConnectError("refused"), "unreachable (ConnectError: refused)", False),
+        (httpx.ConnectTimeout(""), "unreachable (ConnectTimeout)", False),
+        (httpx.ReadTimeout(""), "no answer within 7 s", True),
+        (httpx.WriteTimeout(""), "no answer within 7 s", True),
+        (httpx.RemoteProtocolError("gone"), "RemoteProtocolError: gone", True),
+    ],
+)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_a_failed_call_says_if_it_may_have_been_done(
+    monkeypatch, error, says, sent, method
+):
+    """Told only "unreachable", Claude sends a write again and doubles it."""
+
+    def handler(request):
+        raise error
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server, "PROXY_AUTH_TOKEN", "t")
+    monkeypatch.setattr(
+        server.httpx,
+        "AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+    )
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(server._call(method, "/task", timeout=7.0))
+    text = str(exc.value)
+    assert says in text
+    assert ("unreachable" in text) is not sent
+    assert ("may have been done" in text) is (sent and method == "POST")
 
 
 def test_call_refuses_without_token(monkeypatch):
@@ -420,6 +463,31 @@ def test_authorize_is_rate_limited_before_it_writes(http_client, tmp_path):
     codes = [_authorize(http_client, cid).status_code for _ in range(3)]
     assert codes == [429, 429, 429]
     assert len(_files(tmp_path)) == stored
+
+
+def test_every_sign_in_asks_the_owner(provider):
+    """The clients are shared: with no question, or a remembered answer, a
+    link sent to the owner could finish somebody else's sign-in."""
+    import re
+    from urllib.parse import urlsplit
+
+    from starlette.testclient import TestClient
+
+    app = server.create_server(provider).http_app(path="/mcp")
+    # What a browser sends for a link the user opened.
+    browser = {"sec-fetch-site": "none"}
+    with TestClient(app, base_url="https://connector.example", headers=browser) as c:
+        cid = c.post("/register", json=REG).json()["client_id"]
+        for _ in range(2):
+            url = _authorize(c, cid).headers["location"]
+            assert urlsplit(url).path == "/consent"
+            page = c.get(url, follow_redirects=False)
+            assert page.status_code == 200
+            form = dict(re.findall(r'name="(\w+)" value="([^"]*)"', page.text))
+            done = c.post(
+                url, data={**form, "action": "approve"}, follow_redirects=False
+            )
+            assert urlsplit(done.headers["location"]).netloc == "github.com"
 
 
 def test_oversize_oauth_requests_are_refused(http_client):

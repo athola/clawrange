@@ -77,6 +77,84 @@ class SettingsConfirm(BaseModel):
     code: StrictStr
 
 
+def _add_settings_routes(router: APIRouter, config: Any) -> None:
+    """Monitoring overrides: read, propose, confirm with the Telegram code.
+
+    ``config`` is the ``Depends`` that yields the request's HomelabConfig.
+    """
+
+    @router.get("/homelab/settings")
+    def settings(request: Request, cfg: HomelabConfig = config):
+        return security_service.settings_view(request.app.state.brain_db, cfg)
+
+    @router.post("/homelab/settings/propose")
+    async def settings_propose(
+        body: SettingsChange, request: Request, cfg: HomelabConfig = config
+    ):
+        raw = body.model_dump(exclude={"dry_run"}, exclude_none=True)
+        try:
+            return await security_service.propose(
+                request.app.state.brain_db, cfg, raw, dry_run=body.dry_run
+            )
+        except security_service.Throttled as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/homelab/settings/confirm")
+    async def settings_confirm(
+        body: SettingsConfirm, request: Request, cfg: HomelabConfig = config
+    ):
+        try:
+            return await security_service.confirm(
+                request.app.state.brain_db, cfg, body.code.strip()
+            )
+        except security_service.InvalidCode as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+
+def _need_config(cfg: HomelabConfig) -> None:
+    if not cfg.configured:
+        raise HTTPException(status_code=409, detail="homelab is not configured")
+
+
+def _add_mute_routes(router: APIRouter, config: Any) -> None:
+    """Snooze and quiet mode (TR-031): they only keep the watch's own
+    Telegram alerts quiet; nothing in Home Assistant or Kuma changes.
+
+    ``config`` is the ``Depends`` that yields the request's HomelabConfig.
+    """
+
+    @router.get("/homelab/mutes")
+    def mutes(request: Request):
+        return service.mutes_view(request.app.state.brain_db)
+
+    @router.post("/homelab/snooze")
+    async def snooze(request: Request, cfg: HomelabConfig = config):
+        _need_config(cfg)
+        body = await http_body.json_object(request)
+        try:
+            return await service.snooze(
+                request.app.state.brain_db,
+                cfg,
+                body.get("target"),
+                body.get("minutes"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/homelab/quiet")
+    async def quiet(request: Request, cfg: HomelabConfig = config):
+        _need_config(cfg)
+        body = await http_body.json_object(request)
+        try:
+            return await service.quiet(request.app.state.brain_db, body.get("minutes"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def create_homelab_router(profile) -> APIRouter:
     """Build the homelab router bound to ``profile``'s ``homelab`` block."""
     router = APIRouter(tags=["homelab"])
@@ -114,36 +192,7 @@ def create_homelab_router(profile) -> APIRouter:
             return {"status": "disabled"}
         return await security_service.plan(request.app.state.brain_db, cfg)
 
-    @router.get("/homelab/settings")
-    def settings(request: Request, cfg: HomelabConfig = config):
-        return security_service.settings_view(request.app.state.brain_db, cfg)
-
-    @router.post("/homelab/settings/propose")
-    async def settings_propose(
-        body: SettingsChange, request: Request, cfg: HomelabConfig = config
-    ):
-        raw = body.model_dump(exclude={"dry_run"}, exclude_none=True)
-        try:
-            return await security_service.propose(
-                request.app.state.brain_db, cfg, raw, dry_run=body.dry_run
-            )
-        except security_service.Throttled as exc:
-            raise HTTPException(429, str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @router.post("/homelab/settings/confirm")
-    async def settings_confirm(
-        body: SettingsConfirm, request: Request, cfg: HomelabConfig = config
-    ):
-        try:
-            return await security_service.confirm(
-                request.app.state.brain_db, cfg, body.code.strip()
-            )
-        except security_service.InvalidCode as exc:
-            raise HTTPException(403, str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
+    _add_settings_routes(router, config)
 
     @router.post("/homelab/watch")
     async def watch_now(request: Request, cfg: HomelabConfig = config):
@@ -152,38 +201,7 @@ def create_homelab_router(profile) -> APIRouter:
                 request.app.state.brain_db, cfg, notify=telegram.notify
             )
 
-    def _need_config(cfg: HomelabConfig) -> None:
-        if not cfg.configured:
-            raise HTTPException(status_code=409, detail="homelab is not configured")
-
-    # Snooze and quiet mode (TR-031): they only keep the watch's own
-    # Telegram alerts quiet; nothing in Home Assistant or Kuma changes.
-    @router.get("/homelab/mutes")
-    def mutes(request: Request):
-        return service.mutes_view(request.app.state.brain_db)
-
-    @router.post("/homelab/snooze")
-    async def snooze(request: Request, cfg: HomelabConfig = config):
-        _need_config(cfg)
-        body = await http_body.json_object(request)
-        try:
-            return await service.snooze(
-                request.app.state.brain_db,
-                cfg,
-                body.get("target"),
-                body.get("minutes"),
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @router.post("/homelab/quiet")
-    async def quiet(request: Request, cfg: HomelabConfig = config):
-        _need_config(cfg)
-        body = await http_body.json_object(request)
-        try:
-            return await service.quiet(request.app.state.brain_db, body.get("minutes"))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _add_mute_routes(router, config)
 
     @router.get("/healthz/homelab")
     def healthz_homelab(request: Request, cfg: HomelabConfig = config):

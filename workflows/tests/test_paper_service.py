@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -209,6 +210,89 @@ async def test_replanned_events_fail_the_sleeve_and_write_nothing(
     )
     assert out[sl.name]["status"] == "failed"
     assert store.events(brain_db, sl.track) == before
+
+
+def _clock(monkeypatch, day: date):
+    monkeypatch.setattr(store, "utcnow_iso", lambda: f"{day}T10:30:00+00:00")
+
+
+@pytest.mark.asyncio
+async def test_two_runs_at_once_both_succeed(brain_db):
+    """A manual run during the scheduled one: the second finds nothing left."""
+    both = asyncio.Event()
+    waiting = []
+
+    async def slow(assets, **kw):
+        waiting.append(1)
+        if len(waiting) == 2:
+            both.set()
+        await both.wait()
+        return await _fake_kraken()(assets, **kw)
+
+    outs = await asyncio.gather(
+        _run(brain_db, key="", kraken=slow), _run(brain_db, key="", kraken=slow)
+    )
+    assert {o["crypto-trend"]["status"] for o in outs} == {"ok"}
+    assert sorted(o["crypto-trend"]["inserted"] for o in outs) == [0, 6]
+
+
+@pytest.mark.asyncio
+async def test_a_new_fill_model_starts_new_tracks_beside_the_old(brain_db, monkeypatch):
+    """GIVEN tracks stored under the first fill model
+    WHEN the sleeves run under this one
+    THEN the old events stay as they are and still verify, new tracks start,
+    and the review keeps the two apart."""
+    monkeypatch.setattr(models, "FILL_MODEL_VERSION", 1)
+    monkeypatch.setattr("paper.replay.FILL_MODEL_VERSION", 1)
+    old = _cfg().sleeves[0]
+    _clock(monkeypatch, date(2026, 11, 30))
+    await _run(brain_db, key="")
+    monkeypatch.undo()
+    old_events = store.events(brain_db, old.track)
+    assert old_events[0]["payload"]["fill_model"] == 1
+
+    new = _cfg().sleeves[0]
+    assert new.track != old.track
+    _clock(monkeypatch, date(2026, 12, 11))
+    await _run(
+        brain_db,
+        key="",
+        kraken=_fake_kraken(date(2026, 12, 3)),
+        today=date(2026, 12, 11),
+    )
+    assert store.events(brain_db, old.track) == old_events
+    assert store.verify_chain(brain_db)["ok"]
+    assert store.events(brain_db, new.track)[0]["bar_date"] == "2026-12-03"
+    lines = service.summary_lines(brain_db, _cfg())
+    assert [line.split(":")[0] for line in lines] == [
+        "crypto-trend retired since 2026-11-26",
+        "crypto-trend active since 2026-12-03",
+    ]
+    assert "older fill rule" in lines[0] and "older fill rule" not in lines[1]
+
+
+@pytest.mark.asyncio
+async def test_a_rule_that_was_edited_and_put_back_shows_as_resumed(
+    brain_db, monkeypatch
+):
+    async def run(block, last, today):
+        cfg = models.parse_config({**block, "sleeves": block["sleeves"][:1]})
+        assert cfg is not None
+        _clock(monkeypatch, today)
+        await service.run_sleeves(
+            brain_db, cfg, today_et=today, tiingo_key="", kraken=_fake_kraken(last)
+        )
+        return service.summary_lines(brain_db, cfg)
+
+    edited = {**PAPER_BLOCK, "fee_bps": 11}
+    (line,) = await run(PAPER_BLOCK, date(2026, 10, 1), date(2026, 10, 9))
+    assert "resumed" not in line and "late" not in line
+    first, second = await run(edited, date(2026, 10, 8), date(2026, 10, 16))
+    assert "resumed" not in first + second
+    first, second = await run(PAPER_BLOCK, date(2026, 11, 26), date(2026, 12, 4))
+    assert "active" in first and "resumed after another rule ran" in first
+    assert "6 of 9 weeks recorded late" in first
+    assert "resumed" not in second and "late" not in second
 
 
 @pytest.mark.asyncio

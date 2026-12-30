@@ -282,7 +282,7 @@ _notification_last_sent: dict[str, float] = {}
 _NOTIFICATION_DEBOUNCE_SECONDS = 120
 
 
-def _should_notify(tier_name: str) -> bool:
+def _alert_due(tier_name: str) -> bool:
     """Return True if enough time has passed since last notification for this tier."""
     now = time.monotonic()
     last = _notification_last_sent.get(tier_name)
@@ -292,7 +292,7 @@ def _should_notify(tier_name: str) -> bool:
     return True
 
 
-def _background_notify(tier_name: str, message: str) -> None:
+def _log_tier_event(tier_name: str, message: str) -> None:
     """Log a tier event (rate limit, error, switch). Never sends to Telegram.
 
     Telegram notifications go to the user's conversation chat and look like
@@ -305,7 +305,7 @@ def _background_notify(tier_name: str, message: str) -> None:
 
 async def _balance_guard_alert(remaining: float) -> None:
     """Tell the operator OpenRouter is out of credit (debounced)."""
-    if not _should_notify("balance-guard"):
+    if not _alert_due("balance-guard"):
         return
     with telegram.alert_source("balance-guard"):
         await telegram.notify(
@@ -478,6 +478,22 @@ def tier_snapshot() -> list[dict[str, str]]:
     return out
 
 
+async def tier_status_text() -> str:
+    """The tiers, the balance and the last tier used, for /tier and Telegram."""
+    await _check_openrouter_balance()  # refresh the cache (rate-limited inside)
+    lines = ["Tier Status\n"]
+    for t in tier_snapshot():
+        lines.append(f"  [{t['status']}] {t['name']} — {t['description']}")
+    lines += [
+        "",
+        f"OpenRouter balance: {describe_balance()} "
+        f"(floor: ${OPENROUTER_BALANCE_FLOOR:.2f})",
+        f"Last used: {_last_tier_used or 'none yet'}",
+        "Paid tier: only when you add !paid at the end of a message",
+    ]
+    return "\n".join(lines)
+
+
 async def _llm_call(
     prompt: str, max_tokens: int = 100, web_search: bool = False
 ) -> str | None:
@@ -505,6 +521,57 @@ async def _llm_call(
         _last_call_failures.update(failures)
 
 
+async def _tier_block(tier: dict) -> str | None:
+    """Why no call to this tier can work now, chat or background: no URL, no
+    key or no credit. None when nothing stands in the way."""
+    provider = tier["provider"]
+    if provider not in PROVIDER_URLS:
+        return f"provider {provider!r} has no URL configured"
+    env_key = CONFIG["providers"][provider]["env_key"]
+    if not os.getenv(env_key, ""):
+        return f"{env_key} not set"
+    if provider == "openrouter":
+        remaining = await _check_openrouter_balance()
+        # A zero or negative balance blocks every OpenRouter model, the free
+        # ones included, with 402 errors: do not wait for them.
+        if remaining is not None and remaining <= 0:
+            return f"out of credit (balance {describe_balance()})"
+    return None
+
+
+async def _paid_hold(tier: dict) -> str | None:
+    """Why the balance floor holds this paid tier, or None. An unknown balance
+    holds it: the floor exists to protect credit we cannot see."""
+    if tier["provider"] != "openrouter":
+        return None
+    remaining = await _check_openrouter_balance()
+    if remaining is not None and remaining > OPENROUTER_BALANCE_FLOOR:
+        return None
+    state = "cannot be confirmed as" if remaining is None else "is not"
+    return (
+        f"OpenRouter balance {describe_balance()} {state} above "
+        f"the ${OPENROUTER_BALANCE_FLOOR:.2f} paid floor"
+    )
+
+
+async def _usable_in_background(tier: dict) -> bool:
+    """Whether a background call may try this tier at all; notes why not.
+
+    The gates that do not depend on the breaker or the time left.
+    """
+    # The paid chat tier is never tried here: it is opt-in per chat
+    # message (!paid / !claude). web_search=True does spend paid
+    # :online credit, behind the floor in _llm_call_search.
+    if tier.get("paid"):
+        _failures()[tier["name"]] = "not tried (paid is opt-in)"
+        return False
+    if block := await _tier_block(tier):
+        logger.info("background LLM: skip %s: %s", tier["name"], block)
+        _failures()[tier["name"]] = block
+        return False
+    return True
+
+
 async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
     """Try the free tiers one at a time, preferred first, under one deadline."""
     # The tier being tried, so the overall deadline can charge it.
@@ -514,43 +581,7 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
         deadline_at = time.monotonic() + LLM_CALL_DEADLINE
         for tier in _preferred_first(CONFIG["tiers"]):
             tier_name = tier["name"]
-            # The paid chat tier is never tried here: it is opt-in per chat
-            # message (!paid / !claude). web_search=True does spend paid
-            # :online credit, behind the floor in _llm_call_search.
-            if tier.get("paid"):
-                _failures()[tier_name] = "not tried (paid is opt-in)"
-                continue
-            provider = tier["provider"]
-            if provider not in PROVIDER_URLS:
-                logger.warning(
-                    "background LLM: skip %s: provider %r has no URL configured",
-                    tier_name,
-                    provider,
-                )
-                continue
-
-            if provider == "openrouter":
-                remaining = await _check_openrouter_balance()
-                # Same rule as the racing path: a zero/negative balance
-                # 402s on every OpenRouter model — go straight to the next
-                # tier instead of burning a doomed provider attempt.
-                if remaining is not None and remaining <= 0:
-                    logger.info(
-                        "background LLM: skip %s: balance %s",
-                        tier_name,
-                        describe_balance(),
-                    )
-                    _failures()[tier_name] = (
-                        f"out of credit (balance {describe_balance()})"
-                    )
-                    continue
-
-            env_key = CONFIG["providers"][provider]["env_key"]
-            if not os.getenv(env_key, ""):
-                logger.info(
-                    "background LLM: skip %s: %s is not set", tier_name, env_key
-                )
-                _failures()[tier_name] = f"{env_key} not set"
+            if not await _usable_in_background(tier):
                 continue
             # If the overall deadline fires first instead, the handler below
             # charges the in-flight tier, so a hang always reaches the breaker.
@@ -564,11 +595,12 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
                 _failures()[tier_name] = _breaker_open_reason(tier_name)
                 continue
             inflight[:] = [tier_name]
-            text = await _background_attempt(
-                tier_name, provider, tier["models"], prompt, max_tokens, budget
+            body = _prompt_body(prompt, max_tokens)
+            resp = await _send_background(
+                tier_name, tier["provider"], tier["models"], body, budget
             )
             inflight.clear()
-            if text:
+            if resp is not None and (text := _reply_text(tier_name, resp)):
                 return text
         return None
 
@@ -588,46 +620,27 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
         return None
 
 
-def _prompt_body(prompt: str, max_tokens: int) -> dict:
-    """Chat body for a single-prompt background call."""
+def _prompt_body(prompt: str, max_tokens: int, **extra: Any) -> dict:
+    """Chat body for a single-prompt background call. ``extra`` are OpenRouter's
+    own fields (``reasoning``, ``plugins``); one that is None is left out."""
     return {
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.7,
+        **{key: value for key, value in extra.items() if value is not None},
     }
 
 
-async def _background_attempt(
-    tier_name: str,
-    provider: str,
-    models: list[str],
-    prompt: str,
-    max_tokens: int,
-    timeout: float,
-    citations: bool = False,
-    reasoning: dict | None = None,
-    plugins: list[dict] | None = None,
-    annotations_out: list[dict] | None = None,
-) -> str | None:
-    """One background provider call: send, parse, log and update the breaker.
+async def _send_background(
+    tier_name: str, provider: str, models: list[str], body: dict, timeout: float
+) -> httpx.Response | None:
+    """One background provider call: its 200, or None after logging why (tier,
+    HTTP status and the first 200 chars of the body).
 
-    `reasoning` is OpenRouter's reasoning control, sent as given when set;
-    `plugins` is sent as OpenRouter's `plugins` list when set.
-
-    With `annotations_out`, each `url_citation` on the reply is appended to
-    it, and the reply is a success when it cited a page, whatever its text:
-    the caller wants the cited pages, not the prose.
-
-    Returns the reply text, or None after logging why (tier, HTTP status and
-    the first 200 chars of the body). Every failure counts against the
-    tier's breaker; a timeout is a failure too.
+    Every failure counts against the tier's breaker; a timeout is one too.
+    What a 200 is worth is for `_reply_text` or `_cited_pages` to say.
     """
     api_key = os.getenv(CONFIG["providers"][provider]["env_key"], "")
-    body = _prompt_body(prompt, max_tokens)
-    if reasoning is not None:
-        body["reasoning"] = reasoning
-    if plugins is not None:
-        body["plugins"] = plugins
     try:
         resp = await asyncio.wait_for(
             _call_provider(provider, models, body, api_key, deadline=timeout),
@@ -646,55 +659,62 @@ async def _background_attempt(
         return None
 
     if resp.status_code != 200:
-        _note_failure(tier_name, provider_errors._classify_failure(resp))
-        if provider_errors._bridge_skip(resp):
-            logger.warning("background LLM: %s: %s", tier_name, resp.text[:200])
-            _release_probe(tier_name)
-            return None
-        if provider_errors._is_rate_limited(resp):
-            _record_rate_limit(tier_name, provider_errors._get_reset_seconds(resp))
-        else:
-            _record_failure(tier_name)
-        logger.warning(
-            "background LLM: %s: HTTP %s: %s",
-            tier_name,
-            resp.status_code,
-            resp.text[:200],
-        )
+        _note_bad_status(tier_name, resp)
         return None
-    finish = ""
+    return resp
+
+
+def _note_bad_status(tier_name: str, resp: httpx.Response) -> None:
+    """Any status but 200: a one-off skip, or a failure on the breaker."""
+    _note_failure(tier_name, provider_errors._classify_failure(resp))
+    if provider_errors._skip_reason(resp):
+        logger.warning("background LLM: %s: %s", tier_name, resp.text[:200])
+        _release_probe(tier_name)
+        return
+    if provider_errors._is_rate_limited(resp):
+        _record_rate_limit(tier_name, provider_errors._get_reset_seconds(resp))
+    else:
+        _record_failure(tier_name)
+    logger.warning(
+        "background LLM: %s: HTTP %s: %s",
+        tier_name,
+        resp.status_code,
+        resp.text[:200],
+    )
+
+
+# What reading a reply of the wrong shape raises.
+_MALFORMED = (ValueError, LookupError, TypeError, AttributeError)
+
+
+def _fail_malformed(tier_name: str, resp: httpx.Response, exc: Exception) -> None:
+    logger.warning(
+        "background LLM: %s: malformed reply (%s): %s",
+        tier_name,
+        type(exc).__name__,
+        resp.text[:200],
+    )
+    _fail(tier_name, "malformed reply")
+
+
+def _reply_text(
+    tier_name: str, resp: httpx.Response, citations: bool = False
+) -> str | None:
+    """The text of a 200, with its source links when ``citations``, or None
+    when it is no usable reply. Either way the breaker is told."""
     try:
         choice = resp.json()["choices"][0]
         msg = choice["message"]
         finish = choice.get("finish_reason") or ""
         text = (msg.get("content") or "").strip()
-        cited_before = len(annotations_out) if annotations_out is not None else 0
-        if annotations_out is not None:
-            annotations_out.extend(
-                a["url_citation"]
-                for a in msg.get("annotations") or []
-                if a.get("type") == "url_citation" and a.get("url_citation")
-            )
         if citations:
             refs = _extract_openrouter_citations(msg.get("annotations") or [])
             if refs:
                 text = f"{text}\n\n{refs}" if text else refs
-    except (ValueError, LookupError, TypeError, AttributeError) as exc:
-        logger.warning(
-            "background LLM: %s: malformed reply (%s): %s",
-            tier_name,
-            type(exc).__name__,
-            resp.text[:200],
-        )
-        _fail(tier_name, "malformed reply")
+    except _MALFORMED as exc:
+        _fail_malformed(tier_name, resp, exc)
         return None
-    if annotations_out is not None and len(annotations_out) == cited_before:
-        logger.warning(
-            "background LLM: %s: reply cited no pages: %s", tier_name, resp.text[:200]
-        )
-        _fail(tier_name, "reply cited no pages")
-        return None
-    if not text and annotations_out is None:
+    if not text:
         logger.warning(
             "background LLM: %s: empty reply: %s", tier_name, resp.text[:200]
         )
@@ -706,6 +726,28 @@ async def _background_attempt(
         return None
     _record_success(tier_name)
     return text
+
+
+def _cited_pages(tier_name: str, resp: httpx.Response) -> list[dict] | None:
+    """Each `url_citation` of a 200, or None when it cited no page; its text
+    does not matter. Either way the breaker is told."""
+    try:
+        pages = [
+            a["url_citation"]
+            for a in resp.json()["choices"][0]["message"].get("annotations") or []
+            if a.get("type") == "url_citation" and a.get("url_citation")
+        ]
+    except _MALFORMED as exc:
+        _fail_malformed(tier_name, resp, exc)
+        return None
+    if not pages:
+        logger.warning(
+            "background LLM: %s: reply cited no pages: %s", tier_name, resp.text[:200]
+        )
+        _fail(tier_name, "reply cited no pages")
+        return None
+    _record_success(tier_name)
+    return pages
 
 
 async def search_allowed() -> bool:
@@ -782,16 +824,11 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
     if budget is None:
         return None
     search_cfg = CONFIG["search"]
-    return await _background_attempt(
-        SEARCH_TIER,
-        search_cfg["provider"],
-        search_cfg["models"],
-        prompt,
-        max_tokens,
-        budget,
-        citations=True,
-        reasoning=search_cfg.get("reasoning"),
+    body = _prompt_body(prompt, max_tokens, reasoning=search_cfg.get("reasoning"))
+    resp = await _send_background(
+        SEARCH_TIER, search_cfg["provider"], search_cfg["models"], body, budget
     )
+    return None if resp is None else _reply_text(SEARCH_TIER, resp, citations=True)
 
 
 # The search engine for site-limited searches. Exa returns no Reddit
@@ -837,14 +874,9 @@ async def _site_search(
     if budget is None:
         return None
     search_cfg = CONFIG["search"]
-    found: list[dict] = []
-    reply = await _background_attempt(
-        tier_name,
-        search_cfg["provider"],
-        search_cfg["models"],
+    body = _prompt_body(
         f"{query}\n\nReply with OK.",
         20,
-        budget,
         reasoning=search_cfg.get("reasoning"),
         plugins=[
             {
@@ -854,13 +886,16 @@ async def _site_search(
                 "include_domains": include_domains,
             }
         ],
-        annotations_out=found,
     )
-    if reply is None:
+    resp = await _send_background(
+        tier_name, search_cfg["provider"], search_cfg["models"], body, budget
+    )
+    pages = None if resp is None else _cited_pages(tier_name, resp)
+    if pages is None:
         return None
     return [
         c
-        for c in found
+        for c in pages
         if c.get("url") and not _is_persona_citation(c["url"], c.get("title", ""))
     ]
 
@@ -915,11 +950,11 @@ def _extract_openrouter_citations(annotations: list[dict]) -> str:
 # ─── Tier Helpers ─────────────────────────────────────────────────
 
 
-async def _notify_tier_change(tier_name: str) -> None:
+def _remember_tier(tier_name: str) -> None:
     """Log a tier switch and remember the tier that served this request."""
     global _last_tier_used
     if _last_tier_used is not None and _last_tier_used != tier_name:
-        _background_notify(
+        _log_tier_event(
             f"tier-change:{_last_tier_used}:{tier_name}",
             f"Tier switch: {_last_tier_used} to {tier_name}",
         )

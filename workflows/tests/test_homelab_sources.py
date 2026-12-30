@@ -3,7 +3,7 @@
 import asyncio
 import json
 import ssl
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -119,6 +119,16 @@ async def test_ha_wrong_shape_is_not_read_as_empty():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body", [[], [{"state": "on"}]])
+async def test_ha_without_a_single_entity_is_an_outage(body):
+    """A Home Assistant that is still starting would read as "0 unavailable"."""
+    with pytest.raises(UpstreamError, match="no entities"):
+        await sources.fetch_ha_states(
+            CFG, transport=transport({"/api/states": (200, body)})
+        )
+
+
+@pytest.mark.asyncio
 async def test_call_ha_service_posts_entity_id():
     seen = []
     t = transport({"/api/services/light/turn_on": (200, [])}, seen)
@@ -174,6 +184,18 @@ async def test_kuma_page_without_groups_is_error():
         }
     )
     with pytest.raises(UpstreamError, match="shape"):
+        await sources.fetch_kuma(CFG, transport=t)
+
+
+@pytest.mark.asyncio
+async def test_kuma_page_without_monitors_is_an_outage():
+    t = transport(
+        {
+            "/api/status-page/home": (200, {"publicGroupList": []}),
+            "/api/status-page/heartbeat/home": (200, BEATS),
+        }
+    )
+    with pytest.raises(UpstreamError, match="no monitors"):
         await sources.fetch_kuma(CFG, transport=t)
 
 
@@ -450,6 +472,29 @@ async def test_census_parts_carry_their_own_when():
     assert census.ports_when == datetime(2026, 1, 1, 8, tzinfo=UTC)
     assert census.router_when == datetime(2026, 1, 1, 9, tzinfo=UTC)
     assert census.kev_when == datetime(2026, 1, 1, 10, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("late_part", "minutes", "flagged"),
+    [
+        ("devices", 600, True),
+        ("rustscan-hex", 600, True),
+        ("devices", 4, False),  # clocks a little apart
+    ],
+)
+async def test_a_census_from_the_future_is_a_part_error(late_part, minutes, flagged):
+    """Dated ahead, a scanner that died would look fresh for that much longer."""
+    ahead = (NOW + timedelta(minutes=minutes)).isoformat()
+    bodies = {"devices": DEVICES, "rustscan-hex": {**SCAN, "when": NOW.isoformat()}}
+    bodies[late_part] = {**bodies[late_part], "when": ahead}
+    t = transport({f"/{name}.json": (200, b) for name, b in bodies.items()})
+    cfg = HomelabConfig.from_block({"census": {"url": "http://192.0.2.7"}})
+    obs = await sources.observe(cfg, NOW, transport=t)
+    assert obs.census is not None
+    assert ("census.clock" in obs.errors) is flagged
+    if flagged:
+        assert "10h ahead" in obs.errors["census.clock"]
 
 
 @pytest.mark.asyncio

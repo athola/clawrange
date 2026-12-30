@@ -1,12 +1,15 @@
 """Small helpers shared by several test modules."""
 
 import asyncio
+import json
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
+import digest
 import heartbeat
 import llm
 import reddit_search
@@ -42,6 +45,76 @@ def ok_reply(text: str = "Here is a proper answer to the question.") -> httpx.Re
     return httpx.Response(
         200, json={"choices": [{"message": {"role": "assistant", "content": text}}]}
     )
+
+
+SUCCESSFUL_RESPONSE = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+}
+
+
+FAKE_ENV = {
+    "OPENROUTER_API_KEY": "test-key",
+    "CLAUDE_BRIDGE_TOKEN": "test-key",
+    "TELEGRAM_BOT_TOKEN": "",
+    "TELEGRAM_CHAT_ID": "",
+    "PROXY_AUTH_TOKEN": "test-token",
+}
+
+
+AUTH_HEADER = {"Authorization": "Bearer test-token"}
+
+
+def mock_response(
+    status_code: int = 200,
+    body: dict | None = None,
+    headers: dict | None = None,
+) -> httpx.Response:
+    content = json.dumps(body or SUCCESSFUL_RESPONSE).encode()
+    return httpx.Response(
+        status_code=status_code, content=content, headers=headers or {}
+    )
+
+
+def reset_state():
+    """Reset all mutable proxy state between tests."""
+    llm._circuit_state.clear()
+    llm._notification_last_sent.clear()
+    digest._digest_state["lines"] = []
+    digest._digest_state["last_flush"] = time.time()
+
+
+# The claude bridge's reply when the subscription hits its usage limit
+# (scripts/claude_bridge.py maps the transcript's rate_limit record to 429).
+SUB_USAGE_LIMIT = {
+    "error": {
+        "message": "claude rate_limit: Claude usage limit reached",
+        "code": "rate_limit",
+    }
+}
+
+
+# The heartbeat as the proxy recognises it, bare and as OpenClaw 2026.11.6
+# automations send it.
+HEARTBEAT_BODY = {
+    "messages": [
+        {
+            "role": "user",
+            "content": (
+                "clawrange heartbeat: run the scheduled checks in the "
+                "monitor scratch. do not infer or repeat old tasks "
+                "from prior chats. if nothing needs attention, reply "
+                "heartbeat_ok."
+            ),
+        }
+    ],
+}
+CRON_TAGGED_HEARTBEAT = (
+    "[cron:ee854ad9-1791-4919-9dfb-897c7e3cb935 heartbeat-max-ops] "
+    "ClawRange heartbeat: run the scheduled checks in the monitor scratch. "
+    "If nothing needs attention, reply NO_REPLY."
+)
 
 
 def beat(*, brain_db) -> None:

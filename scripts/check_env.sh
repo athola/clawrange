@@ -37,6 +37,7 @@ function dollar(s,    c, name, depth, k) {
     return c != "}" || (name in known) || (name in ENVIRON)
   }
   if (c == "$") { skip = 2; change("has $$, which the shell replaces with a number"); return 1 }
+  if (c ~ /[0?#*@-]/) { skip = 2; change("has a $ before 0 ? # * @ or -, which the shell replaces"); return 1 }
   if (c !~ /[A-Za-z_]/) return 1
   match(s, /^.[A-Za-z0-9_]+/)
   skip = RLENGTH

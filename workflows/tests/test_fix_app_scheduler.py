@@ -322,6 +322,10 @@ def test_catch_up_retries_any_delivery_failure():
         ("quiet hours (entered at 23:00 UTC, resume 07:00)", "ok"),
         ("FAILED telegram 1/3 msgs (x)", "delivery_failed"),
         ("ok (3 written; telegram FAILED 0/1 msgs)", "delivery_failed"),
+        ("queued review; FAILED telegram notice (task kept)", "delivery_failed"),
+        ("FAILED telegram alert delivery (ok)", "delivery_failed"),
+        ("queued 'research:tome: why builds FAILED overnight'", "ok"),
+        ("queued 'research:tome: a FAILED telegram bot'", "ok"),
         ("error: boom", "error"),
         ("error (no crm)", "error"),
         ("error (unknown connector x)", "error"),
@@ -421,7 +425,8 @@ class TestRunScheduleNow:
 def test_generators_take_schedule_id(name):
     gen = GENERATORS[name]
     assert "schedule_id" in inspect.signature(gen).parameters
-    src = inspect.getsource(gen)
+    # The whole module: the generators hand their steps to helpers.
+    src = inspect.getsource(inspect.getmodule(gen))
     assert not re.search(r"_record_status\(\s*brain_db,\s*\"", src), (
         f"{name} still records status under a hardcoded id"
     )

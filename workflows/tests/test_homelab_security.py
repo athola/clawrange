@@ -249,7 +249,6 @@ def test_overrides_reach_the_watch(brain_db):
 @pytest.fixture()
 def api(brain_db, monkeypatch, tmp_path):
     monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
-    security_service.reset()
 
     async def fake_observe(cfg, now, **kw):
         return _obs()
@@ -266,8 +265,7 @@ def api(brain_db, monkeypatch, tmp_path):
     # Most tests issue several codes in a row; the send limit has its own test.
     security_service._codes.min_interval = timedelta(0)
     security_service._codes.per_hour = 1000
-    yield TestClient(app)
-    security_service.reset()
+    return TestClient(app)
 
 
 @pytest.fixture()
@@ -523,6 +521,25 @@ def test_code_is_single_use():
         store.redeem(code, NOW)
 
 
+def test_a_used_code_sent_again_is_no_guess_at_another():
+    """A client retrying after a lost reply must not cancel other changes."""
+    store = _store(attempts=3)
+    first, second = store.issue("a", NOW), store.issue("b", NOW)
+    assert store.redeem(first, NOW) == "a"
+    for _ in range(5):
+        with pytest.raises(codes_mod.InvalidCode, match="already used"):
+            store.redeem(first, NOW + timedelta(minutes=1))
+    assert store.redeem(second, NOW) == "b"
+
+
+def test_a_code_that_never_reached_the_owner_counts_as_a_guess():
+    store = _store(attempts=1)
+    lost, _ = store.issue("a", NOW), store.issue("b", NOW)
+    store.discard(lost)
+    with pytest.raises(codes_mod.InvalidCode, match="cancelled"):
+        store.redeem(lost, NOW)
+
+
 def test_oldest_code_is_evicted_past_max_pending():
     store = _store(max_pending=5)
     issued = [store.issue(i, NOW) for i in range(6)]
@@ -593,7 +610,6 @@ def test_propose_is_a_dry_run_by_default():
 async def test_code_stays_off_the_alert_log(brain_db, monkeypatch):
     import telegram
 
-    security_service.reset()
     sent = []
 
     async def fake_send(text):
@@ -615,13 +631,10 @@ async def test_code_stays_off_the_alert_log(brain_db, monkeypatch):
     )
     assert out["code_sent"] is True and len(sent) == 2
     assert len(recorded) == 1  # the code went out unrecorded
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_failed_send_leaves_no_code(brain_db):
-    security_service.reset()
-
     async def down(text):
         return False
 
@@ -633,12 +646,10 @@ async def test_failed_send_leaves_no_code(brain_db):
         notify=down,
     )
     assert out["code_sent"] is False and len(security_service._codes) == 0
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_confirm_holds_the_watch_lock(brain_db, monkeypatch):
-    security_service.reset()
     sent = []
 
     async def sink(text):
@@ -663,12 +674,10 @@ async def test_confirm_holds_the_watch_lock(brain_db, monkeypatch):
     monkeypatch.setattr(security, "plan_change", spy)
     await security_service.confirm(brain_db, cfg, _code(sent[0]))
     assert held == [True]
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_history_keeps_the_last_ten(brain_db):
-    security_service.reset()
     security_service._codes.min_interval = timedelta(0)
     security_service._codes.per_hour = 1000
     sent = []
@@ -688,7 +697,6 @@ async def test_history_keeps_the_last_ten(brain_db):
         )
         await security_service.confirm(brain_db, cfg, _code(sent[-1]))
     assert len(security_service.load_history(brain_db)) == security.HISTORY_CAP
-    security_service.reset()
 
 
 def test_accept_ports_clears_the_alerted_mark(
@@ -723,8 +731,9 @@ def test_route_refuses_a_json_true_value(api):
     assert r.status_code == 422
 
 
-def test_route_throttles_codes(api, telegram_sink):
-    security_service.reset()  # the real send limit
+def test_route_throttles_codes(api, telegram_sink, monkeypatch):
+    # the real send limit, which the api fixture lifts
+    monkeypatch.setattr(security_service, "_codes", security_service._new_codes())
     body = {"kind": "threshold", "name": "battery_low", "value": 30, "dry_run": False}
     assert (
         api.post("/homelab/settings/propose", headers=AUTH, json=body).status_code
@@ -978,6 +987,34 @@ def test_plan_opens_with_safe_mode_and_names_the_vpn_path():
         assert "Safe Mode" in step["caution"] or step["id"] == "update-routeros"
 
 
+def test_every_step_in_safe_mode_says_how_to_keep_the_change():
+    """RouterOS undoes everything when a session ends inside Safe Mode."""
+    obs = _obs(census=replace(_obs().census, mgmt_ports=(22, 23, 53)))
+    summary = security.security_summary(obs, _state(), WatchConfig())
+    plan = security.hardening_plan(summary)
+    assert "Ctrl+X again" in plan["how"] and "100 changes" in plan["how"]
+    steps = {s["id"]: s for s in plan["steps"]}
+    assert len(steps) == 5
+    update = steps.pop("update-routeros")
+    assert "finish" not in update
+    # It reboots, which would undo every step still inside Safe Mode.
+    assert update["caution"].startswith("Release Safe Mode before this step")
+    for step in steps.values():
+        assert "Turn on Safe Mode first" in step["caution"]
+        finish = step["finish"]
+        assert finish.index("second session") < finish.index("Ctrl+X again")
+        assert "undoes" in finish
+
+
+def test_a_census_dated_ahead_asks_for_the_scanner_clock():
+    obs = _obs()
+    late = replace(obs, errors={**obs.errors, "census.clock": "dated 10h ahead"})
+    out = security.security_summary(late, _state(), WatchConfig())
+    (found,) = [f for f in out["findings"] if f["key"] == "census:part:clock"]
+    assert found["level"] == "warn" and "clock" in found["text"]
+    assert "could not be read" not in found["text"]
+
+
 def test_update_rollback_is_a_command():
     summary = security.security_summary(_obs(), _state(), WatchConfig())
     step = next(
@@ -1105,7 +1142,6 @@ async def test_report_uses_the_override(brain_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_status_then_plan_reuse_one_observation(monkeypatch, brain_db):
-    security_service.reset()
     calls = []
 
     async def observe(c, now, **kw):
@@ -1124,7 +1160,6 @@ async def test_status_then_plan_reuse_one_observation(monkeypatch, brain_db):
         brain_db, cfg, new_days=7, now=NOW + security_service.OBS_REUSE
     )
     assert len(calls) == 2
-    security_service.reset()
 
 
 def test_summary_text_for_claude_is_not_markdown_escaped():
@@ -1163,7 +1198,6 @@ async def _real_proposal(brain_db, cfg, at=NOW):
 
 @pytest.mark.asyncio
 async def test_cancelled_settings_change_is_announced(brain_db):
-    security_service.reset()
     brain_db.homelab_put("watch", _state().to_dict())
     cfg = HomelabConfig.from_block(BLOCK)
     code = await _real_proposal(brain_db, cfg)
@@ -1182,12 +1216,10 @@ async def test_cancelled_settings_change_is_announced(brain_db):
     with pytest.raises(security_service.InvalidCode):
         await security_service.confirm(brain_db, cfg, code, now=NOW, notify=notes)
     assert security_service.load_settings(brain_db)["thresholds"] == {}
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_failed_settings_cancellation_notice_is_logged(brain_db, caplog):
-    security_service.reset()
     brain_db.homelab_put("watch", _state().to_dict())
     cfg = HomelabConfig.from_block(BLOCK)
     await _real_proposal(brain_db, cfg)
@@ -1198,7 +1230,6 @@ async def test_failed_settings_cancellation_notice_is_logged(brain_db, caplog):
                     brain_db, cfg, f"99999{i}", now=NOW, notify=_Notes(ok=False)
                 )
     assert "cancellation notice" in caplog.text
-    security_service.reset()
 
 
 def test_the_cancellation_notice_is_logged_as_homelab(api, telegram_sink, monkeypatch):
@@ -1230,7 +1261,6 @@ def test_the_cancellation_notice_is_logged_as_homelab(api, telegram_sink, monkey
 async def test_the_notice_counts_every_cancelled_change(brain_db):
     """A wrong code counts against every pending change, so three can cancel
     several at once; the notice used to say one."""
-    security_service.reset()
     brain_db.homelab_put("watch", _state().to_dict())
     cfg = HomelabConfig.from_block(BLOCK)
     codes = [
@@ -1246,7 +1276,6 @@ async def test_the_notice_counts_every_cancelled_change(brain_db):
             )
     [notice] = notes.sent
     assert "2 pending monitoring changes" in notice and "were cancelled" in notice
-    security_service.reset()
 
 
 @pytest.mark.parametrize(
@@ -1299,7 +1328,6 @@ def test_a_partly_read_port_scan_is_not_called_a_closed_port():
 @pytest.mark.asyncio
 async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
     """Unescaped, Telegram reads the underscores as italics and drops them."""
-    security_service.reset()
     sent = []
 
     async def sink(text):
@@ -1314,6 +1342,7 @@ async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
     )
     escaped = entity.replace("_", "\\_")
     assert f"Ignore {escaped}:" in sent[0]
+    assert sent[0].startswith("\\[homelab] ")
     # The API reply is not Markdown.
     assert f"Ignore {entity}:" in out["plan"]["summary"]
     code = re.search(r"\b\d{6}\b", sent[0]).group()
@@ -1326,4 +1355,3 @@ async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
     )
     assert f"Roll back: Ignore {escaped}:" in sent[1]
     assert f"Roll back: Ignore {entity}:" in out["plan"]["summary"]
-    security_service.reset()
