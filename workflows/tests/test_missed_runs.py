@@ -272,12 +272,13 @@ async def test_sleeping_through_the_boot_catch_up_still_runs_it_once(rig):
 
 
 @pytest.mark.asyncio
-async def test_a_missed_maintenance_job_touches_no_schedule(rig):
+async def test_a_missed_maintenance_job_touches_no_schedule(rig, caplog):
     rig.add("rep")
     rig.start()
     try:
-        rig.fire_late("maintenance_alert_catch_up", minutes=10)
+        rig.fire_late("maintenance_embed_backfill", minutes=9)
         await rig.settle()
+        assert "was missed by" in caplog.text
         assert (rig.ran, rig.status("rep")) == ([], "ok")
     finally:
         rig.scheduler.shutdown(wait=False)
