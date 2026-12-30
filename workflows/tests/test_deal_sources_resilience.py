@@ -28,6 +28,16 @@ async def test_reddit_rss_one_sub_raising_keeps_the_others(monkeypatch):
     assert "error" in status.detail
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", ["<html>blocked</html>", "<html><br>blocked"])
+async def test_reddit_block_pages_are_not_a_healthy_source(page):
+    async with mock_client(lambda req: httpx.Response(200, text=page)) as client:
+        listings, status = await deal_sources.fetch_reddit(client, ["a", "b"], pace=0)
+    assert listings == []
+    assert not status.ok
+    assert "0/2 requests ok" in status.detail
+
+
 def _item(ship="5.00"):
     return {
         "itemId": "1",

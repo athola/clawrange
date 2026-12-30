@@ -125,6 +125,55 @@ async def test_reddit_outage_is_visible_in_status(monkeypatch, brain_db):
 
 
 @pytest.mark.asyncio
+async def test_a_search_that_crashes_before_any_request_is_an_outage(
+    monkeypatch, brain_db
+):
+    async def crash(*a, **kw):
+        raise TypeError("bad argument")
+
+    monkeypatch.setattr("reddit_search.search_subreddits", crash)
+    await pulse.hot_pulse_generator(brain_db)
+    status = brain_db.get_schedule("hot_pulse")["last_status"]
+    assert status.startswith("reddit outage")
+    assert "1/1 searches failed: TypeError" in status
+
+
+@pytest.mark.asyncio
+async def test_the_default_window_covers_a_two_hour_schedule(monkeypatch, brain_db):
+    windows: list[str] = []
+
+    async def fake_search(*a, **kw):
+        windows.append(kw["since"])
+        return []
+
+    monkeypatch.setattr("reddit_search.search_subreddits", fake_search)
+    await pulse.hot_pulse_generator(brain_db)
+    assert reddit_search._parse_since_hours(windows[0]) > 2
+
+
+@pytest.mark.asyncio
+async def test_names_with_underscores_are_escaped(monkeypatch, brain_db):
+    brain_db.upsert_project(
+        "p1",
+        "o",
+        "my_tool",
+        topics=[],
+        subreddits=["AI_Agents"],
+        search_terms=["snake_case"],
+    )
+    post = _post(1, "about snake_case")
+    post.subreddit = "AI_Agents"
+    sent: list[str] = []
+    _wire(monkeypatch, [post], sent)
+    await pulse.hot_pulse_generator(brain_db)
+    msg = "\n".join(sent)
+    assert "(o/my\\_tool)" in msg
+    assert "r/AI\\_Agents" in msg
+    assert 'Category: "snake\\_case"' in msg
+    assert 'matched "snake\\_case"' in msg
+
+
+@pytest.mark.asyncio
 async def test_a_delivery_starts_the_throttle(monkeypatch, brain_db):
     sent: list[str] = []
     _wire(monkeypatch, [_post(1)], sent)
@@ -142,15 +191,23 @@ def test_quiet_hours_follow_the_configured_window_and_zone(
     monkeypatch.setattr(pulse, "_is_quiet_hours", REAL_IS_QUIET_HOURS)
     zone = "Asia/Tokyo" if override else "America/Chicago"
     monkeypatch.setattr("tenant_profile.operator_timezone", lambda *a, **k: zone)
+    settings = pulse._PulseSettings(
+        window="3h",
+        min_relevance=1.0,
+        min_delivery_interval_minutes=15,
+        quiet_hours_start=0,
+        quiet_hours_end=5,
+        quiet_hours_tz=override,
+        web_max_age_days=10,
+        web_max_results=10,
+        web_min_interval_minutes=60,
+    )
     gated = [
         pulse._pulse_gated(
             brain_db,
             datetime(2026, 1, 15, hour, 30, tzinfo=UTC),
             "hot_pulse",
-            15,
-            0,
-            5,
-            override,
+            settings,
         )
         for hour in (4, 7, 10, 11)
     ]

@@ -5,7 +5,8 @@ preferred tier (the claude-sub subscription) alone first, unless its
 breaker is open; when it does not answer, the remaining free tiers race
 and the first good reply wins (streaming or not). A paid tier is used only
 when the message asks for it (!paid / !claude) and the OpenRouter balance
-is above the floor. Tier events are logged, not sent to Telegram.
+is above the floor. Tier events are logged; only the balance
+guard also tells Telegram.
 
 The top layer: routes, history filtering, command dispatch and the chat
 race. Tiers, their state and background calls live in `llm`. Only `app` may

@@ -604,6 +604,9 @@ class TestMorningDigestGenerator:
         from generators.morning import morning_digest_generator
 
         self._seed_one_project(brain_db=brain_db)
+        brain_db.upsert_schedule(
+            "morning_digest", "Morning digest", "morning_digest", "0 8 * * *"
+        )
         monkeypatch.setattr(
             "reddit_search.search_subreddits", AsyncMock(return_value=[])
         )
@@ -617,9 +620,8 @@ class TestMorningDigestGenerator:
         msg = "\n".join(c.args[0] for c in notify_mock.await_args_list)
         assert "Daily outreach rundown" in msg
         assert "No fresh evidence" in msg
-        status = brain_db.get_schedule("morning_digest")
-        if status is not None:
-            assert status["last_status"].startswith("delivered")
+        status = brain_db.get_schedule("morning_digest")["last_status"]
+        assert status.startswith("delivered")
 
     @pytest.mark.asyncio
     async def test_morning_digest_records_failed_delivery(self, monkeypatch, brain_db):
@@ -1200,7 +1202,7 @@ class TestMorningDigestGenerator:
         notify_mock.assert_awaited_once()
         msg = notify_mock.await_args.args[0]
         assert "Newly promoted" in msg
-        assert "AI_Agents" in msg or "ai_agents" in msg
+        assert "ai\\_agents" in msg.lower()
         # Project's subreddits list now includes AI_Agents
         proj = brain_db.get_project("clawrange")
         assert proj is not None
@@ -1322,7 +1324,7 @@ class TestHotPulseGenerator:
 
         assert search_mock.await_count >= 1
         for call in search_mock.await_args_list:
-            assert call.kwargs.get("since") == "15m"
+            assert call.kwargs.get("since") == "3h"
 
     @pytest.mark.asyncio
     async def test_hot_pulse_window_is_overridable(self, monkeypatch, brain_db):

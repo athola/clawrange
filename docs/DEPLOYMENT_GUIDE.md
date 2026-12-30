@@ -104,7 +104,7 @@ the unit; logs are in `journalctl --user -u clawrange-claude-bridge`.
 ### 1.3 Start services in production mode
 
 ```bash
-# Production mode binds to 127.0.0.1 and Tailscale IP only
+# Production mode binds to 127.0.0.1, DOCKER_HOST_IP and the Tailscale IP only
 make start-prod
 
 # Verify ports are bound correctly

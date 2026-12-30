@@ -18,6 +18,11 @@ OLD_TABLES = """
         PRIMARY KEY(source, listing_id)
     );
     INSERT INTO deal_observations VALUES ('ebay', '1', 'nas', 99.5, '2026-10-01');
+    CREATE TABLE scan_cache (
+        kind TEXT NOT NULL, external_id TEXT NOT NULL, project_slug TEXT,
+        seen_at TEXT NOT NULL, PRIMARY KEY(kind, external_id, project_slug)
+    );
+    INSERT INTO scan_cache VALUES ('deal', 'ebay:1', NULL, '2026-12-20');
     CREATE TABLE subreddit_stats (
         subreddit TEXT NOT NULL, project_slug TEXT NOT NULL,
         hits INTEGER NOT NULL DEFAULT 0, impressions INTEGER NOT NULL DEFAULT 0,
@@ -68,6 +73,10 @@ def test_an_old_database_opens_with_its_rows_and_works(old_path):
                 "title": "",
             }
         ]
+        assert db.is_seen("deal", "ebay:1")
+        assert db.seen_price("deal", "ebay:1") is None
+        db.mark_seen("deal", "ebay:1", price=50.0)
+        assert db.seen_price("deal", "ebay:1") == 50.0
         db.record_deal_observation("ebay", "2", "nas", 50, "A NAS")
         assert {r["title"] for r in db.deal_observations()} == {"", "A NAS"}
         stats = {r["subreddit"]: r for r in db.list_subreddit_stats("p")}

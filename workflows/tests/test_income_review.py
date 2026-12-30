@@ -6,6 +6,8 @@ income_review_generator enqueues a [DRAFT] review task for human
 approval — it never trades or calls exchanges — and pings Telegram.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from generators import GENERATORS, money
@@ -58,6 +60,22 @@ async def test_task_survives_telegram_failure(monkeypatch, brain_db):
     monkeypatch.setattr("telegram.notify", failing_notify)
     await money.income_review_generator(brain_db)
     assert len(pending_descs(brain_db=brain_db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_review_reads_the_profile_once(monkeypatch, brain_db):
+    """An edit between two reads would mix two versions in one review."""
+    loads = []
+
+    def load(name=None):
+        loads.append(name)
+        return Profile(name="t", raw={"income_review": {"checklist": "Mine."}})
+
+    monkeypatch.setattr("tenant_profile.load_profile", load)
+    monkeypatch.setattr("telegram.notify", AsyncMock(return_value=True))
+    await money.income_review_generator(brain_db, profile_name="t")
+    assert loads == ["t"]
+    assert "Mine." in pending_descs(brain_db=brain_db)[0]
 
 
 # ─── ledger gating (TR-022) ─────────────────────────────────────────

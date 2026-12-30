@@ -353,6 +353,18 @@ def test_homelab_deals_bad_target_raises(tmp_path):
         load()
 
 
+def test_homelab_deals_quoted_memory_size_raises(tmp_path):
+    load = _deals_profile(
+        tmp_path,
+        """
+        targets:
+          - {name: RTX 3090, query: rtx 3090, max_price_great: 700, min_vram_gb: "24"}
+        """,
+    )
+    with pytest.raises(ProfileError, match="memory"):
+        load()
+
+
 def test_marketing_profile_ships_homelab_deals():
     p = load_profile("marketing", profiles_dir=_real_profiles_dir())
     block = p.raw["homelab_deals"]

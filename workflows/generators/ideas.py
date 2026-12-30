@@ -187,7 +187,7 @@ async def comment_draft_generator(
       the draft (e.g. mention a plugin-marketplace project when the
       post is about plugin discovery).
 
-    Emits a single task tagged 'comment_draft' for human review.
+    Queues one task whose text starts with `[DRAFT]`, for human review.
     """
     if not post_url or not post_url.strip():
         logger.info("comment_draft: missing post_url, skipping")

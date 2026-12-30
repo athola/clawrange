@@ -1,7 +1,8 @@
 """Brain API router — thin wrapper over brain_db operations.
 
-Contract-first: all logic lives in brain_db.py. This module
-only handles HTTP serialization, validation, and routing.
+Contract-first: storage and ranking live in brain_db.py. This module
+handles HTTP serialization, validation and routing; its search route also
+embeds the query and falls back to keywords when it cannot.
 
 IMPORTANT: Routes with sub-paths (timeline, links, tags, versions)
 MUST be defined before the catch-all {slug:path} routes, otherwise

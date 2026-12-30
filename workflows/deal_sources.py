@@ -1,8 +1,10 @@
 """Homelab deal sources: turn feeds and APIs into `deals.Listing`s.
 
-Verified 2026-09-26: Slickdeals search RSS, the ServeTheHome "Great Deals"
-RSS and Reddit's www.reddit.com `/new/.rss` Atom feeds answer without
-auth (Reddit rate-limits hard, so each subreddit gets one retry on 429).
+Verified 2026-09-26: Slickdeals search RSS and the ServeTheHome "Great
+Deals" RSS answer without auth. Reddit is read only with approved API
+credentials, or through its Atom feeds when REDDIT_PUBLIC_FALLBACK=1 opts
+in (it refuses most keyless requests, see TR-028); without either nothing
+is requested.
 The eBay Browse API needs free developer keys (EBAY_CLIENT_ID/SECRET);
 without them the source reports itself as not configured.
 
@@ -25,7 +27,7 @@ from urllib.parse import quote_plus
 import httpx
 
 import reddit_search
-from deals import AMOUNT, Listing, WatchTarget, parse_price
+from deals import Listing, WatchTarget, parse_price, prices_in
 from errors import describe
 from reddit_search import SearchHealth
 from rundown import SourceStatus, reddit_status
@@ -54,7 +56,6 @@ _NS = {
     "content": "http://purl.org/rss/1.0/modules/content/",
 }
 _TAG_RE = re.compile(r"<[^>]+>")
-_ALL_PRICES_RE = re.compile(rf"\$\s?{AMOUNT}")
 
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -76,15 +77,7 @@ def _price_from(title: str, body: str) -> float | None:
     Sale posts often list several items with prices in the body, and the
     first amount may belong to a different item than the one we matched.
     """
-    # A title naming several prices ("M2 Max $1299, M2 Ultra $2499") is a
-    # roundup post; its first amount may be another model, so it is a lead.
-    if len({m.group(0).replace(" ", "") for m in _ALL_PRICES_RE.finditer(title)}) > 1:
-        return None
-    price = parse_price(title)
-    if price is not None:
-        return price
-    amounts = {m.group(0).replace(" ", "") for m in _ALL_PRICES_RE.finditer(body)}
-    return parse_price(body) if len(amounts) == 1 else None
+    return parse_price(title if prices_in(title) else body)
 
 
 def parse_feed(xml_text: str, source: str) -> list[Listing]:
@@ -96,7 +89,13 @@ def parse_feed(xml_text: str, source: str) -> list[Listing]:
     """
     if re.search(r"<!(DOCTYPE|ENTITY)", xml_text, re.IGNORECASE):
         raise ValueError("feed declares a DTD; refusing to parse")
-    root = ET.fromstring(xml_text)  # noqa: S314 - DTDs rejected above
+    try:
+        root = ET.fromstring(xml_text)  # noqa: S314 - DTDs rejected above
+    except ET.ParseError as exc:
+        raise ValueError(f"feed unparseable: {exc}") from exc
+    if root.tag not in ("rss", f"{{{_NS['atom']}}}feed"):
+        # A block page can be well-formed; it must not read as an empty feed.
+        raise ValueError("page is not a feed")
     out: list[Listing] = []
     for item in root.iter("item"):
         title = (item.findtext("title") or "").strip()
@@ -221,7 +220,8 @@ async def fetch_reddit(
     pace: float = 6.0,
     _sleep: Sleep | None = None,
 ) -> tuple[list[Listing], SourceStatus]:
-    """Newest posts from sale subreddits: OAuth when configured, else Atom.
+    """Newest posts from sale subreddits: through OAuth when configured,
+    through Atom feeds with REDDIT_PUBLIC_FALLBACK=1, else none (retired).
 
     Returns its own status because Reddit health (403/429 counts and the
     OAuth fix) is richer than "worked / raised".
@@ -245,11 +245,18 @@ async def fetch_reddit(
             resp = await reddit_search.get_retrying_429(
                 client, url, {"User-Agent": USER_AGENT}, health, sleep, pace * 2
             )
-            if resp.status_code == 200:
-                out.extend(parse_feed(resp.text, f"r/{sub}"))
         except Exception as exc:
             logger.warning("deals: reddit r/%s feed failed: %r", sub, exc)
             health.record("error")
+            continue
+        if resp.status_code != 200:
+            continue
+        try:
+            out.extend(parse_feed(resp.text, f"r/{sub}"))
+            health.record(200)
+        except ValueError as exc:
+            logger.warning("deals: reddit r/%s: %s", sub, exc)
+            health.record_block_page()
     return out, reddit_status(health)
 
 

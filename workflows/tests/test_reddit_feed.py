@@ -203,7 +203,11 @@ class TestFeedRetry:
         assert resp.status_code == final
         assert slept == slept_expected
         assert seen == ["ua"] * len(statuses)
-        assert health.requests == len(statuses)
+        # A 200 is recorded by the caller, after it has read the body.
+        assert dict(health.failures) == (
+            {"429": statuses.count(429)} if 429 in statuses else {}
+        )
+        assert health.ok == 0
 
 
 class TestFallbackIsOptIn:

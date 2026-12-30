@@ -545,7 +545,7 @@ def init_scheduler(brain_db) -> AsyncIOScheduler | None:
         _STATE["status"] = "failed"
         return None
     _STATE["status"] = "degraded" if _STATE["errors"] else "running"
-    logger.info("Scheduler started with %d active jobs", len(schedules))
+    logger.info("Scheduler started, %d schedules (paused included)", len(schedules))
     return scheduler
 
 

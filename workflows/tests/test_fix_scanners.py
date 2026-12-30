@@ -1,11 +1,14 @@
 """Regression tests for the PR #11 review fixes in scanners and generators."""
 
+import asyncio
 import sys
 import time
+from functools import partial
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import AsyncMock
 
+import githubkit
 import httpx
 import pytest
 
@@ -384,6 +387,59 @@ class TestGitHubSearchRaises:
         assert await github_search.search_issues("x") == []
 
 
+@pytest.mark.asyncio
+class TestGitHubClientLimits:
+    """The real client against a local server."""
+
+    async def _search(self, monkeypatch, answer: bytes | None, token: str) -> int:
+        """Search a server that sends `answer` (None: stays silent). Returns
+        how many requests it got; the search must fail within 5 seconds."""
+        requests = 0
+        done = asyncio.Event()
+
+        async def handle(reader, writer):
+            nonlocal requests
+            await reader.readuntil(b"\r\n\r\n")
+            requests += 1
+            if answer is None:
+                await done.wait()
+            else:
+                writer.write(answer)
+                await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(
+            githubkit,
+            "GitHub",
+            partial(githubkit.GitHub, base_url=f"http://127.0.0.1:{port}/"),
+        )
+        monkeypatch.setattr(github_search, "GITHUB_PAT", token)
+        try:
+            with pytest.raises(UpstreamError):
+                await asyncio.wait_for(github_search.search_issues("mcp"), 5)
+        finally:
+            done.set()
+            server.close()
+        return requests
+
+    @pytest.mark.parametrize("token", ["", "test-token"])
+    async def test_a_silent_connection_is_given_up(self, monkeypatch, token):
+        monkeypatch.setattr(github_search, "HTTP_TIMEOUT_S", 0.2, raising=False)
+        assert await self._search(monkeypatch, None, token) == 1
+
+    @pytest.mark.parametrize("token", ["", "test-token"])
+    async def test_a_rate_limit_fails_at_once(self, monkeypatch, token):
+        """GitHub may ask for an hour's wait, and the digest cannot wait."""
+        answer = (
+            b"HTTP/1.1 403 Forbidden\r\nretry-after: 3600\r\n"
+            b"x-ratelimit-remaining: 0\r\ncontent-type: application/json\r\n"
+            b"content-length: 2\r\nconnection: close\r\n\r\n{}"
+        )
+        assert await self._search(monkeypatch, answer, token) == 1
+
+
 def _oauth_env(monkeypatch):
     for var in (
         "REDDIT_CLIENT_ID",
@@ -527,6 +583,18 @@ class TestRedditSearchRaises:
         out = await reddit_search.search_subreddits("x", ["a", "b"], health=health)
         assert [p.id for p in out] == ["b1"]
         assert health.ok == 1
+
+    @pytest.mark.asyncio
+    async def test_a_search_of_all_reddit_uses_the_credentials(self, monkeypatch):
+        def refuse(req):  # the keyless endpoint must not be called
+            raise AssertionError(req.url)
+
+        patch_reddit_transport(monkeypatch, refuse)  # drops the credentials
+        _fake_asyncpraw(monkeypatch)
+        health = SearchHealth()
+        out = await reddit_search.search_all("x", health=health)
+        assert [p.id for p in out] == ["all1"]
+        assert (health.mode, health.ok, health.requests) == ("oauth", 1, 1)
 
     @pytest.mark.asyncio
     async def test_oauth_close_failure_keeps_results(self, monkeypatch):
