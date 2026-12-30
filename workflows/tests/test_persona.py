@@ -79,8 +79,9 @@ def test_render_structured_is_generic():
 
 
 def test_template_and_source_are_generic():
-    tmpl = pathlib.Path(__file__).resolve().parents[2] / "openclaw" / "soul.template.md"
-    src = pathlib.Path(__file__).resolve().parents[1] / "persona.py"
+    root = pathlib.Path(__file__).resolve().parents[1]
+    tmpl = root / "persona_templates" / "soul.template.md"
+    src = root / "persona.py"
     for f in (tmpl, src):
         low = f.read_text().lower()
         for banned in ("john-117", "eridanus", "webai", "alex"):
@@ -181,3 +182,36 @@ def test_render_all_leaves_no_temp_files(tmp_path):
     p = Profile("x", {"profile": "x", "assistant": {"name": "Max"}})
     render_all(p, {"soul": str(tmp_path / "soul.md")}, [])
     assert sorted(f.name for f in tmp_path.iterdir()) == ["soul.md"]
+
+
+def test_every_persona_renders_with_only_the_workflows_folder(tmp_path):
+    """GIVEN the container's view (workflows/ as /app, no openclaw/ beside it)
+    WHEN persona, identity and ops files render THEN none is missing its
+    template: /persona/render and learning approvals failed with a 500."""
+    import shutil
+    import subprocess
+    import sys
+
+    workflows = pathlib.Path(__file__).resolve().parents[1]
+    app = tmp_path / "app"
+    ignore = shutil.ignore_patterns("tests", "__pycache__", ".*")
+    shutil.copytree(workflows, app, ignore=ignore)
+    code = (
+        "from persona import render_all\n"
+        "from tenant_profile import Profile\n"
+        "ops = {'agent': 'x-ops', 'name': 'Ops'}\n"
+        "a = {'name': 'X', 'identity': {'name': 'X'}, 'ops': ops}\n"
+        "t = {'soul': 'o/soul.md', 'identity': 'o/identity.md',"
+        " 'ops_soul': 'o/ops.md'}\n"
+        "p = Profile(name='t', raw={'profile': 't', 'assistant': a})\n"
+        "out = render_all(p, t, [])\n"
+        "assert len(out) == 3 and all(out.values()), out\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=app,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr[-800:]

@@ -38,7 +38,7 @@ REQUIRED_FILES = (
     ".env.example",
     ".gitignore",
     "Makefile",
-    "openclaw/soul.template.md",
+    "workflows/persona_templates/soul.template.md",
     "openclaw/config/openclaw.json",
     "deerflow/config.yaml",
     "workflows/app.py",
@@ -249,12 +249,14 @@ def check_soul_template() -> TestResult:
     fields. Validate the template form, not a rendered persona.
     """
     result = TestResult("Soul Template")
-    path = os.path.join(PROJECT_ROOT, "openclaw", "soul.template.md")
+    path = os.path.join(
+        PROJECT_ROOT, "workflows", "persona_templates", "soul.template.md"
+    )
     try:
         with open(path) as f:
             content = f.read()
     except FileNotFoundError:
-        result.fail_("openclaw/soul.template.md not found")
+        result.fail_("workflows/persona_templates/soul.template.md not found")
         return result
     if "{{name}}" not in content:
         result.fail_("soul.template.md missing {{name}} placeholder")

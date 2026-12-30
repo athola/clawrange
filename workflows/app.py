@@ -316,7 +316,8 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
     """Always 200 while the process serves requests: the container
     entrypoint restarts the service after repeated non-200s, which would
     not fix a bad profile or a broken table. ``status`` says ``degraded``
-    when the database, scheduler, profile or vector search is broken.
+    when the database, scheduler, profile or vector search is broken, or a
+    maintenance job's last run crashed.
 
     The route is public, so anonymous callers get the problem names but no
     error text (it can carry paths and config values); the logs and an

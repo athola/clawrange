@@ -101,19 +101,18 @@ class Offline(NamedTuple):
 
 
 def track_offline(
-    was: Offline | None, online: bool, now: datetime, threshold: int, quiet: bool
+    was: Offline | None, online: bool, now: datetime, threshold: int
 ) -> tuple[Offline | None, Offline | None]:
-    """The stretch to remember, and one that is over and worth announcing.
+    """The stretch still open, and one that just ended and is worth announcing.
 
     One shorter than ``threshold`` checks is forgotten, like a source that
-    fails once. Quiet mode keeps a finished one until it ends.
+    fails once.
     """
     if not online:
         return Offline(was.since if was else now, (was.checks if was else 0) + 1), None
     if was is None or was.checks < threshold:
         return None, None
-    done = was._replace(ended=was.ended or now)
-    return (done, None) if quiet else (None, done)
+    return None, was._replace(ended=now)
 
 
 # In ``muted``: every Home Assistant entity and Kuma monitor (quiet mode).
@@ -235,7 +234,8 @@ def _joint(
         return frozenset()
     for source in group:
         st.failures[source] = st.failures.get(source, 0) + 1
-    count = max(st.failures[s] for s in group)
+    # The shorter streak: one blip of the second source proves nothing.
+    count = min(st.failures[s] for s in group)
     if count >= cfg.source_down_after:
         st.down_alerted.extend(group)
         alerts.append(

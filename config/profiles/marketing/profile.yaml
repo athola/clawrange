@@ -18,6 +18,12 @@ assistant:
   # real name in .env so this shipped profile stays identity-free.
   owner:
     name: ${OPERATOR_NAME}
+  identity:
+    name: "John-117"
+    creature: "Spartan-II, executive assistant and chief of staff"
+    vibe: "Military-precise but loyal. Proactive, concise, no-nonsense."
+    emoji: "👩🏿‍🚀"
+    avatar: ""
   # The verbatim persona is a fictional character, so web-search prompts drop
   # its backstory sections and lore citations would otherwise flood results.
   search_hygiene:

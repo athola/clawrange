@@ -1771,20 +1771,18 @@ class BrainDB:
         ]
 
     def missed_alerts(
-        self, since: datetime, before: datetime, exclude: tuple[str, ...] = ()
+        self, since: datetime, exclude: tuple[str, ...] = ()
     ) -> list[dict[str, Any]]:
-        """Undelivered alerts last tried between the two times, oldest first,
+        """Undelivered alerts last tried at or after ``since``, oldest first,
         leaving out the ``exclude`` sources."""
         marks = ",".join("?" * len(exclude))
         rows = self._conn.execute(
-            "SELECT id, created_at, source, text FROM alerts WHERE delivered=0 "
-            f"AND updated_at >= ? AND updated_at <= ? AND source NOT IN ({marks}) "
+            "SELECT id, created_at, updated_at, source, text FROM alerts "
+            f"WHERE delivered=0 AND updated_at >= ? AND source NOT IN ({marks}) "
             "ORDER BY created_at, id",
-            (since.isoformat(), before.isoformat(), *exclude),
+            (since.isoformat(), *exclude),
         ).fetchall()
-        return [
-            {"id": r[0], "created_at": r[1], "source": r[2], "text": r[3]} for r in rows
-        ]
+        return [dict(r) for r in rows]
 
     def mark_caught_up(self, ids: list[int]) -> None:
         """These alerts reached the owner another way: count them delivered.
@@ -1800,7 +1798,8 @@ class BrainDB:
     def settle_superseded_alerts(self, sources: tuple[str, ...]) -> int:
         """Settle failed rows of senders that retry with a changed text.
 
-        Their next message that got through carried the news, as its own row."""
+        Their next message that got through carried the news, as its own row.
+        Commits at once, whether or not a summary is sent afterwards."""
         marks = ",".join("?" * len(sources))
         cursor = self._conn.execute(
             f"""UPDATE alerts SET delivered=1, caught_up_at=?

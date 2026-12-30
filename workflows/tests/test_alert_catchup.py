@@ -4,11 +4,14 @@ one message once it is reachable again."""
 import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 import alert_catchup
 import telegram
+import watchdog
 from brain_db import BrainDB
 
 NOW = datetime(2026, 1, 4, 18, 0, tzinfo=UTC)
@@ -18,17 +21,16 @@ class Wire:
     """Telegram's Bot API, faked: up or down, keeping each payload."""
 
     def __init__(self, monkeypatch, up=True):
-        self.up = up
+        self.up, self.code = up, 200
         self.payloads: list[dict] = []
         monkeypatch.setattr(telegram, "BOT_TOKEN", "t")
         monkeypatch.setattr(telegram, "CHAT_ID", "c")
         monkeypatch.setattr(telegram, "_call", self.call)
 
     async def call(self, method, payload, timeout=0):
-        import httpx
-
         self.payloads.append(payload)
-        return httpx.Response(200, json={"ok": True}) if self.up else None
+        ok = {"ok": self.code == 200}
+        return httpx.Response(self.code, json=ok) if self.up else None
 
 
 @pytest.fixture()
@@ -166,6 +168,86 @@ def test_watchdog_passes_collapse_to_the_last(brain_db, wire):
     assert undelivered(brain_db) == []
 
 
+def test_a_stall_the_watchdog_still_retries_is_left_to_it(brain_db, wire):
+    """Each pass is a new row (its minutes change), so an old row alone does
+    not mean the watchdog gave up."""
+    for minutes in (16, 12, 6, 1):
+        add(
+            brain_db,
+            "watchdog",
+            f"no heartbeat for {60 - minutes}m",
+            ago=timedelta(minutes=minutes),
+        )
+    add(brain_db, "tier", "status")
+    assert run(brain_db) == 1
+    assert "watchdog" not in wire.payloads[0]["text"]
+    assert len(undelivered(brain_db)) == 4
+
+
+def test_a_recovered_stall_is_not_summed_up(brain_db, wire):
+    add(brain_db, "watchdog", "no heartbeat for 20m")
+    add(
+        brain_db,
+        "watchdog",
+        "heartbeats recovered",
+        delivered=True,
+        ago=timedelta(minutes=30),
+    )
+    assert run(brain_db) == 0
+    assert wire.payloads == [] and undelivered(brain_db) == []
+
+
+def test_a_broken_watchdog_is_reported_even_after_it_recovers(
+    brain_db, wire, monkeypatch
+):
+    """Said once and never repeated, so no later message can stand for it."""
+    monkeypatch.setattr(telegram, "_alert_sink", brain_db.record_alert)
+    monkeypatch.setattr(watchdog, "_failed_passes", watchdog.FAILED_PASS_ALERT - 1)
+    monkeypatch.setattr(watchdog, "check", AsyncMock(side_effect=RuntimeError("x")))
+    wire.up = False
+    asyncio.run(watchdog.check_heartbeat())
+    wire.up, wire.payloads = True, []
+    brain_db.record_alert("watchdog", "heartbeats recovered", True)
+    later = datetime.now(UTC) + timedelta(minutes=15)
+    asyncio.run(alert_catchup.catch_up(brain_db, now=later))
+    assert len(wire.payloads) == 1
+    assert "passes in a row failed" in wire.payloads[0]["text"]
+
+
+def test_one_sender_does_not_settle_another(brain_db, wire):
+    add(brain_db, "homelab_watch", "HA is unreachable")
+    add(brain_db, "watchdog", "ok", delivered=True, ago=timedelta(minutes=30))
+    run(brain_db)
+    assert undelivered(brain_db) == ["HA is unreachable"]
+
+
+@pytest.mark.parametrize(("minutes", "summed"), [(10, 0), (12, 1)])
+def test_a_message_waits_out_two_retry_passes(brain_db, wire, minutes, summed):
+    add(brain_db, "tier", "status", ago=timedelta(minutes=minutes))
+    assert run(brain_db) == summed
+
+
+def test_the_wait_counts_from_the_last_try(brain_db, wire):
+    row = add(brain_db, "tier", "status")
+    recent = (NOW - timedelta(minutes=2)).isoformat()
+    brain_db._conn.execute("UPDATE alerts SET updated_at=? WHERE id=?", (recent, row))
+    assert run(brain_db) == 0 and wire.payloads == []
+
+
+def test_a_first_hand_delivery_is_not_relabelled(brain_db):
+    row = brain_db.record_alert("tier", "status", True)
+    brain_db.mark_caught_up([row])
+    assert brain_db.list_alerts()[0]["caught_up_at"] is None
+
+
+@pytest.mark.parametrize("code", [403, 429, 500])
+def test_a_refused_summary_settles_nothing(brain_db, wire, code):
+    wire.code = code
+    add(brain_db, "tier", "status")
+    assert run(brain_db) == 0
+    assert undelivered(brain_db) == ["status"]
+
+
 def test_a_long_backlog_goes_out_in_parts(brain_db, wire):
     for i in range(14):
         add(brain_db, "tier", f"item-{i:02}", ago=timedelta(minutes=100 - i))
@@ -183,10 +265,10 @@ def test_long_messages_are_cut_and_the_summary_fits(brain_db, wire):
     assert len(wire.payloads[0]["text"]) <= telegram.MAX_CHARS
 
 
-def test_a_new_failure_after_catch_up_is_its_own_row(brain_db, wire):
+def test_a_new_failure_after_catch_up_is_its_own_row(brain_db):
     """Merged into the settled row, the new failure would be hidden."""
-    old = add(brain_db, "tier", "status")
-    run(brain_db)
+    old = brain_db.record_alert("tier", "status", False)
+    brain_db.mark_caught_up([old])
     assert brain_db.record_alert("tier", "status", False) != old
     assert undelivered(brain_db) == ["status"]
 
@@ -215,11 +297,45 @@ def test_an_older_brain_gains_the_column(tmp_path):
     assert "caught_up_at" in cols
 
 
-def test_maintenance_registers_the_job(brain_db):
+def test_maintenance_runs_the_catch_up_every_five_minutes(brain_db, wire):
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
     import scheduler
 
     s = AsyncIOScheduler()
     scheduler.register_maintenance(s, brain_db)
-    assert s.get_job("maintenance_alert_catch_up") is not None
+    job = s.get_job("maintenance_alert_catch_up")
+    assert job.trigger.interval == timedelta(minutes=5)
+    row = brain_db.record_alert("tier", "status", False)
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    brain_db._conn.execute("UPDATE alerts SET updated_at=? WHERE id=?", (hour_ago, row))
+    asyncio.run(job.func(**job.kwargs))
+    assert "status" in wire.payloads[0]["text"]
+
+
+def test_the_homelab_watch_signs_its_alerts_whatever_its_schedule_is_called(
+    brain_db, wire, monkeypatch
+):
+    """The catch-up knows it by name as a sender that retries by itself."""
+    import generators
+    import scheduler
+    from homelab import service
+    from homelab.config import HomelabConfig
+
+    cfg = HomelabConfig.from_block(
+        {"home_assistant": {"url": "http://192.0.2.5:8123", "token": "t"}}
+    )
+
+    async def alert(db, cfg, notify):
+        return {"delivered": await notify("NAS is DOWN")}
+
+    monkeypatch.setattr(telegram, "_alert_sink", brain_db.record_alert)
+    monkeypatch.setattr(generators, "_homelab_config", lambda p: cfg)
+    monkeypatch.setattr(service, "run_watch", alert)
+    brain_db.upsert_schedule("3f2a9c1b", "lab", "homelab_watch", "*/5 * * * *")
+    asyncio.run(
+        scheduler.run_generator(
+            "homelab_watch", brain_db=brain_db, schedule_id="3f2a9c1b"
+        )
+    )
+    assert brain_db.list_alerts()[0]["source"] == "homelab_watch"

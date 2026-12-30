@@ -60,7 +60,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   `skrills` entry from `config/profiles/marketing/profile.yaml` to
   `POST /projects`, set the new `topics` with
   `PATCH /sched/daily-research-pulse` (`kwargs`), then run
-  `make persona PROFILE=marketing` to re-render `soul.md`.
+  `make persona PROFILE=marketing` to re-render `soul.md`, and
+  `POST /persona/render` to update the running assistant.
 
 ### Added
 
@@ -70,9 +71,11 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   `make connector-start` for the new `alerts_recent` description.
 - **The homelab watch knows when this machine is the problem (TR-033).**
   With no internet here, Home Assistant and Uptime Kuma are not reported
-  as down; you get one "This machine was offline" line afterwards. If both
-  go silent while the internet works, one alert says the machine is
+  as down; you get one "This machine was offline" line afterwards if it
+  lasted 3 checks. If both go silent while the internet works, one alert says the machine is
   probably on another network, or their host is down.
+- **Crashing maintenance jobs are reported.** `/healthz` turns `degraded`
+  until the job next succeeds, and the digest gets one line a day per job.
 - **Home network security from Claude Duet (TR-032).** `security_status`
   gives a verdict and findings (new devices, router ports against the
   baseline, MikroTik KEV entries to check, pending updates, monitors
@@ -166,7 +169,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   home each, command replies are turned into a stream in one place, and
   `init_db` is split into named steps. The marketing profile no longer
   lists `!remember`, `!recall` and `!page`, which had no handler; run
-  `make persona PROFILE=marketing` to pick that up.
+  `make persona PROFILE=marketing`, then `POST /persona/render`, to pick
+  that up.
 - **`/home confirm` has no lockout any more (TR-032 changes TR-018).**
   A wrong code counts against the actions pending at that moment; one
   that takes 3 is cancelled and Telegram says so. A wrong code with
@@ -182,6 +186,12 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   and the Construction subreddit is dropped.
 
 ### Fixed
+
+- `POST /persona/render` and approving a persona learning failed with a 500
+  in the container, because the templates they fill lived in `openclaw/`,
+  which only the host has. They moved to `workflows/persona_templates/`.
+- The marketing profile has its own identity (John-117), so a render also
+  replaces an `IDENTITY.md` left by another profile.
 
 - **A monitoring change cancelled by wrong codes is logged as `homelab`.**
   The notice reached Telegram but the alert log filed it under `other`,

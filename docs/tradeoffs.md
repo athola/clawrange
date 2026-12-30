@@ -75,23 +75,32 @@ is not built.
   - `alert_catchup.catch_up` runs every 5 minutes over the alert log
     (TR-030): undelivered rows from the last 7 days whose last try is over
     11 minutes old, at most 10 per message, 300 characters each, as plain
-    text. The send is the connection test. A failed one changes and records
-    nothing. A caught-up row counts as delivered, with `caught_up_at` set.
+    text. The send is the connection test. While it fails, none of the
+    rows in it is marked as caught up and no attempt is recorded. A caught-up row counts as delivered, with `caught_up_at` set.
   - The homelab watch (outbox) and the heartbeat digest (buffer) already
     resend, so their rows are never summed up. A failed homelab watch row
     is settled once a later message from it got through: the outbox adds
     lines, so the retry is its own row. The watchdog's rows, one per pass,
-    are settled the same way or collapse to the newest. Digest rows are not
+    are settled the same way or collapse to the newest, and are left alone
+    while it is still retrying. Digest rows are not
     settled this way: a digest is several messages and one can fail alone.
+  - Two messages are not repeated by a later one, so they have sources of
+    their own and are summed up: alerts that fell out of the full homelab
+    outbox (`homelab_overflow`) and the watchdog's one-time report that its
+    own passes crash (`watchdog-error`).
+  - A maintenance job that crashes, this one included, makes `/healthz`
+    `degraded` until it next succeeds, and adds one digest line a day.
   - The summary is recorded under the source `catch-up`.
   - Home Assistant and Kuma both going silent while the internet works is
-    one alert, not two. From inside a container, another network and a dead
+    one alert, not two, once both have missed `source_down_after` checks.
+    From inside a container, another network and a dead
     shared host look the same, so the alert names both.
   - When Home Assistant or Kuma does not answer (timeout or no
     connection), `connectivity.online` tries a TCP connect to Telegram and
     OpenRouter. If neither accepts, the failure is not counted. After the
     connection returns, one line gives the stretch, if it lasted
-    `source_down_after` checks. A source still down then alerts after the
+    `source_down_after` checks. Quiet mode holds those lines, one per
+    stretch, until it ends. A source still down then alerts after the
     usual count. An answer (HTTP error, TLS failure) is never excused, nor
     is the census, which is on an internal Docker network.
 - **Options weighed**: resending each message in full (a burst of old

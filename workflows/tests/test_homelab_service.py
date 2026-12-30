@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+import alert_catchup
 import telegram
 from errors import UpstreamError
 from homelab import actions, service, sources
@@ -460,9 +461,31 @@ async def test_outbox_overflow_keeps_a_note_and_counts(brain_db, monkeypatch, ca
         )
     lines = brain_db.homelab_get("outbox")["lines"]
     assert out["dropped"] == 11
-    assert lines[0] == "11 older homelab alerts dropped; see /net"
+    assert (
+        lines[0]
+        == "11 older homelab alerts left out here; a catch-up message lists them"
+    )
     assert lines[-1] == "old 29" and len(lines) == service.OUTBOX_CAP
     assert "dropped 11" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_alerts_that_fell_out_of_the_outbox_are_caught_up(brain_db, monkeypatch):
+    """The outbox no longer holds them, so its next message cannot stand for
+    them in the alert log: they get rows of their own."""
+    brain_db.homelab_put("outbox", {"lines": [f"old {i:02}" for i in range(30)]})
+    script(monkeypatch, *[census_obs(device("00:00:5E:00:53:01"))] * 3)
+    for _ in range(2):  # the second pass drops nothing new
+        await service.run_watch(brain_db, CENSUS_CFG, now=T0, notify=Sink(ok=False))
+    sent = Sink()
+    await service.run_watch(brain_db, CENSUS_CFG, now=T0, notify=sent)
+    monkeypatch.setattr("telegram.notify_if_up", sent)
+    later = datetime.now(UTC) + timedelta(minutes=15)
+    for _ in range(2):  # at most ten per summary
+        await alert_catchup.catch_up(brain_db, now=later)
+    text = "\n".join(sent.sent)
+    assert [i for i in range(30) if text.count(f"old {i:02}") != 1] == []
+    assert brain_db.count_alerts(delivered=False) == 0
 
 
 @pytest.mark.asyncio
@@ -474,7 +497,7 @@ async def test_repeated_overflow_adds_up_the_dropped_count(brain_db, monkeypatch
     out = await service.run_watch(brain_db, CENSUS_CFG, now=T0, notify=Sink(ok=False))
     assert out["dropped"] == 12  # the old note's 11 plus one line
     stored = brain_db.homelab_get("outbox")["lines"]
-    assert stored[0] == "12 older homelab alerts dropped; see /net"
+    assert stored[0].startswith("12 older homelab alerts left out")
 
 
 @pytest.mark.asyncio

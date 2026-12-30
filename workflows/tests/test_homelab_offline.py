@@ -125,6 +125,71 @@ def test_the_notice_waits_for_quiet_mode_to_end(rig):
     assert "to 6:25 AM" in rig.sent[0]
 
 
+def test_two_stretches_in_quiet_mode_stay_two(rig):
+    """Joined, the notice would claim the hours online in between."""
+    rig.passes(4, online=False, error="connection failed")
+    asyncio.run(service.quiet(rig.db, 120, rig.now))
+    rig.passes(6)
+    rig.passes(3, online=False, error="connection failed")
+    rig.passes(1)
+    assert rig.sent == []
+    rig.now += timedelta(hours=2)
+    rig.passes(1)
+    assert "6:05 AM to 6:25 AM" in rig.sent[0]
+    assert "6:55 AM to 7:10 AM" in rig.sent[0]
+    rig.passes(2)
+    assert len(rig.sent) == 1
+
+
+def test_a_blip_after_a_finished_stretch_does_not_extend_it(rig):
+    rig.passes(4, online=False, error="connection failed")
+    asyncio.run(service.quiet(rig.db, 120, rig.now))
+    rig.passes(6)
+    rig.passes(1, online=False, error="connection failed")
+    rig.passes(1)
+    rig.now += timedelta(hours=2)
+    rig.passes(1)
+    assert rig.sent[0].count("was offline") == 1
+    assert "6:05 AM to 6:25 AM" in rig.sent[0]
+
+
+def test_a_finished_stretch_stored_by_the_older_version_is_announced(rig):
+    rig.db.homelab_put(
+        service.OFFLINE_KEY,
+        {
+            "since": T0.isoformat(),
+            "checks": 4,
+            "ended": (T0 + timedelta(minutes=20)).isoformat(),
+        },
+    )
+    rig.passes(1)
+    assert "6:00 AM to 6:20 AM" in rig.sent[0]
+    rig.passes(1)
+    assert len(rig.sent) == 1
+
+
+def test_exactly_the_threshold_is_announced(rig):
+    rig.passes(3, online=False, error="connection failed")
+    rig.passes(1)
+    assert len(rig.sent) == 1 and "offline from" in rig.sent[0]
+
+
+def test_a_long_stretch_ends_with_its_date(rig):
+    rig.passes(3, online=False, error="connection failed")
+    rig.now += timedelta(hours=20)
+    rig.passes(1)
+    assert "to Fri Jan 2, " in rig.sent[0]
+
+
+def test_sources_that_answer_do_not_end_an_offline_stretch(rig):
+    """The LAN can work while the internet is still down."""
+    rig.passes(3, online=False, error="connection failed")
+    out = rig.passes(3, online=False)
+    assert out["offline"] is True and rig.sent == []
+    rig.passes(1)
+    assert "6:05 AM to 6:35 AM" in rig.sent[0]
+
+
 def test_an_undelivered_notice_is_retried(rig):
     rig.passes(4, online=False, error="connection failed")
 
@@ -146,6 +211,14 @@ def test_health_names_the_machine(rig):
     assert service.health(rig.db, CFG, detail=False, now=rig.now)["status"] == "ok"
 
 
+def test_health_is_not_offline_once_the_stretch_ended_in_quiet_mode(rig):
+    rig.passes(4, online=False, error="connection failed")
+    asyncio.run(service.quiet(rig.db, 60, rig.now))
+    rig.passes(1)
+    health = service.health(rig.db, CFG, detail=False, now=rig.now)
+    assert "offline" not in health["problems"]
+
+
 def test_schedule_status_says_offline(rig, monkeypatch):
     import generators
 
@@ -162,9 +235,11 @@ def test_schedule_status_says_offline(rig, monkeypatch):
 
 
 def test_probe_is_online_when_any_host_connects(monkeypatch):
+    closed = []
+
     class Writer:
         def close(self):
-            pass
+            closed.append(True)
 
     async def connect(host, port):
         if host == connectivity.PROBE_HOSTS[0][0]:
@@ -173,6 +248,7 @@ def test_probe_is_online_when_any_host_connects(monkeypatch):
 
     monkeypatch.setattr(connectivity.asyncio, "open_connection", connect)
     assert asyncio.run(REAL_ONLINE()) is True
+    assert closed == [True]
 
 
 def test_probe_is_offline_when_all_fail_or_hang(monkeypatch):

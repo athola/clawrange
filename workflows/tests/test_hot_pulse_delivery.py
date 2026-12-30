@@ -1,5 +1,6 @@
 """Hot pulse: Markdown safety, message splitting, capped marking, health."""
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,6 +8,9 @@ import pytest
 import generators
 import reddit_search
 from reddit_search import RedditPost
+
+# The fixture below swaps it out per test; this is the real one.
+REAL_IS_QUIET_HOURS = generators._is_quiet_hours
 
 
 @pytest.fixture(autouse=True)
@@ -118,3 +122,36 @@ async def test_reddit_outage_is_visible_in_status(monkeypatch, brain_db):
     assert seen_kwargs["feed_fallback"] is True
     status = brain_db.get_schedule("hot_pulse")["last_status"]
     assert status.startswith("reddit outage") and "403" in status
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_starts_the_throttle(monkeypatch, brain_db):
+    sent: list[str] = []
+    _wire(monkeypatch, [_post(1)], sent)
+    await generators.hot_pulse_generator(brain_db)
+    _wire(monkeypatch, [_post(2)], sent)
+    await generators.hot_pulse_generator(brain_db)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("override", ["America/Chicago", None])
+def test_quiet_hours_follow_the_configured_window_and_zone(
+    monkeypatch, brain_db, override
+):
+    """00:00 to 05:00 in Chicago is 06:00 to 11:00 UTC in January."""
+    monkeypatch.setattr(generators, "_is_quiet_hours", REAL_IS_QUIET_HOURS)
+    zone = "Asia/Tokyo" if override else "America/Chicago"
+    monkeypatch.setattr("tenant_profile.operator_timezone", lambda *a, **k: zone)
+    gated = [
+        generators._pulse_gated(
+            brain_db,
+            datetime(2026, 1, 15, hour, 30, tzinfo=UTC),
+            "hot_pulse",
+            15,
+            0,
+            5,
+            override,
+        )
+        for hour in (4, 7, 10, 11)
+    ]
+    assert gated == [False, True, True, False]

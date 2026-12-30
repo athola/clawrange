@@ -2095,7 +2095,8 @@ async def homelab_watch_generator(
     if not cfg.configured:
         logger.info("homelab_watch: no source configured, skipping")
         return
-    out = await homelab_service.run_watch(brain_db, cfg, notify=telegram.notify)
+    with telegram.alert_source(homelab_service.WATCH_SOURCE):
+        out = await homelab_service.run_watch(brain_db, cfg, notify=telegram.notify)
     errors = out.get("errors") or {}
     status = f"ok ({out.get('alerts', 0)} alerts, {len(errors)} source errors)"
     if out.get("delivered") is False:

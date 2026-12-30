@@ -13,7 +13,7 @@ operator's identity; `marketing` is the maintainer's own worked example:
 - **`starter`**: the default (`CLAWRANGE_PROFILE` unset → `starter`). A
   generic, identity-free baseline so a fresh clone runs without carrying
   anyone's personal data. Empty seeds. The persona renders from
-  `openclaw/soul.template.md`.
+  `workflows/persona_templates/soul.template.md`.
 - **`marketing`**: a worked content-marketing example with a verbatim
   John-117 persona and example open-source projects/schedules. Edit it to
   point at your own products.
@@ -68,8 +68,8 @@ Two ways to define the persona:
 
 - **Structured** (recommended for new tenants): set `name`, `role`,
   `owner.{name,org,context}`, and `capabilities: [...]`. The generic
-  `openclaw/soul.template.md` is filled from these fields. You write data,
-  not prose.
+  `workflows/persona_templates/soul.template.md` is filled from
+  these fields. You write data, not prose.
 - **Timezone**: `assistant.timezone` (an IANA zone such as
   `Europe/Berlin`) drives schedules, quiet hours, the heartbeat watchdog
   and report headers. `SCHEDULER_TZ` in `.env` overrides it; with neither
@@ -87,12 +87,15 @@ Two ways to define the persona:
   it is used as-is (the `marketing` profile does this to preserve John-117
   byte-for-byte).
 
-Render it to `openclaw/soul.md` (which OpenClaw reads at runtime), plus
+Render it to `openclaw/soul.md`, plus
 `identity.md` when the profile has an identity block, with:
 
 ```bash
 make profile PROFILE=acme
 ```
+
+A running assistant reads its own copy, which changes only through
+`POST /persona/render` or an approved learning.
 
 The generic template and core never contain any one operator's identity, so
 nothing leaks between deployments.

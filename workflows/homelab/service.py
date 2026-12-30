@@ -39,7 +39,13 @@ OUTBOX_CAP = 20
 ERROR_CAP = 120
 # The watch runs every 5 minutes; three missed passes means it has stopped.
 HEALTH_STALE_AFTER = timedelta(minutes=15)
-DROPPED_RE = re.compile(r"^(\d+) older homelab alerts dropped")
+# "dropped" is how notes stored before the catch-up listed them read.
+DROPPED_RE = re.compile(r"^(\d+) older homelab alerts (?:left out|dropped)")
+# The watch signs its alerts with this name whatever its schedule is called,
+# so the catch-up can tell that they are resent from the outbox.
+WATCH_SOURCE = "homelab_watch"
+# Alerts that fell out of the outbox: never resent, so the catch-up lists them.
+OVERFLOW_SOURCE = "homelab_overflow"
 STATE_UNREADABLE_ALERT = "homelab watch state was unreadable; relearning baselines"
 
 ISSUED_MEMORY = timedelta(minutes=10)
@@ -171,17 +177,27 @@ def _compose(lines: list[str]) -> tuple[str, list[str]]:
     return text, rest
 
 
-def _cap_outbox(lines: list[str]) -> tuple[list[str], int]:
-    """Keep the newest lines; summarise what fell off as one synthetic line."""
+def _cap_outbox(lines: list[str]) -> tuple[list[str], int, list[str]]:
+    """Keep the newest lines; summarise what fell off as one synthetic line.
+
+    Also returns how many alerts that line stands for, and the ones that
+    fell off just now.
+    """
     if len(lines) <= OUTBOX_CAP:
-        return lines, 0
+        return lines, 0, []
     keep = lines[-(OUTBOX_CAP - 1) :]
     dropped = 0
+    fell_off = []
     for line in lines[: len(lines) - len(keep)]:
-        m = DROPPED_RE.match(line)
-        dropped += int(m.group(1)) if m else 1
-    note = f"{dropped} older homelab alerts dropped; see /net"
-    return [note, *keep], dropped
+        if m := DROPPED_RE.match(line):
+            dropped += int(m.group(1))
+        else:
+            dropped += 1
+            fell_off.append(line)
+    note = (
+        f"{dropped} older homelab alerts left out here; a catch-up message lists them"
+    )
+    return [note, *keep], dropped, fell_off
 
 
 def _outbox_lines(brain_db) -> list[str]:
@@ -195,8 +211,8 @@ def _outbox_lines(brain_db) -> list[str]:
 OFFLINE_KEY = "offline"
 
 
-def _load_offline(brain_db) -> findings.Offline | None:
-    raw = as_dict(brain_db.homelab_get(OFFLINE_KEY))
+def _parse_offline(value: Any) -> findings.Offline | None:
+    raw = as_dict(value)
     since = parse_time(raw.get("since"))
     if since is None:
         return None
@@ -208,14 +224,37 @@ def _load_offline(brain_db) -> findings.Offline | None:
     )
 
 
-def _offline_row(off: findings.Offline | None) -> dict[str, Any]:
-    if off is None:
-        return {}
+def _load_offline(brain_db) -> tuple[findings.Offline | None, list[findings.Offline]]:
+    """The open offline stretch, and finished ones quiet mode is holding."""
+    raw = as_dict(brain_db.homelab_get(OFFLINE_KEY))
+    stored = raw.get("held")
+    held = [
+        off
+        for off in map(_parse_offline, stored if isinstance(stored, list) else [])
+        if off and off.ended
+    ]
+    current = _parse_offline(raw)
+    if current and current.ended:
+        # Rows written before ``held`` existed kept a finished stretch here.
+        return None, [current, *held]
+    return current, held
+
+
+def _offline_fields(off: findings.Offline) -> dict[str, Any]:
     return {
         "since": off.since.isoformat(),
         "checks": off.checks,
         "ended": off.ended.isoformat() if off.ended else None,
     }
+
+
+def _offline_row(
+    current: findings.Offline | None, held: list[findings.Offline]
+) -> dict[str, Any]:
+    row = _offline_fields(current) if current else {}
+    if held:
+        row["held"] = [_offline_fields(off) for off in held]
+    return row
 
 
 def _offline_text(off: findings.Offline, cfg: HomelabConfig) -> str:
@@ -256,42 +295,50 @@ async def run_watch(
         state, unreadable = _load_state_checked(brain_db)
         obs = await sources.observe(cfg, now)
         muted = active_mutes(brain_db, now)
-        was_offline = _load_offline(brain_db)
+        quiet = findings.MUTE_ALL in muted
+        was_offline, held = _load_offline(brain_db)
         # Asked only when it matters: a source did not answer, or an offline
         # stretch is still open.
         online = True
-        if findings.unanswered(obs) or (was_offline and not was_offline.ended):
+        if was_offline or findings.unanswered(obs):
             online = await connectivity.online()
         offline, over = findings.track_offline(
             was_offline,
             online,
             now,
             cfg.watch.source_down_after,
-            findings.MUTE_ALL in muted,
         )
+        if over:
+            held.append(over)
         new_state, alerts = findings.evaluate(
             state, obs, cfg.watch, muted, offline=not online
         )
         texts = [a.text for a in alerts]
-        if over:
-            texts.insert(0, _offline_text(over, cfg))
         suppressed = 0
-        if findings.MUTE_ALL in muted:
+        if quiet:
             # Quiet mode: nothing goes out. Entities and monitors still down
-            # when it ends alert then (see findings.evaluate).
+            # when it ends alert then (see findings.evaluate), and so do
+            # finished offline stretches.
             suppressed, texts = len(texts), []
+        else:
+            texts = [_offline_text(off, cfg) for off in held] + texts
+            held = []
         if unreadable:
             texts.insert(0, STATE_UNREADABLE_ALERT)
         queued = _outbox_lines(brain_db)
-        lines, dropped = _cap_outbox(queued + texts)
+        lines, dropped, fell_off = _cap_outbox(queued + texts)
         if dropped:
             logger.warning("homelab: outbox full, dropped %d older alert(s)", dropped)
+        # Before the outbox forgets them: a crash in between repeats an alert
+        # rather than losing it.
+        for line in fell_off:
+            brain_db.record_alert(OVERFLOW_SOURCE, line, False)
         brain_db.homelab_put_many(
             {
                 "watch": new_state.to_dict(),
                 "health": _health_record(brain_db, cfg, obs, new_state, now),
                 "outbox": {"lines": lines},
-                OFFLINE_KEY: _offline_row(offline),
+                OFFLINE_KEY: _offline_row(offline, held),
             }
         )
         delivered: bool | None = None
@@ -564,8 +611,7 @@ def health(
             problems.append(source)
         out[source] = item
     if cfg.configured:
-        off = _load_offline(brain_db)
-        if off and not off.ended:
+        if _load_offline(brain_db)[0]:
             problems.append("offline")
         last_run = rec.get("last_run")
         if last_run is not None and _age_exceeds(last_run, now, HEALTH_STALE_AFTER):
