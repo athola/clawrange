@@ -19,6 +19,7 @@ PORT="${WORKFLOWS_PORT:-5678}"
 GRACE_SECONDS="${HEALTH_GRACE_SECONDS:-30}"  # boot allowance before probing
 MAX_FAILS="${HEALTH_MAX_FAILS:-6}"           # consecutive failures allowed
 INTERVAL="${HEALTH_INTERVAL_SECONDS:-10}"    # probe cadence
+KILL_SECONDS="${HEALTH_KILL_SECONDS:-10}"    # time to stop before SIGKILL
 
 probe() {
   python3 - "$PORT" <<'PY'
@@ -71,7 +72,15 @@ while kill -0 "$UVICORN_PID" 2>/dev/null; do
     if [ "$fails" -ge "$MAX_FAILS" ]; then
       echo "[entrypoint] sustained failure — exiting so docker restarts us" >&2
       kill "$UVICORN_PID" 2>/dev/null
-      wait "$UVICORN_PID" 2>/dev/null
+      # A blocked event loop never acts on SIGTERM, so waiting for it would
+      # keep this script, and the dead service, up for good. Exiting ends the
+      # container, which also takes the --reload child.
+      waited=0
+      while kill -0 "$UVICORN_PID" 2>/dev/null && [ "$waited" -lt "$KILL_SECONDS" ]; do
+        do_sleep 1
+        waited=$((waited + 1))
+      done
+      kill -KILL "$UVICORN_PID" 2>/dev/null
       exit 1
     fi
   fi
