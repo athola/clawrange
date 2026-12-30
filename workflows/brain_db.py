@@ -62,6 +62,54 @@ def _content_hash(title: str, compiled: str) -> str:
     return hashlib.sha256(f"{title}\x00{compiled}".encode()).hexdigest()
 
 
+def _split_long_paragraph(para: str, max_words: int) -> list[str]:
+    """Pieces of at most ``max_words``, cut at sentence boundaries."""
+    sentences = []
+    for sent in re.split(r"(?<=[.!?])\s+", para):
+        # Unpunctuated text (logs, JSON, run-on prose) is one huge
+        # "sentence": cut it into max_words windows.
+        sw_words = sent.split()
+        if len(sw_words) <= max_words:
+            sentences.append(sent)
+            continue
+        for i in range(0, len(sw_words), max_words):
+            sentences.append(" ".join(sw_words[i : i + max_words]))
+    pieces: list[str] = []
+    sent_buf: list[str] = []
+    sent_words = 0
+    for sent in sentences:
+        sw = len(sent.split())
+        if sent_words + sw <= max_words:
+            sent_buf.append(sent)
+            sent_words += sw
+        else:
+            if sent_buf:
+                pieces.append(" ".join(sent_buf))
+            sent_buf = [sent]
+            sent_words = sw
+    if sent_buf:
+        pieces.append(" ".join(sent_buf))
+    return pieces
+
+
+def _with_overlap(raw_chunks: list[str], overlap_words: int) -> list[str]:
+    """Each chunk after the first, led by the end of the one before it."""
+    if overlap_words <= 0 or len(raw_chunks) <= 1:
+        return raw_chunks
+
+    result = [raw_chunks[0]]
+    for i in range(1, len(raw_chunks)):
+        prev_words = raw_chunks[i - 1].split()
+        overlap = (
+            " ".join(prev_words[-overlap_words:])
+            if len(prev_words) > overlap_words
+            else raw_chunks[i - 1]
+        )
+        result.append(f"{overlap}\n\n{raw_chunks[i]}")
+
+    return result
+
+
 def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> list[str]:
     """Split text into chunks using paragraph boundaries with word-count limits.
 
@@ -96,34 +144,11 @@ def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> lis
                 raw_chunks.append("\n\n".join(current))
             # If single paragraph exceeds max_words, split at sentence boundaries
             if len(words) > max_words:
-                sentences = []
-                for sent in re.split(r"(?<=[.!?])\s+", para):
-                    # Unpunctuated text (logs, JSON, run-on prose) is one huge
-                    # "sentence": cut it into max_words windows.
-                    sw_words = sent.split()
-                    if len(sw_words) <= max_words:
-                        sentences.append(sent)
-                        continue
-                    for i in range(0, len(sw_words), max_words):
-                        sentences.append(" ".join(sw_words[i : i + max_words]))
-                sent_buf: list[str] = []
-                sent_words = 0
-                for sent in sentences:
-                    sw = len(sent.split())
-                    if sent_words + sw <= max_words:
-                        sent_buf.append(sent)
-                        sent_words += sw
-                    else:
-                        if sent_buf:
-                            raw_chunks.append(" ".join(sent_buf))
-                        sent_buf = [sent]
-                        sent_words = sw
-                if sent_buf:
-                    current = [" ".join(sent_buf)]
-                    current_words = sent_words
-                else:
-                    current = []
-                    current_words = 0
+                pieces = _split_long_paragraph(para, max_words)
+                raw_chunks.extend(pieces[:-1])
+                # The last piece stays open: the next paragraph may still fit.
+                current = pieces[-1:]
+                current_words = sum(len(piece.split()) for piece in current)
             else:
                 current = [para]
                 current_words = len(words)
@@ -134,21 +159,7 @@ def _chunk_text(text: str, max_words: int = 300, overlap_words: int = 50) -> lis
     if not raw_chunks:
         return []
 
-    # Add overlap from previous chunk
-    if overlap_words <= 0 or len(raw_chunks) <= 1:
-        return raw_chunks
-
-    result = [raw_chunks[0]]
-    for i in range(1, len(raw_chunks)):
-        prev_words = raw_chunks[i - 1].split()
-        overlap = (
-            " ".join(prev_words[-overlap_words:])
-            if len(prev_words) > overlap_words
-            else raw_chunks[i - 1]
-        )
-        result.append(f"{overlap}\n\n{raw_chunks[i]}")
-
-    return result
+    return _with_overlap(raw_chunks, overlap_words)
 
 
 MAX_SEARCH_LIMIT = 100
@@ -277,7 +288,10 @@ class BrainDB:
     def init_db(self) -> None:
         """Create what is missing, then bring an older database up to date."""
         self._create_core_tables()
+        self._create_fts_triggers()
         self._create_marketing_tables()
+        self._create_alert_table()
+        self._create_research_tables()
         self._create_state_tables()
         self._create_ledger_tables()
         self._create_paper_tables()
@@ -360,6 +374,10 @@ class BrainDB:
                 USING fts5(slug, title, compiled);
         """)
         conn.execute(_EMBEDDING_REJECTS_DDL)
+
+    def _create_fts_triggers(self) -> None:
+        """Keep the full-text index in step with pages."""
+        conn = self._conn
         # FTS5 sync triggers — standalone FTS, managed via triggers
         conn.execute("""
             CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
@@ -381,7 +399,7 @@ class BrainDB:
         """)
 
     def _create_marketing_tables(self) -> None:
-        """Marketing orchestrator, alert log and research tables."""
+        """Projects, schedules and what the scanners remember between runs."""
         conn = self._conn
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS projects (
@@ -437,7 +455,12 @@ class BrainDB:
                 value      TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+        """)
 
+    def _create_alert_table(self) -> None:
+        """The log of messages sent to Telegram."""
+        conn = self._conn
+        conn.executescript("""
             -- Every message sent to Telegram (TR-030), so the Claude
             -- connector can show the same alerts. A failed send retried
             -- with the same text updates its row (attempts). Pruned daily
@@ -453,7 +476,12 @@ class BrainDB:
                 caught_up_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_alerts_updated ON alerts(updated_at);
+        """)
 
+    def _create_research_tables(self) -> None:
+        """Subreddit yield per project, and saved research sessions."""
+        conn = self._conn
+        conn.executescript("""
             CREATE TABLE IF NOT EXISTS subreddit_stats (
                 subreddit       TEXT NOT NULL,
                 project_slug    TEXT NOT NULL,
