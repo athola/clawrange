@@ -23,11 +23,18 @@ import httpx
 from errors import UpstreamError, http_reason
 from http_auth import auth_headers
 
-from .adapter import CRMAdapter, RecordList
+from .adapter import CRMAdapter, RecordList, UpsertCount
 
 logger = logging.getLogger("clawrange.crm.rest")
 
 TIMEOUT_S = 15.0  # per request to the remote CRM
+# 4xx answers about the login, the path or the request rate: the next record
+# would fail the same way, so they end the run.
+_FAILS_FOR_ALL = {401, 403, 404, 405, 408, 429}
+
+
+class RecordRejected(UpstreamError):
+    """The CRM refused this request for what it holds, such as a bad email."""
 
 
 def _has_more(resp: httpx.Response, data: Any, returned: int) -> bool:
@@ -96,19 +103,25 @@ class RestCRM(CRMAdapter):
             )
         return None
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    def _request(
+        self, method: str, path: str | httpx.URL, **kwargs: Any
+    ) -> httpx.Response:
         """One request; any failure is an UpstreamError without the URL."""
         try:
             resp = self._http().request(method, path, **kwargs)
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            raise UpstreamError(f"CRM request failed: {http_reason(exc)}") from None
+            status = resp.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
+            rejected = 400 <= status < 500 and status not in _FAILS_FOR_ALL
+            kind = RecordRejected if rejected else UpstreamError
+            raise kind(f"CRM request failed: {http_reason(exc)}") from None
         return resp
 
     def upsert(self, object: str, records: list[dict], upsert_key: str) -> int:
         """Create records whose ``upsert_key`` is new; update (with an
         ``update`` endpoint such as ``"PATCH /leads/{id}"``) or skip the
-        rest, so a re-sync never duplicates remote leads."""
+        rest, so a re-sync never duplicates remote leads. A record the CRM
+        refuses is counted and the others still go; an outage ends the run."""
         method, path = self._endpoint(object, "create")
         try:
             self._endpoint(object, "list")
@@ -117,39 +130,65 @@ class RestCRM(CRMAdapter):
                 f"RestCRM.upsert needs a 'list' endpoint for '{object}' to honor "
                 f"upsert_key '{upsert_key}'"
             ) from exc
-        update = (self.objects.get(object) or {}).get("update")
-        written = 0
-        for rec in records:
+        new = changed = rejected = 0
+        for number, rec in enumerate(records, 1):
             value = rec.get(upsert_key)
             if value in (None, ""):
                 logger.warning("RestCRM.upsert: skipping record missing %s", upsert_key)
                 continue
             existing = self._existing(object, upsert_key, value)
-            if existing is None:
-                self._request(method, path, json=rec)
-            elif update:
-                u_method, u_path = self._endpoint(object, "update")
-                rid = existing.get("id")
-                if rid in (None, ""):
-                    raise UpstreamError(f"CRM record for '{object}' has no id")
-                # The sync's own date, or its guess: not the remote record's.
-                changes = {k: v for k, v in rec.items() if k != "created_at"}
-                self._request(u_method, u_path.format(id=rid), json=changes)
-            else:
-                continue  # already present and no update endpoint: skip
-            written += 1
-        return written
+            try:
+                if existing is None:
+                    self._request(method, path, json=rec)
+                    new += 1
+                elif self._update(object, existing, rec, upsert_key):
+                    changed += 1
+            except RecordRejected as exc:
+                rejected += 1
+                logger.warning("RestCRM.upsert: record %d rejected: %s", number, exc)
+        return UpsertCount(new, changed, rejected)
+
+    def _update(self, object: str, existing: dict, rec: dict, upsert_key: str) -> bool:
+        """Send ``rec`` to the record it matches; False when that has the same
+        values already or no ``update`` endpoint is configured."""
+        if not (self.objects.get(object) or {}).get("update"):
+            return False
+        method, path = self._endpoint(object, "update")
+        rid = existing.get("id")
+        if rid in (None, ""):
+            raise UpstreamError(f"CRM record for '{object}' has no id")
+        # The sync's own date, or its guess: not the remote record's.
+        changes = {k: v for k, v in rec.items() if k != "created_at"}
+        if all(existing.get(k) == v for k, v in changes.items() if k != upsert_key):
+            return False
+        self._request(method, path.format(id=rid), json=changes)
+        return True
 
     def list(
         self, object: str, filters: dict | None = None, limit: int = 100
     ) -> list[dict]:
-        rows, _more = self._fetch(object, filters or {})
-        return rows[:limit]
+        return self.page(object, filters, limit)[0]
+
+    def page(
+        self, object: str, filters: dict | None = None, limit: int = 100
+    ) -> tuple[RecordList, bool]:
+        """One list reply, filtered again here: a CRM may ignore a filter it
+        does not know."""
+        filters = filters or {}
+        rows, more = self._fetch(object, filters)
+        for key, value in filters.items():
+            if rows and not any(key in row for row in rows):
+                raise UpstreamError(f"CRM records for '{object}' have no '{key}'")
+            wanted = str(value).casefold()
+            rows = [r for r in rows if str(r.get(key, "")).casefold() == wanted]
+        return rows[:limit], more or len(rows) > limit
 
     def _fetch(self, object: str, filters: dict) -> tuple[RecordList, bool]:
         """The records of one list reply, and whether it says there are more."""
         method, path = self._endpoint(object, "list")
-        resp = self._request(method, path, params=filters)
+        # Merged, not params=: that would replace a query set in the profile.
+        url = httpx.URL(path).copy_merge_params(filters)
+        resp = self._request(method, url)
         try:
             data = resp.json()
         except ValueError:

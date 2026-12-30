@@ -72,6 +72,55 @@ async def test_pipeline_generator_writes_and_reports(crm, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_pipeline_messages_only_when_a_lead_is_new_or_changed(crm, monkeypatch):
+    sent = []
+
+    async def fake_notify(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(telegram, "notify", fake_notify)
+    fb = FakeBrain()
+
+    async def sync(text):
+        client = httpx.Client(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, text=text))
+        )
+        return await crm_jobs.pipeline_generator(
+            fb, "portal-leads", crm_profile(), crm, "lead-sync", http_client=client
+        )
+
+    await sync(LEADS_CSV)
+    assert "2 new, 0 changed (2 fetched, 2 kept)" in sent.pop()
+    await sync(LEADS_CSV)
+    assert sent == []
+    assert fb.status[-1][1] == "ok (0 written)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("new", "messages"), [(0, 0), (2, 1)])
+async def test_rejected_leads_show_in_the_status(monkeypatch, new, messages):
+    """A lead the CRM never takes is an error to fix, not an hourly message."""
+    sent = []
+
+    async def fake_notify(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(telegram, "notify", fake_notify)
+    counts = {"fetched": 9, "kept": 9, "written": new, "new": new}
+    counts |= {"changed": 0, "rejected": 1}
+    monkeypatch.setattr(crm_jobs, "run_connector", lambda *a, **k: counts)
+    fb = FakeBrain()
+    await crm_jobs.pipeline_generator(
+        fb, "portal-leads", crm_profile(), object(), "lead-sync"
+    )
+    assert len(sent) == messages and all("1 rejected" in m for m in sent)
+    assert fb.status[-1][1] == f"error ({new} written, 1 rejected)"
+    assert status_kind(fb.status[-1][1]) == "error"
+
+
+@pytest.mark.asyncio
 async def test_pipeline_generator_unknown_connector(crm, monkeypatch):
     async def fake_notify(msg):
         return True

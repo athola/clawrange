@@ -1,9 +1,11 @@
 """Connector pipeline — chain source -> transform -> sink (FR-3.4).
 
 ``run_connector`` resolves each stage's kind from the registries, runs them
-in order against the supplied CRM adapter, and returns
-``{fetched, kept, written}`` counts. ``http_client`` is injectable so the
-source stage can be driven by an ``httpx.MockTransport`` in tests.
+in order against the supplied CRM adapter, and returns ``{fetched, kept,
+written, new, changed, rejected}`` counts. ``written`` is new plus changed: a
+lead the CRM already holds as it is counts as neither. ``http_client`` is
+injectable so the source stage can be driven by an ``httpx.MockTransport`` in
+tests.
 
 One connector runs once at a time, whoever starts it: two runs against a REST
 CRM would both miss a new lead and both create it. The second one raises
@@ -65,6 +67,7 @@ def _run(spec: dict, crm, http_client) -> dict:
         raise ValueError(f"unknown sink kind {sink_spec.get('kind')!r}")
     written = sink(rows, sink_spec, crm)
 
-    counts = {"fetched": fetched, "kept": kept, "written": written}
+    counts = {"fetched": fetched, "kept": kept, "written": int(written)}
+    counts |= {k: getattr(written, k, 0) for k in ("new", "changed", "rejected")}
     logger.info("run_connector %s -> %s", spec.get("id", "?"), counts)
     return counts

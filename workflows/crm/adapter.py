@@ -14,6 +14,21 @@ from abc import ABC, abstractmethod
 RecordList = list[dict]
 
 
+class UpsertCount(int):
+    """How many records an upsert wrote, with its parts: ``new``, ``changed``
+    and ``rejected`` (refused by the CRM, so not in the total). A record the
+    CRM already holds as it is counts nowhere."""
+
+    new: int
+    changed: int
+    rejected: int
+
+    def __new__(cls, new: int = 0, changed: int = 0, rejected: int = 0):
+        count = super().__new__(cls, new + changed)
+        count.new, count.changed, count.rejected = new, changed, rejected
+        return count
+
+
 class CRMAdapter(ABC):
     """Backend-agnostic CRM contract."""
 
@@ -23,13 +38,21 @@ class CRMAdapter(ABC):
 
     @abstractmethod
     def upsert(self, object: str, records: list[dict], upsert_key: str) -> int:
-        """Insert or update records keyed by ``upsert_key``. Returns count written."""
+        """Insert or update records keyed by ``upsert_key``. Returns count
+        written, as an ``UpsertCount`` when the backend can tell its parts."""
 
     @abstractmethod
     def list(
         self, object: str, filters: dict | None = None, limit: int = 100
     ) -> list[dict]:
         """Return rows for ``object``, optionally filtered by equality."""
+
+    def page(
+        self, object: str, filters: dict | None = None, limit: int = 100
+    ) -> tuple[RecordList, bool]:
+        """The rows of ``list``, and whether there are more than these."""
+        rows = self.list(object, filters=filters, limit=limit + 1)
+        return rows[:limit], len(rows) > limit
 
     @abstractmethod
     def run_template(self, template: dict, params: dict) -> RecordList:

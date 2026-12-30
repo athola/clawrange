@@ -8,8 +8,10 @@ everything runs offline.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -20,6 +22,7 @@ from connectors import run_connector
 from connectors.base import ConnectorBusy
 from crm.sqlite_adapter import SQLiteCRM
 from crm_api import create_crm_router
+from generators.crm_jobs import pipeline_generator
 from tests.helpers import LEADS_CSV, crm_profile, lead_spec
 
 
@@ -130,6 +133,44 @@ def test_shipped_lead_lookup_matches_phone(tmp_path):
     assert [row["name"] for row in r.json()["rows"]] == ["Ada"]
 
 
+@pytest.mark.parametrize(
+    ("failure", "logged"),
+    [
+        (lambda r: httpx.Response(403), "HTTP 403"),
+        (httpx.ConnectError("refused https://p/e?token=SECRET"), "connection failed"),
+        # What a token with a stray newline gets from h11.
+        (httpx.LocalProtocolError("Illegal header value b'SECRET'"), "request failed"),
+        (RuntimeError("odd reply from https://p/e?token=SECRET"), "odd reply"),
+    ],
+)
+def test_sync_failure_is_logged_without_the_url(tmp_path, caplog, failure, logged):
+    crm = SQLiteCRM(str(tmp_path / "crm.db"))
+    crm.init()
+
+    def portal(request):
+        if isinstance(failure, Exception):
+            raise failure
+        return failure(request)
+
+    spec = {**lead_spec(), "source": {"kind": "http_csv", "url": "https://p/?k=SECRET"}}
+    profile = crm_profile()
+    profile.raw["connectors"] = [spec]
+    http = httpx.Client(transport=httpx.MockTransport(portal))
+    app = FastAPI()
+    app.include_router(create_crm_router(profile, crm, http_client=http))
+    assert TestClient(app).post("/crm/sync/portal-leads").status_code == 502
+    brain = SimpleNamespace(status=[])
+    brain.update_schedule_status = lambda *row: brain.status.append(row)
+    asyncio.run(
+        pipeline_generator(
+            brain, "portal-leads", profile, crm, schedule_id="s", http_client=http
+        )
+    )
+    assert caplog.text.count(logged) == 2 and logged in brain.status[0][2]
+    for text in (caplog.text, brain.status[0][2]):
+        assert "SECRET" not in text and "://" not in text
+
+
 def test_sync_failure_hides_upstream_detail(tmp_path):
     """httpx error text includes the full URL, which can carry a token."""
     crm = SQLiteCRM(str(tmp_path / "crm.db"))
@@ -177,7 +218,8 @@ def test_a_connector_syncs_once_at_a_time(tmp_path):
             assert run_connector(other, crm, http_client=fast)["written"] == 2
         finally:
             release.set()
-        assert job.result(10)["written"] == 2
+        counts = job.result(10)
+        assert (counts["kept"], counts["written"]) == (2, 0)  # "other" stored them
     assert api.post("/crm/sync/portal-leads").status_code == 200
 
 

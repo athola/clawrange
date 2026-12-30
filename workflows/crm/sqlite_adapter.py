@@ -14,7 +14,7 @@ import threading
 
 from clock import utcnow_iso
 
-from .adapter import CRMAdapter, RecordList
+from .adapter import CRMAdapter, RecordList, UpsertCount
 
 logger = logging.getLogger("clawrange.crm")
 
@@ -114,9 +114,9 @@ class SQLiteCRM(CRMAdapter):
             conn.commit()
             return written
 
-    def _upsert_rows(self, conn, records: list[dict], upsert_key: str) -> int:
+    def _upsert_rows(self, conn, records: list[dict], upsert_key: str) -> UpsertCount:
         now = utcnow_iso()
-        written = 0
+        new = changed = 0
         for rec in records:
             # A blank value never erases a stored one, or breaks NOT NULL.
             row = {k: rec[k] for k in LEAD_COLUMNS if rec.get(k) not in (None, "")}
@@ -128,23 +128,33 @@ class SQLiteCRM(CRMAdapter):
             if upsert_key not in row:
                 logger.warning("crm.upsert: skipping record missing %s", upsert_key)
                 continue
-            row[upsert_key] = self._stored_key(conn, upsert_key, row[upsert_key])
+            stored = self._stored_key(conn, upsert_key, row[upsert_key])
+            if stored is not None:
+                row[upsert_key] = stored
             cols = list(row)
             placeholders = ", ".join(f":{c}" for c in cols)
-            updates = ", ".join(
-                f"{c}=excluded.{c}" for c in cols if c not in (upsert_key, "created_at")
+            data = [c for c in cols if c not in (upsert_key, "created_at")]
+            updates = ", ".join(f"{c}=excluded.{c}" for c in data)
+            # updated_at says when a lead changed, not when a sync last saw it.
+            differs = " OR ".join(
+                f"excluded.{c} IS NOT leads.{c}" for c in data if c != "updated_at"
             )
             sql = (
                 f"INSERT INTO leads ({', '.join(cols)}) VALUES ({placeholders}) "
-                f"ON CONFLICT({upsert_key}) DO UPDATE SET {updates}"
+                f"ON CONFLICT({upsert_key}) DO UPDATE SET {updates} "
+                f"WHERE {differs or 0}"
             )
-            conn.execute(sql, row)
-            written += 1
-        return written
+            wrote = conn.execute(sql, row).rowcount
+            if stored is None:
+                new += wrote
+            else:
+                changed += wrote
+        return UpsertCount(new, changed)
 
     @staticmethod
-    def _stored_key(conn, upsert_key: str, value: str) -> str:
-        """The key as an existing lead spells it, ignoring case.
+    def _stored_key(conn, upsert_key: str, value: str) -> str | None:
+        """The key as an existing lead spells it, ignoring case; None for a
+        new lead.
 
         So ``ann@x.test`` updates ``Ann@X.test``. Older databases may hold
         both: an exact match wins, then the oldest, and neither is merged.
@@ -154,7 +164,7 @@ class SQLiteCRM(CRMAdapter):
             f" ORDER BY {upsert_key} = ? DESC, id LIMIT 1",
             (value, value),
         ).fetchone()
-        return found[0] if found else value
+        return found[0] if found else None
 
     # ─── reads ────────────────────────────────────────────────────
 

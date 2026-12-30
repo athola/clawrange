@@ -52,6 +52,18 @@ def _csv_client(body: str) -> httpx.Client:
     )
 
 
+def _counts(fetched: int, new: int = 0, changed: int = 0) -> dict:
+    """The counts of a sync that kept every row and had none rejected."""
+    return {
+        "fetched": fetched,
+        "kept": fetched,
+        "written": new + changed,
+        "new": new,
+        "changed": changed,
+        "rejected": 0,
+    }
+
+
 def _sync(crm, body: str) -> dict:
     return run_connector(SPEC, crm, http_client=_csv_client(body))
 
@@ -61,7 +73,7 @@ def _sync(crm, body: str) -> dict:
 
 def test_byte_order_mark_does_not_hide_the_first_column(crm):
     counts = _sync(crm, "\ufeffEmail,Name\na@x.test,A\nb@x.test,B\n")
-    assert counts == {"fetched": 2, "kept": 2, "written": 2}
+    assert counts == _counts(2, new=2)
 
 
 def test_html_after_a_byte_order_mark_is_still_not_csv():
@@ -73,7 +85,59 @@ def test_html_after_a_byte_order_mark_is_still_not_csv():
 def test_sync_that_keeps_no_fetched_row_is_an_error(crm):
     with pytest.raises(ValueError, match="kept none of 2"):
         _sync(crm, "E-mail,Name\na@x.test,A\nb@x.test,B\n")
-    assert _sync(crm, "Email,Name\n") == {"fetched": 0, "kept": 0, "written": 0}
+    assert _sync(crm, "Email,Name\n") == _counts(0)
+
+
+# ─── what counts as written ─────────────────────────────────────────
+
+
+def test_only_new_and_changed_leads_count_as_written(crm, monkeypatch):
+    body = "Email,Name,Phone\na@x.test,A,1\nb@x.test,B,2\n"
+    monkeypatch.setattr("crm.sqlite_adapter.utcnow_iso", lambda: "2026-01-01")
+    assert _sync(crm, body) == _counts(2, new=2)
+    monkeypatch.setattr("crm.sqlite_adapter.utcnow_iso", lambda: "2026-02-02")
+    assert _sync(crm, body) == _counts(2)
+    assert _sync(crm, "Email\nA@X.test\n") == _counts(1)  # nothing to compare
+    assert {r["updated_at"] for r in crm.list("leads")} == {"2026-01-01"}
+    body = body.replace("B,2", "B,3") + "c@x.test,C,4\n"
+    assert _sync(crm, body) == _counts(3, new=1, changed=1)
+    updated = {r["email"]: r["updated_at"] for r in crm.list("leads")}
+    assert updated["a@x.test"] == "2026-01-01"
+    assert updated["b@x.test"] == "2026-02-02"
+
+
+def test_a_value_stored_as_another_type_is_not_a_change(crm):
+    """The passthrough transform may hand over numbers; the column is text."""
+    for expected in (1, 0):
+        assert crm.upsert("leads", [{"email": "a@x.test", "phone": 5}], "email") == (
+            expected
+        )
+
+
+# ─── export encoding ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("encoding", "ctype", "warns"),
+    [
+        ("cp1252", "text/csv", True),
+        ("utf-8", "text/csv", False),
+        ("latin-1", "text/csv; charset=latin-1", False),
+    ],
+)
+def test_export_encoding(encoding, ctype, warns, caplog):
+    content = "Email,Name\na@x.test,José Peña\n".encode(encoding)
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, content=content, headers={"content-type": ctype}
+            )
+        )
+    )
+    (row,) = http_csv({"url": "https://p.test/x"}, client=client)
+    assert row["Name"] == "José Peña"
+    assert ("cp1252" in caplog.text) is warns
+    assert "Pe" not in caplog.text
 
 
 # ─── blank cells ────────────────────────────────────────────────────
@@ -140,11 +204,7 @@ def test_sync_that_only_meets_known_leads_is_not_an_error():
 
     client = _csv_client("Email,Name\na@x.test,A\n,B\n")
     spec = {**SPEC, "transform": {"kind": "leads_clean", "mapping": MAPPING}}
-    assert run_connector(spec, AllKnown(), http_client=client) == {
-        "fetched": 2,
-        "kept": 2,
-        "written": 0,
-    }
+    assert run_connector(spec, AllKnown(), http_client=client) == _counts(2)
 
 
 # ─── created_at ─────────────────────────────────────────────────────
