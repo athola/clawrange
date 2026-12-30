@@ -300,7 +300,7 @@ def _note_rate_limit(tier_name: str, resp: httpx.Response, run: _ChatRun) -> Non
     detail = provider_errors._get_rate_limit_detail(resp)
     run.failures[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
     run.resets.append((tier_name, reset_seconds))
-    llm._background_notify(
+    llm._log_tier_event(
         tier_name,
         f"Rate limited on {tier_name}"
         + (f"\nResets {reset}" if reset else "")
@@ -324,7 +324,7 @@ def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -
         ),
         kept=provider_errors._classify_failure(resp),
     )
-    llm._background_notify(
+    llm._log_tier_event(
         tier_name,
         f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
     )
@@ -352,7 +352,7 @@ async def _call_tier(
         )
     except TimeoutError:
         _count_failure(tier_name, reasons, f"no reply within {llm.PROVIDER_TIMEOUT}s")
-        llm._background_notify(tier_name, f"Timeout on {tier_name}")
+        llm._log_tier_event(tier_name, f"Timeout on {tier_name}")
         return None
 
 
@@ -394,9 +394,7 @@ async def _try_single_tier(tier: dict, run: _ChatRun) -> JSONResponse | None:
 
     except httpx.HTTPError as exc:
         _count_failure(tier_name, reasons, f"network error ({type(exc).__name__})")
-        llm._background_notify(
-            tier_name, f"Network error on {tier_name}: {describe(exc)}"
-        )
+        llm._log_tier_event(tier_name, f"Network error on {tier_name}: {describe(exc)}")
         return None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         # A 200 with a non-JSON body, an empty/odd `choices`, or a non-dict
@@ -1147,7 +1145,7 @@ async def _race_tiers(tiers: list[dict], run: _ChatRun) -> JSONResponse | None:
                     continue
                 if response is not None:
                     winner = tasks[task]
-                    await llm._notify_tier_change(winner)
+                    llm._remember_tier(winner)
                     return response
     finally:
         for task in tasks:
@@ -1168,7 +1166,7 @@ def _retry_wait(resets: RateLimits) -> int | None:
 async def _wait_for_reset(wait: int, run: _ChatRun) -> None:
     """Hold the request until the soonest reset, then reopen those tiers."""
     print(f"[PROXY] auto-retrying in {wait}s", flush=True)
-    llm._background_notify(
+    llm._log_tier_event(
         "auto-retry", f"All tiers rate-limited — auto-retrying in {wait}s"
     )
     if run.status_msg_id:
@@ -1249,7 +1247,7 @@ async def _handle_non_streaming(run: _ChatRun, _attempt: int = 0) -> JSONRespons
         available.remove(tier)
         response = await _try_single_tier(tier, run)
         if response is not None:
-            await llm._notify_tier_change(tier["name"])
+            llm._remember_tier(tier["name"])
             return response
         print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
 
@@ -1258,7 +1256,7 @@ async def _handle_non_streaming(run: _ChatRun, _attempt: int = 0) -> JSONRespons
         return winner
     if run.deferred:
         tier_name, response = run.deferred[0]
-        await llm._notify_tier_change(tier_name)
+        llm._remember_tier(tier_name)
         return response
 
     if _attempt == 0 and (wait := _retry_wait(run.resets)) is not None:

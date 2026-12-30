@@ -377,10 +377,10 @@ class TestFailureReporting:
             r = _chat(TestClient(app), "hello")
         assert "HTTP 404" in _reply(r)
 
-    def test_background_notify_logs_every_event(self, caplog):
+    def test_log_tier_event_logs_every_event(self, caplog):
         caplog.set_level(logging.INFO, logger="clawrange.llm_proxy")
-        llm._background_notify("claude-sub", "*Error* on `claude-sub` (HTTP 500)")
-        llm._background_notify("claude-sub", "*Error* on `claude-sub` (HTTP 502)")
+        llm._log_tier_event("claude-sub", "*Error* on `claude-sub` (HTTP 500)")
+        llm._log_tier_event("claude-sub", "*Error* on `claude-sub` (HTTP 502)")
         assert "HTTP 500" in caplog.text and "HTTP 502" in caplog.text
 
 

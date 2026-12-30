@@ -282,7 +282,7 @@ _notification_last_sent: dict[str, float] = {}
 _NOTIFICATION_DEBOUNCE_SECONDS = 120
 
 
-def _should_notify(tier_name: str) -> bool:
+def _alert_due(tier_name: str) -> bool:
     """Return True if enough time has passed since last notification for this tier."""
     now = time.monotonic()
     last = _notification_last_sent.get(tier_name)
@@ -292,7 +292,7 @@ def _should_notify(tier_name: str) -> bool:
     return True
 
 
-def _background_notify(tier_name: str, message: str) -> None:
+def _log_tier_event(tier_name: str, message: str) -> None:
     """Log a tier event (rate limit, error, switch). Never sends to Telegram.
 
     Telegram notifications go to the user's conversation chat and look like
@@ -305,7 +305,7 @@ def _background_notify(tier_name: str, message: str) -> None:
 
 async def _balance_guard_alert(remaining: float) -> None:
     """Tell the operator OpenRouter is out of credit (debounced)."""
-    if not _should_notify("balance-guard"):
+    if not _alert_due("balance-guard"):
         return
     with telegram.alert_source("balance-guard"):
         await telegram.notify(
@@ -934,11 +934,11 @@ def _extract_openrouter_citations(annotations: list[dict]) -> str:
 # ─── Tier Helpers ─────────────────────────────────────────────────
 
 
-async def _notify_tier_change(tier_name: str) -> None:
+def _remember_tier(tier_name: str) -> None:
     """Log a tier switch and remember the tier that served this request."""
     global _last_tier_used
     if _last_tier_used is not None and _last_tier_used != tier_name:
-        _background_notify(
+        _log_tier_event(
             f"tier-change:{_last_tier_used}:{tier_name}",
             f"Tier switch: {_last_tier_used} to {tier_name}",
         )

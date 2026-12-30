@@ -117,9 +117,8 @@ class TestProxyAuth:
         )
         assert r.status_code == 401
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_all_succeed)
-    def test_accepts_valid_token(self, _mock_call, _mock_bg, client):
+    def test_accepts_valid_token(self, _mock_call, client):
         _reset_state()
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
         assert r.status_code == 200
@@ -136,7 +135,7 @@ class TestProxyTierFallback:
     def setup_method(self):
         _reset_state()
 
-    @patch("llm._background_notify")
+    @patch("llm._log_tier_event")
     @patch("llm._call_provider", side_effect=_all_succeed)
     def test_all_succeed_returns_a_free_tier(self, mock_call, mock_bg, client):
         """With concurrent dispatch, any available free tier can win the race."""
@@ -148,22 +147,18 @@ class TestProxyTierFallback:
             assert "Error" not in call.args[1]
             assert "Rate limited" not in call.args[1]
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_openrouter_rate_limited)
-    def test_default_routes_to_claude_sub_skipping_openrouter(
-        self, mock_call, mock_bg, client
-    ):
+    def test_default_routes_to_claude_sub_skipping_openrouter(self, mock_call, client):
         """Default forces claude-sub; openrouter is never tried."""
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
         assert r.status_code == 200
         assert r.json()["_clawrange_tier"] == "claude-sub"
 
-    @patch("llm._background_notify")
     @patch("telegram.notify", new_callable=AsyncMock)
     @patch("llm._check_openrouter_balance", new_callable=AsyncMock)
     @patch("llm._call_provider", side_effect=_all_succeed)
     def test_zero_balance_routes_around_openrouter(
-        self, mock_call, mock_balance, mock_tg, _mock_bg, client
+        self, mock_call, mock_balance, mock_tg, client
     ):
         """A zero/negative balance blocks every OpenRouter model (free
         included) with 402s — skip the provider entirely so claude-sub
@@ -181,12 +176,11 @@ class TestProxyTierFallback:
         finally:
             llm._notification_last_sent.clear()
 
-    @patch("llm._background_notify")
     @patch("telegram.notify", new_callable=AsyncMock)
     @patch("llm._check_openrouter_balance", new_callable=AsyncMock)
     @patch("llm._call_provider", side_effect=_all_succeed)
     def test_balance_guard_notify_throttled(
-        self, mock_call, mock_balance, mock_tg, _mock_bg, client
+        self, mock_call, mock_balance, mock_tg, client
     ):
         """The skip notice fires at most once per debounce window, not
         once per skipped tier per request."""
@@ -209,9 +203,8 @@ class TestProxyTierFallback:
         finally:
             llm._notification_last_sent.clear()
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_all_rate_limited)
-    def test_all_tiers_exhausted_returns_synthetic(self, mock_call, mock_bg, client):
+    def test_all_tiers_exhausted_returns_synthetic(self, mock_call, client):
         """When all tiers are rate limited, return a friendly synthetic response."""
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
         assert r.status_code == 200
@@ -221,15 +214,13 @@ class TestProxyTierFallback:
         assert "rate-limited right now" in content
         assert "no tier answered" not in content
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_openrouter_502)
-    def test_tier1_500_falls_back(self, mock_call, _mock_bg, client):
+    def test_tier1_500_falls_back(self, mock_call, client):
         r = client.post("/v1/chat/completions", json=CHAT_BODY, headers=AUTH_HEADER)
         assert r.status_code == 200
         assert r.json()["_clawrange_tier"] == "claude-sub"
 
-    @patch("llm._background_notify")
-    def test_synthetic_response_stripped_from_history(self, _mock_bg, client):
+    def test_synthetic_response_stripped_from_history(self, client):
         """Synthetic 'on pause' messages in chat history must be stripped so the LLM
         doesn't parrot them back."""
         messages = [
@@ -260,8 +251,7 @@ class TestProxyTierFallback:
             assert sent_messages[-1]["role"] == "system"
             assert not any(m["role"] == "assistant" for m in sent_messages)
 
-    @patch("llm._background_notify")
-    def test_hallucinated_tool_calls_stripped_from_history(self, _mock_bg, client):
+    def test_hallucinated_tool_calls_stripped_from_history(self, client):
         """Assistant messages with hallucinated <exec> tags must be stripped."""
         messages = [
             {"role": "user", "content": "research some skills"},
@@ -286,11 +276,8 @@ class TestProxyTierFallback:
             assert sent_messages[-1]["role"] == "system"
             assert not any(m["role"] == "assistant" for m in sent_messages)
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider")
-    def test_reasoning_content_used_when_content_empty(
-        self, mock_call, _mock_bg, client
-    ):
+    def test_reasoning_content_used_when_content_empty(self, mock_call, client):
         """Reasoning models put output in reasoning_content — proxy merges
         it."""
         reasoning_body = {
@@ -316,11 +303,8 @@ class TestProxyTierFallback:
         assert "greet them" in content
         assert "reasoning_content" not in data["choices"][0]["message"]
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider")
-    def test_reasoning_content_used_when_content_null(
-        self, mock_call, _mock_bg, client
-    ):
+    def test_reasoning_content_used_when_content_null(self, mock_call, client):
         """Some providers return content: null — proxy merges reasoning_content."""
         reasoning_body = {
             "id": "test",
@@ -341,8 +325,7 @@ class TestProxyTierFallback:
         content = r.json()["choices"][0]["message"]["content"]
         assert "Analyzing" in content
 
-    @patch("llm._background_notify")
-    def test_colon_suffixed_tool_call_xml_is_stripped(self, _mock_bg):
+    def test_colon_suffixed_tool_call_xml_is_stripped(self):
         """Free-tier models hallucinate <tool_call:NAME>...</tool_call:NAME>
         when they get OpenAI tool schemas but the upstream doesn't support
         function calling. The closing tag is colon-suffixed too, which the
@@ -365,8 +348,7 @@ class TestProxyTierFallback:
         assert "msp-workflows" not in cleaned
         assert "Let me gather real data" in cleaned
 
-    @patch("llm._background_notify")
-    def test_colon_suffixed_tool_call_preserves_text_between_blocks(self, _mock_bg):
+    def test_colon_suffixed_tool_call_preserves_text_between_blocks(self):
         """The proper fix matches both <tool_call:NAME>...</tool_call:NAME>
         so prose between hallucinated blocks survives. The catch-all
         unclosed-tag fallback alone would nuke everything after the first
@@ -388,8 +370,7 @@ class TestProxyTierFallback:
         assert "Done" in cleaned
         assert "tool_call" not in cleaned
 
-    @patch("llm._background_notify")
-    def test_hallucinated_tool_call_response_falls_to_next_tier(self, _mock_bg, client):
+    def test_hallucinated_tool_call_response_falls_to_next_tier(self, client):
         """When a tier returns *only* hallucinated <tool_call:NAME> XML
         (the John-117 ops-task failure mode), sanitization empties the
         response and the race must skip to the next tier — not return the
@@ -431,10 +412,7 @@ class TestProxyTierFallback:
             assert data["_clawrange_tier"] == "claude-sub"
             assert "Stack is healthy" in data["choices"][0]["message"]["content"]
 
-    @patch("llm._background_notify")
-    def test_anti_hallucination_injected_even_when_tools_present(
-        self, _mock_bg, client
-    ):
+    def test_anti_hallucination_injected_even_when_tools_present(self, client):
         """The original gate skipped anti-hallucination when body.tools
         existed, trusting the model to use real function calls. Free-tier
         upstreams fake tool calls instead — the rule must always run, with
@@ -463,8 +441,7 @@ class TestProxyTierFallback:
             last = sent_messages[-1]["content"].lower()
             assert "tool_call" in last or "xml" in last or "bracket" in last
 
-    @patch("llm._background_notify")
-    def test_garbled_response_falls_to_next_tier(self, _mock_bg, client):
+    def test_garbled_response_falls_to_next_tier(self, client):
         """If a tier returns garbled (no-space) text, skip it and try next."""
         garbled_body = {
             "id": "test",
@@ -504,8 +481,7 @@ class TestProxyBodyAllowlist:
     def setup_method(self):
         _reset_state()
 
-    @patch("llm._background_notify")
-    def test_strips_dangerous_fields_but_keeps_tools(self, _mock_bg, client):
+    def test_strips_dangerous_fields_but_keeps_tools(self, client):
         """Dangerous fields (model override, route) are stripped.
         tools/tool_choice are allowed through for heartbeat tool use."""
         mock_caller = AsyncMock(return_value=_mock_response(200))
@@ -537,8 +513,7 @@ class TestProxyCircuitBreaker:
     def setup_method(self):
         _reset_state()
 
-    @patch("llm._background_notify")
-    def test_rate_limit_trips_circuit_immediately(self, _mock_bg, client):
+    def test_rate_limit_trips_circuit_immediately(self, client):
         """A single 429 should trip the circuit — no need for 3 failures.
 
         With concurrent racing, OpenRouter-free still serves when claude-sub is tripped.
@@ -563,8 +538,7 @@ class TestProxyCircuitBreaker:
             assert "_clawrange_tier" in r.json()  # real response, not synthetic
             assert call_count["sub"] == 1  # NOT called again
 
-    @patch("llm._background_notify")
-    def test_transient_errors_still_need_threshold(self, _mock_bg, client):
+    def test_transient_errors_still_need_threshold(self, client):
         """Non-rate-limit errors should require CIRCUIT_FAILURE_THRESHOLD failures.
 
         With concurrent racing, OpenRouter-free serves while claude-sub accumulates
@@ -759,21 +733,21 @@ class TestNotificationDebouncing:
         _reset_state()
 
     def test_first_call_allows_notification(self):
-        from llm import _should_notify
+        from llm import _alert_due
 
-        assert _should_notify("test-tier") is True
+        assert _alert_due("test-tier") is True
 
     def test_immediate_repeat_is_debounced(self):
-        from llm import _should_notify
+        from llm import _alert_due
 
-        _should_notify("test-tier")  # first call — allowed
-        assert _should_notify("test-tier") is False  # debounced
+        _alert_due("test-tier")  # first call — allowed
+        assert _alert_due("test-tier") is False  # debounced
 
     def test_different_tiers_are_independent(self):
-        from llm import _should_notify
+        from llm import _alert_due
 
-        _should_notify("tier-a")
-        assert _should_notify("tier-b") is True  # different tier, not debounced
+        _alert_due("tier-a")
+        assert _alert_due("tier-b") is True  # different tier, not debounced
 
     def test_debounce_expires(self):
         import llm
@@ -783,7 +757,7 @@ class TestNotificationDebouncing:
         llm._notification_last_sent["test-tier"] = (
             time.monotonic() - llm._NOTIFICATION_DEBOUNCE_SECONDS - 1
         )
-        assert llm._should_notify("test-tier") is True
+        assert llm._alert_due("test-tier") is True
 
     def test_debounce_expires_on_freshly_booted_host(self, monkeypatch):
         import llm
@@ -792,7 +766,7 @@ class TestNotificationDebouncing:
         llm._notification_last_sent["test-tier"] = (
             50.0 - llm._NOTIFICATION_DEBOUNCE_SECONDS - 1
         )
-        assert llm._should_notify("test-tier") is True
+        assert llm._alert_due("test-tier") is True
 
 
 # ─── Auto-Retry ──────────────────────────────────────────────────
@@ -826,9 +800,8 @@ class TestAutoRetry:
     def setup_method(self):
         _reset_state()
 
-    @patch("llm._background_notify")
     @patch("llm_proxy.asyncio.sleep", new_callable=AsyncMock)
-    def test_auto_retries_on_short_rate_limit(self, mock_sleep, _mock_bg, client):
+    def test_auto_retries_on_short_rate_limit(self, mock_sleep, client):
         """When ALL free tiers 429 with short reset, proxy waits and retries."""
         attempt = {"n": 0}
 
@@ -848,8 +821,7 @@ class TestAutoRetry:
             assert "_clawrange_tier" in r.json()  # real response, not synthetic
             mock_sleep.assert_awaited_once_with(5)
 
-    @patch("llm._background_notify")
-    def test_no_retry_when_reset_too_long(self, _mock_bg, client):
+    def test_no_retry_when_reset_too_long(self, client):
         """When reset time exceeds MAX_AUTO_RETRY_WAIT, return synthetic immediately."""
 
         async def mock_call(provider, models, body, api_key, deadline=None):
@@ -865,9 +837,8 @@ class TestAutoRetry:
             assert "rate-limited right now" in content
             assert "no tier answered" not in content
 
-    @patch("llm._background_notify")
     @patch("llm_proxy.asyncio.sleep", new_callable=AsyncMock)
-    def test_retry_fails_returns_synthetic(self, mock_sleep, _mock_bg, client):
+    def test_retry_fails_returns_synthetic(self, mock_sleep, client):
         """If retry also fails, return synthetic response (no infinite loop)."""
 
         async def mock_call(provider, models, body, api_key, deadline=None):
@@ -896,8 +867,7 @@ class TestConcurrentDispatch:
     def setup_method(self):
         _reset_state()
 
-    @patch("llm._background_notify")
-    def test_slow_tier_loses_to_fast_tier(self, _mock_bg, client):
+    def test_slow_tier_loses_to_fast_tier(self, client):
         """When one tier is slow and another is fast, the fast one wins."""
         import asyncio
 
@@ -912,8 +882,7 @@ class TestConcurrentDispatch:
             assert r.status_code == 200
             assert r.json()["_clawrange_tier"] == "claude-sub"
 
-    @patch("llm._background_notify")
-    def test_request_deadline_returns_synthetic(self, _mock_bg, client):
+    def test_request_deadline_returns_synthetic(self, client):
         """When all tiers exceed the request deadline, return a timeout response."""
         import asyncio
 
@@ -936,8 +905,7 @@ class TestConcurrentDispatch:
         finally:
             __import__("llm_proxy").REQUEST_DEADLINE = original_deadline
 
-    @patch("llm._background_notify")
-    def test_one_tier_fails_other_succeeds(self, _mock_bg, client):
+    def test_one_tier_fails_other_succeeds(self, client):
         """When one tier errors and another succeeds, the success wins."""
 
         async def mock_call(provider, models, body, api_key, deadline=None):
@@ -1114,8 +1082,7 @@ class TestNonAnswerDetection:
 
     @patch.dict("os.environ", FAKE_ENV)
     @patch("auth.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm._background_notify")
-    def test_non_answer_falls_to_next_tier(self, _mock_bg, client):
+    def test_non_answer_falls_to_next_tier(self, client):
         """If one tier returns a deferral, the other tier's response wins."""
         _reset_state()
 
@@ -1607,9 +1574,8 @@ class TestStreamingReturnsSSE:
     def setup_method(self):
         _reset_state()
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_all_succeed)
-    def test_stream_request_returns_sse(self, _mock_call, _mock_bg, client):
+    def test_stream_request_returns_sse(self, _mock_call, client):
         """A stream=true request should return text/event-stream with valid SSE."""
         r = client.post(
             "/v1/chat/completions",
@@ -1620,9 +1586,8 @@ class TestStreamingReturnsSSE:
         assert r.headers["content-type"].startswith("text/event-stream")
         assert "data: [DONE]" in r.text
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_all_succeed)
-    def test_non_stream_request_returns_json(self, _mock_call, _mock_bg, client):
+    def test_non_stream_request_returns_json(self, _mock_call, client):
         """A stream=false request should return regular JSON."""
         r = client.post(
             "/v1/chat/completions",
@@ -1633,8 +1598,7 @@ class TestStreamingReturnsSSE:
         assert r.headers["content-type"].startswith("application/json")
         assert "choices" in r.json()
 
-    @patch("llm._background_notify")
-    def test_stream_sanitizes_garbled_and_tool_tags(self, _mock_bg, client):
+    def test_stream_sanitizes_garbled_and_tool_tags(self, client):
         """Streaming requests get full sanitization (garbled + tool tag removal)."""
         garbled_tool_body = {
             "id": "test",
@@ -2258,7 +2222,7 @@ class TestBalanceCache:
 
 
 class TestShouldNotify:
-    """GIVEN the _should_notify debounce guard
+    """GIVEN the _alert_due debounce guard
     WHEN called for a tier
     THEN it should allow the first call and suppress duplicates within the interval."""
 
@@ -2268,33 +2232,33 @@ class TestShouldNotify:
     def test_first_call_returns_true(self):
         import llm
 
-        assert llm._should_notify("test-tier") is True
+        assert llm._alert_due("test-tier") is True
 
     def test_second_call_within_interval_returns_false(self):
         import llm
 
-        llm._should_notify("test-tier")
-        assert llm._should_notify("test-tier") is False
+        llm._alert_due("test-tier")
+        assert llm._alert_due("test-tier") is False
 
     def test_different_tiers_are_independent(self):
         import llm
 
-        assert llm._should_notify("tier-a") is True
-        assert llm._should_notify("tier-b") is True
+        assert llm._alert_due("tier-a") is True
+        assert llm._alert_due("tier-b") is True
         # tier-a still suppressed
-        assert llm._should_notify("tier-a") is False
+        assert llm._alert_due("tier-a") is False
 
     def test_allows_after_debounce_expires(self):
         import time
 
         import llm
 
-        llm._should_notify("test-tier")
+        llm._alert_due("test-tier")
         # Fake the timestamp to be in the past
         llm._notification_last_sent["test-tier"] = (
             time.monotonic() - llm._NOTIFICATION_DEBOUNCE_SECONDS - 1
         )
-        assert llm._should_notify("test-tier") is True
+        assert llm._alert_due("test-tier") is True
 
 
 # ─── Rate Limit Detail Extraction ────────────────────────────────
@@ -2445,7 +2409,7 @@ class TestGetResetSeconds:
 
 class TestNotifyTierChange:
     """GIVEN the tier tracking state
-    WHEN _notify_tier_change is called
+    WHEN _remember_tier is called
     THEN it should update _last_tier_used and log transitions."""
 
     def setup_method(self):
@@ -2455,40 +2419,36 @@ class TestNotifyTierChange:
         llm._last_tier_used = None
 
     def test_sets_initial_tier(self):
-        import asyncio
 
         import llm
 
-        asyncio.run(llm._notify_tier_change("openrouter-free"))
+        llm._remember_tier("openrouter-free")
         assert llm._last_tier_used == "openrouter-free"
 
     def test_updates_on_change(self):
-        import asyncio
 
         import llm
 
         llm._last_tier_used = "openrouter-free"
-        asyncio.run(llm._notify_tier_change("claude-sub"))
+        llm._remember_tier("claude-sub")
         assert llm._last_tier_used == "claude-sub"
 
     def test_same_tier_no_notification(self):
-        import asyncio
 
         import llm
 
         llm._last_tier_used = "claude-sub"
-        with patch.object(llm, "_background_notify") as mock_bg:
-            asyncio.run(llm._notify_tier_change("claude-sub"))
+        with patch.object(llm, "_log_tier_event") as mock_bg:
+            llm._remember_tier("claude-sub")
         mock_bg.assert_not_called()
 
     def test_different_tier_triggers_notification(self):
-        import asyncio
 
         import llm
 
         llm._last_tier_used = "openrouter-free"
-        with patch.object(llm, "_background_notify") as mock_bg:
-            asyncio.run(llm._notify_tier_change("claude-sub"))
+        with patch.object(llm, "_log_tier_event") as mock_bg:
+            llm._remember_tier("claude-sub")
         mock_bg.assert_called_once()
         assert "openrouter-free" in mock_bg.call_args.args[1]
         assert "claude-sub" in mock_bg.call_args.args[1]
@@ -3760,11 +3720,8 @@ class TestAntiHallucinationTrailer:
     def setup_method(self):
         _reset_state()
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_all_succeed)
-    def test_trailing_message_blocks_fake_tool_syntax(
-        self, mock_call, _mock_bg, client
-    ):
+    def test_trailing_message_blocks_fake_tool_syntax(self, mock_call, client):
         """
         GIVEN a chat request without tool schemas
         WHEN the proxy forwards the request
@@ -3790,11 +3747,8 @@ class TestAntiHallucinationTrailer:
         assert "zero tools" not in content.lower()
 
     @pytest.mark.parametrize("tools", [False, True])
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_all_succeed)
-    def test_trailer_carries_registry_command_hints(
-        self, mock_call, _mock_bg, client, tools
-    ):
+    def test_trailer_carries_registry_command_hints(self, mock_call, client, tools):
         """
         GIVEN "add these todos" sent as chat, not as /todo
         WHEN it reaches the model
@@ -3812,10 +3766,9 @@ class TestAntiHallucinationTrailer:
         # TR-024: the model learns where granted files are and how to ask.
         assert "granted/INDEX.md" in content and "make grant" in content
 
-    @patch("llm._background_notify")
     @patch("llm._call_provider", side_effect=_all_succeed)
     def test_trailing_message_present_with_tools_demands_openai_format(
-        self, mock_call, _mock_bg, client
+        self, mock_call, client
     ):
         """
         GIVEN a chat request that includes a tools schema
@@ -5167,8 +5120,7 @@ class TestSearchReasoningBudget:
 class TestAutoRetryPopsOnlyElapsedTiers:
     @patch.dict("os.environ", FAKE_ENV)
     @patch("auth.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm._background_notify")
-    def test_long_reset_tier_stays_tripped(self, _bg, client):
+    def test_long_reset_tier_stays_tripped(self, client):
         _reset_state()
         phase = {"retry": False}
         retry_providers: list[str] = []
@@ -5397,7 +5349,7 @@ class TestLowUptimeClock:
 
     def test_notification_not_debounced_on_fresh_host(self, monkeypatch):
         self._fake_time(monkeypatch)
-        assert llm._should_notify("fresh-tier") is True
+        assert llm._alert_due("fresh-tier") is True
 
     @patch.dict("os.environ", FAKE_ENV)
     def test_balance_checked_on_fresh_host(self, monkeypatch):
@@ -5527,8 +5479,7 @@ class TestBridgeErrorCodes:
 
     @patch.dict("os.environ", FAKE_ENV)
     @patch("auth.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm._background_notify")
-    def test_chat_skip_is_not_a_breaker_failure(self, _bg, client):
+    def test_chat_skip_is_not_a_breaker_failure(self, client):
         tried: dict[str, int] = {}
 
         async def fake(provider, models, body, api_key, deadline=None):
@@ -5546,8 +5497,7 @@ class TestBridgeErrorCodes:
 
     @patch.dict("os.environ", FAKE_ENV)
     @patch("auth.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm._background_notify")
-    def test_chat_reason_names_the_bridge_code(self, _bg, client):
+    def test_chat_reason_names_the_bridge_code(self, client):
         """The 'no tier answered' reply names an expired login, not HTTP 503."""
 
         async def fake(provider, models, body, api_key, deadline=None):
@@ -5631,8 +5581,7 @@ class TestPreferredTier:
 
     @patch.dict("os.environ", FAKE_ENV)
     @patch("auth.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm._background_notify")
-    def test_subscription_answers_alone_when_healthy(self, _bg, client):
+    def test_subscription_answers_alone_when_healthy(self, client):
         async def fake(provider):
             return _mock_response(200)
 
@@ -5642,8 +5591,7 @@ class TestPreferredTier:
 
     @patch.dict("os.environ", FAKE_ENV)
     @patch("auth.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm._background_notify")
-    def test_rate_limited_subscription_falls_back_then_is_skipped(self, _bg, client):
+    def test_rate_limited_subscription_falls_back_then_is_skipped(self, client):
         async def fake(provider):
             if provider == "claude-sub":
                 return _mock_response(429, SUB_USAGE_LIMIT)
@@ -5657,8 +5605,7 @@ class TestPreferredTier:
 
     @patch.dict("os.environ", FAKE_ENV)
     @patch("auth.PROXY_AUTH_TOKEN", "test-token")
-    @patch("llm._background_notify")
-    def test_busy_subscription_falls_back_without_tripping(self, _bg, client):
+    def test_busy_subscription_falls_back_without_tripping(self, client):
         async def fake(provider):
             if provider == "claude-sub":
                 return _bridge_error(503, "busy")
@@ -5690,7 +5637,7 @@ def test_tier_network_notice_names_an_error_without_a_message():
     tier = llm.CONFIG["tiers"][0]
     with (
         patch("llm._call_provider", AsyncMock(side_effect=httpx.ConnectError(""))),
-        patch("llm._background_notify") as notify,
+        patch("llm._log_tier_event") as notify,
     ):
         out = asyncio.run(
             llm_proxy._try_single_tier(tier, llm_proxy._ChatRun({"messages": []}))

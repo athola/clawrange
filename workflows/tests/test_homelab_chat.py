@@ -412,7 +412,6 @@ def test_homelab_turns_are_dropped_from_forwarded_history(rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -444,7 +443,6 @@ def test_homelab_turns_in_list_content_are_dropped_too(rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -980,7 +978,6 @@ def test_todo_turns_are_dropped_from_forwarded_history(todo_rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     messages = [
         {"role": "user", "content": "/todo buy a surprise ring\nbread"},
