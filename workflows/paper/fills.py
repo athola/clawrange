@@ -51,7 +51,7 @@ def _fit_buys(
     """Decide how much of each wanted buy (dollar notional) to place when
     ``cash`` cannot cover every buy plus its cost (``notional * cost_rate``).
 
-    ``wanted`` is in target order. The result maps the same assets to the
+    ``wanted`` is in asset order. The result maps the same assets to the
     notional to actually buy, each between 0 and its wanted amount, with
     ``sum(n * (1 + cost_rate)) <= cash``. When cash is enough, return
     ``wanted`` unchanged. Cent rounding is handled by the caller.
@@ -77,7 +77,9 @@ def rebalance(
     """Trade only the difference to ``target`` at ``prices`` (the fill bar's
     raw open). Sells run first so their proceeds fund the buys."""
     rate = Decimal(cost_bps) / Decimal(10000)
-    assets = list(target) + [a for a in state.holdings if a not in target]
+    # Sorted: the buys share the last cents in this order, and a target read
+    # back from the store has lost the profile's own.
+    assets = sorted({*target, *state.holdings})
     value = _value(state, prices)
     goal = {
         a: _goal_qty(value, target.get(a, Fraction(0)), prices[a], places)

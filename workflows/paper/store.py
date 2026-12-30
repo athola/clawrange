@@ -81,22 +81,31 @@ def _insert_events(
 
 def _events(conn: sqlite3.Connection, track: str) -> list[dict[str, Any]]:
     cur = conn.execute(
-        "SELECT id, bar_date, event, payload FROM paper_events"
+        "SELECT id, entry_ts, bar_date, event, payload FROM paper_events"
         " WHERE track=? ORDER BY id",
         (track,),
     )
     return [
-        {"id": i, "bar_date": d, "event": e, "payload": json.loads(p)}
-        for i, d, e, p in cur.fetchall()
+        {
+            "id": i,
+            "entry_ts": ts,
+            "bar_date": d,
+            "event": e,
+            "payload": json.loads(p),
+        }
+        for i, ts, d, e, p in cur.fetchall()
     ]
 
 
 def _tracks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     cur = conn.execute(
-        "SELECT track, rule_hash, bar_date FROM paper_events"
+        "SELECT id, track, rule_hash, bar_date FROM paper_events"
         " WHERE event='register' ORDER BY id"
     )
-    return [{"track": t, "rule_hash": h, "start": d} for t, h, d in cur.fetchall()]
+    return [
+        {"id": i, "track": t, "rule_hash": h, "start": d}
+        for i, t, h, d in cur.fetchall()
+    ]
 
 
 def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:

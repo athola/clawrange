@@ -57,9 +57,11 @@ def _fetch(published: date, *, skip=(), weekly=weekly_from_daily, edit=None):
 
 
 async def _run(db, today: date, fetch):
-    out = await service.run_sleeves(
-        db, _cfg(), today_et=today, tiingo_key="k", tiingo=fetch
-    )
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(store, "utcnow_iso", lambda: f"{today}T10:30:00+00:00")
+        out = await service.run_sleeves(
+            db, _cfg(), today_et=today, tiingo_key="k", tiingo=fetch
+        )
     (result,) = out.values()
     return result
 
@@ -288,14 +290,16 @@ def test_a_traded_coin_cannot_be_declared_stable(coin):
 
 
 def test_rule_hashes_of_registered_sleeves_are_unchanged():
+    """These change only with FILL_MODEL_VERSION or RULE_ENGINE_VERSION: any
+    other change would start new tracks by accident."""
     cfg = models.parse_config(PAPER_BLOCK)
     assert cfg is not None
     assert {s.name: s.rule_hash for s in cfg.sleeves} == PINNED_RULES
 
 
 PINNED_RULES = {
-    "crypto-trend": "4379f8a7c521c1cbce06249a720aeb15dc1b89daa6bb8dd79d9d278fae12f5df",
+    "crypto-trend": "5c02a3432617095197bba45feba9a673b348a93b18bb5e8086590cbb603594f8",
     "etf-dual-momentum": (
-        "8e71fff98ac7381c94668c576bd8a52b08bcff052ea6dd67d7672da567536b40"
+        "4ca841b7b12f211671666d159e60aa1af4f1f2769f035efcc4202e4fecac576e"
     ),
 }
