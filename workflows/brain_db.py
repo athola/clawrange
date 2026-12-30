@@ -449,7 +449,8 @@ class BrainDB:
             );
 
             -- One value per name, for state a source keeps between runs
-            -- (the newest Reddit post id the web search has returned).
+            -- (the newest Reddit post id the web search has returned), and
+            -- what the owner deleted (see was_removed).
             CREATE TABLE IF NOT EXISTS source_marks (
                 name       TEXT PRIMARY KEY,
                 value      TEXT NOT NULL,
@@ -1485,6 +1486,7 @@ class BrainDB:
                 now,
             ),
         )
+        self._note_removal("project", slug, removed=False)
         self._conn.commit()
         result = self.get_project(slug)
         assert result is not None, "project not found after write"
@@ -1492,6 +1494,8 @@ class BrainDB:
 
     def delete_project(self, slug: str) -> bool:
         cursor = self._conn.execute("DELETE FROM projects WHERE slug = ?", (slug,))
+        if cursor.rowcount:
+            self._note_removal("project", slug, removed=True)
         self._conn.commit()
         return cursor.rowcount > 0
 
@@ -1549,6 +1553,7 @@ class BrainDB:
                  updated_at=excluded.updated_at""",
             (schedule_id, name, kind, cron, json.dumps(kwargs or {}), now, now),
         )
+        self._note_removal("schedule", schedule_id, removed=False)
         self._conn.commit()
         result = self.get_schedule(schedule_id)
         assert result is not None, "schedule not found after write"
@@ -1581,6 +1586,8 @@ class BrainDB:
         cursor = self._conn.execute(
             "DELETE FROM schedules WHERE id = ?", (schedule_id,)
         )
+        if cursor.rowcount:
+            self._note_removal("schedule", schedule_id, removed=True)
         self._conn.commit()
         return cursor.rowcount > 0
 
@@ -1699,6 +1706,23 @@ class BrainDB:
             (name, value, utcnow_iso()),
         )
         self._conn.commit()
+
+    def _note_removal(self, kind: str, key: str, *, removed: bool) -> None:
+        """Remember that the owner deleted a project or schedule, or forget it
+        because it exists again. Part of the caller's transaction."""
+        name = f"removed:{kind}:{key}"
+        self._conn.execute("DELETE FROM source_marks WHERE name = ?", (name,))
+        if removed:
+            now = utcnow_iso()
+            self._conn.execute(
+                "INSERT INTO source_marks (name, value, updated_at) VALUES (?, ?, ?)",
+                (name, now, now),
+            )
+
+    def was_removed(self, kind: str, key: str) -> bool:
+        """Whether the owner deleted this project or schedule, so seeding must
+        not bring it back."""
+        return self.get_mark(f"removed:{kind}:{key}") is not None
 
     def prune_scan_cache(self, max_age_days: int = 14) -> int:
         now = datetime.now(UTC)

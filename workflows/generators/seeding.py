@@ -4,6 +4,7 @@ tenant profile. Called by the app's startup, not by a schedule.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 
@@ -22,17 +23,28 @@ logger = logging.getLogger("clawrange.generators")
 # (CLAWRANGE_PROFILE, default "starter", which seeds nothing).
 
 
+def _deleted(brain_db, kind: str, key: str) -> bool:
+    """Whether the owner deleted this seed; adding it again undoes that."""
+    if not brain_db.was_removed(kind, key):
+        return False
+    logger.info("seed: %s %s was deleted by the owner, not created", kind, key)
+    return True
+
+
 def _seed_schedules_from_profile(brain_db, profile) -> list[dict]:
     """Idempotently register the profile's baseline schedules.
 
     Only inserts when the schedule_id is missing so hand-edits to cron,
-    kwargs, or paused state via the /sched API survive reboots. A name the
+    kwargs, or paused state via the /sched API survive reboots, and never one
+    the owner deleted. A name the
     operator already uses for another schedule skips only that one: this
     runs in startup, where raising would keep the API that can undo it down.
     """
     out: list[dict] = []
     for spec in profile.schedules:
         existing = brain_db.get_schedule(spec["id"])
+        if existing is None and _deleted(brain_db, "schedule", spec["id"]):
+            continue
         if existing is None:
             try:
                 row = brain_db.upsert_schedule(
@@ -57,6 +69,23 @@ def _seed_schedules_from_profile(brain_db, profile) -> list[dict]:
     return out
 
 
+def _unpin_reflections(brain_db, profile) -> None:
+    """Let stored persona_reflect schedules follow the active profile.
+
+    Rows written by older versions name the profile that seeded them. After a
+    switch to a copy, proposals went to the old name, where none can be
+    approved.
+    """
+    for row in brain_db.list_schedules():
+        if row["kind"] != "persona_reflect":
+            continue
+        kwargs = json.loads(row.get("kwargs") or "{}")
+        if kwargs.pop("profile_name", profile.name) != profile.name:
+            brain_db.upsert_schedule(
+                row["id"], row["name"], row["kind"], row["cron"], kwargs
+            )
+
+
 def seed_from_profile(brain_db, profile) -> list[dict]:
     """Idempotently seed projects + schedules from a tenant profile.
 
@@ -69,6 +98,8 @@ def seed_from_profile(brain_db, profile) -> list[dict]:
     out: list[dict] = []
     for spec in profile.projects:
         existing = brain_db.get_project(spec["slug"])
+        if existing is None and _deleted(brain_db, "project", spec["slug"]):
+            continue
         if existing is None:
             try:
                 row = brain_db.upsert_project(
@@ -95,6 +126,10 @@ def seed_from_profile(brain_db, profile) -> list[dict]:
         else:
             out.append(existing)
     _seed_schedules_from_profile(brain_db, profile)
+    try:
+        _unpin_reflections(brain_db, profile)
+    except Exception as exc:  # never crash boot on one bad row
+        logger.warning("seed_from_profile: reflection schedules: %s", exc)
 
     # Seed approved persona learnings from the profile's learned.yaml overlay
     # (the git-portable projection of the brain's approved meta-learnings).

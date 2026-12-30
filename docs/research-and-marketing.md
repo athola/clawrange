@@ -239,7 +239,9 @@ The bridge has zero dependencies beyond Python stdlib and the
 ## Marketing Orchestrator (extended)
 
 The `marketing` profile seeds five projects on first boot of the
-workflows service (the default `starter` profile seeds none):
+workflows service (the default `starter` profile seeds none). A seeded
+project or schedule that you delete is not seeded again; to have it back,
+add it with the same slug or id. The five projects:
 
 | Slug | Purpose | Key subreddits |
 |------|---------|----------------|
