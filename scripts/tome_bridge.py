@@ -35,6 +35,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import logging
 import os
@@ -65,9 +66,15 @@ MAX_TOPIC_CHARS = 300
 MAX_RESULT_CHARS = 8000
 
 # Workflows API failures that must not escape a pass: HTTPError and URLError
-# (connection refused, DNS), TimeoutError/ConnectionResetError (OSError), and
-# a non-JSON body (json.JSONDecodeError is a ValueError).
-NETWORK_ERRORS = (urllib.error.URLError, OSError, ValueError)
+# (connection refused, DNS), TimeoutError/ConnectionResetError (OSError), a
+# reply cut off in the middle (HTTPException), and a non-JSON body
+# (json.JSONDecodeError is a ValueError).
+NETWORK_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    OSError,
+    ValueError,
+)
 # Posting the result is the step that loses work if it fails, so retry it
 # with bounded backoff (2s, 4s, 8s, 16s: about 30s in total).
 COMPLETE_ATTEMPTS = 5
@@ -84,10 +91,12 @@ _PROMPT_SYNTAX = str.maketrans(
     {"@": "(at)", "\uff20": "(at)", "\ufe6b": "(at)", "`": "'"}
 )
 
-_TOME_PATTERNS = (
-    re.compile(r"^research:tome:\s*(?P<topic>.+)$", re.IGNORECASE),
-    re.compile(r"^\[research:tome\]\s*(?P<topic>.+)$", re.IGNORECASE),
-    re.compile(r"^research via tome:\s*(?P<topic>.+)$", re.IGNORECASE),
+# The heartbeat leaves every task with one of these openings to the bridge
+# (research_router.TOME_TASK), so take a topic of several lines or none too:
+# topic_problem closes it with the reason.
+_TOME_PATTERNS = tuple(
+    re.compile(opening + r"\s*(?P<topic>.*)$", re.IGNORECASE | re.DOTALL)
+    for opening in (r"^research:tome:", r"^\[research:tome\]", r"^research via tome:")
 )
 
 
@@ -109,10 +118,12 @@ def extract_topic(description: str) -> str | None:
 
 def topic_problem(topic: str) -> str | None:
     """Why ``topic`` is unsafe to hand to Claude, or None when it is fine."""
+    if not topic:
+        return "no topic given"
     if len(topic) > MAX_TOPIC_CHARS:
         return f"longer than {MAX_TOPIC_CHARS} characters"
     if _UNSAFE_CHARS.search(topic):
-        return "contains control characters"
+        return "contains a line break or another control character"
     return None
 
 
