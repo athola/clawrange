@@ -579,11 +579,12 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
                 _failures()[tier_name] = _breaker_open_reason(tier_name)
                 continue
             inflight[:] = [tier_name]
-            text = await _background_attempt(
-                tier_name, tier["provider"], tier["models"], prompt, max_tokens, budget
+            body = _prompt_body(prompt, max_tokens)
+            resp = await _send_background(
+                tier_name, tier["provider"], tier["models"], body, budget
             )
             inflight.clear()
-            if text:
+            if resp is not None and (text := _reply_text(tier_name, resp)):
                 return text
         return None
 
@@ -603,46 +604,27 @@ async def _llm_call_tiers(prompt: str, max_tokens: int) -> str | None:
         return None
 
 
-def _prompt_body(prompt: str, max_tokens: int) -> dict:
-    """Chat body for a single-prompt background call."""
+def _prompt_body(prompt: str, max_tokens: int, **extra: Any) -> dict:
+    """Chat body for a single-prompt background call. ``extra`` are OpenRouter's
+    own fields (``reasoning``, ``plugins``); one that is None is left out."""
     return {
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.7,
+        **{key: value for key, value in extra.items() if value is not None},
     }
 
 
-async def _background_attempt(
-    tier_name: str,
-    provider: str,
-    models: list[str],
-    prompt: str,
-    max_tokens: int,
-    timeout: float,
-    citations: bool = False,
-    reasoning: dict | None = None,
-    plugins: list[dict] | None = None,
-    annotations_out: list[dict] | None = None,
-) -> str | None:
-    """One background provider call: send, parse, log and update the breaker.
+async def _send_background(
+    tier_name: str, provider: str, models: list[str], body: dict, timeout: float
+) -> httpx.Response | None:
+    """One background provider call: its 200, or None after logging why (tier,
+    HTTP status and the first 200 chars of the body).
 
-    `reasoning` is OpenRouter's reasoning control, sent as given when set;
-    `plugins` is sent as OpenRouter's `plugins` list when set.
-
-    With `annotations_out`, each `url_citation` on the reply is appended to
-    it, and the reply is a success when it cited a page, whatever its text:
-    the caller wants the cited pages, not the prose.
-
-    Returns the reply text, or None after logging why (tier, HTTP status and
-    the first 200 chars of the body). Every failure counts against the
-    tier's breaker; a timeout is a failure too.
+    Every failure counts against the tier's breaker; a timeout is one too.
+    What a 200 is worth is for `_reply_text` or `_cited_pages` to say.
     """
     api_key = os.getenv(CONFIG["providers"][provider]["env_key"], "")
-    body = _prompt_body(prompt, max_tokens)
-    if reasoning is not None:
-        body["reasoning"] = reasoning
-    if plugins is not None:
-        body["plugins"] = plugins
     try:
         resp = await asyncio.wait_for(
             _call_provider(provider, models, body, api_key, deadline=timeout),
@@ -663,7 +645,7 @@ async def _background_attempt(
     if resp.status_code != 200:
         _note_bad_status(tier_name, resp)
         return None
-    return _accept_background_reply(tier_name, resp, citations, annotations_out)
+    return resp
 
 
 def _note_bad_status(tier_name: str, resp: httpx.Response) -> None:
@@ -685,47 +667,38 @@ def _note_bad_status(tier_name: str, resp: httpx.Response) -> None:
     )
 
 
-def _accept_background_reply(
-    tier_name: str,
-    resp: httpx.Response,
-    citations: bool,
-    annotations_out: list[dict] | None,
+# What reading a reply of the wrong shape raises.
+_MALFORMED = (ValueError, LookupError, TypeError, AttributeError)
+
+
+def _fail_malformed(tier_name: str, resp: httpx.Response, exc: Exception) -> None:
+    logger.warning(
+        "background LLM: %s: malformed reply (%s): %s",
+        tier_name,
+        type(exc).__name__,
+        resp.text[:200],
+    )
+    _fail(tier_name, "malformed reply")
+
+
+def _reply_text(
+    tier_name: str, resp: httpx.Response, citations: bool = False
 ) -> str | None:
-    """The text of a 200, or None when it is no usable reply (see
-    `_background_attempt`). Either way the breaker is told."""
-    finish = ""
+    """The text of a 200, with its source links when ``citations``, or None
+    when it is no usable reply. Either way the breaker is told."""
     try:
         choice = resp.json()["choices"][0]
         msg = choice["message"]
         finish = choice.get("finish_reason") or ""
         text = (msg.get("content") or "").strip()
-        cited_before = len(annotations_out) if annotations_out is not None else 0
-        if annotations_out is not None:
-            annotations_out.extend(
-                a["url_citation"]
-                for a in msg.get("annotations") or []
-                if a.get("type") == "url_citation" and a.get("url_citation")
-            )
         if citations:
             refs = _extract_openrouter_citations(msg.get("annotations") or [])
             if refs:
                 text = f"{text}\n\n{refs}" if text else refs
-    except (ValueError, LookupError, TypeError, AttributeError) as exc:
-        logger.warning(
-            "background LLM: %s: malformed reply (%s): %s",
-            tier_name,
-            type(exc).__name__,
-            resp.text[:200],
-        )
-        _fail(tier_name, "malformed reply")
+    except _MALFORMED as exc:
+        _fail_malformed(tier_name, resp, exc)
         return None
-    if annotations_out is not None and len(annotations_out) == cited_before:
-        logger.warning(
-            "background LLM: %s: reply cited no pages: %s", tier_name, resp.text[:200]
-        )
-        _fail(tier_name, "reply cited no pages")
-        return None
-    if not text and annotations_out is None:
+    if not text:
         logger.warning(
             "background LLM: %s: empty reply: %s", tier_name, resp.text[:200]
         )
@@ -737,6 +710,28 @@ def _accept_background_reply(
         return None
     _record_success(tier_name)
     return text
+
+
+def _cited_pages(tier_name: str, resp: httpx.Response) -> list[dict] | None:
+    """Each `url_citation` of a 200, or None when it cited no page; its text
+    does not matter. Either way the breaker is told."""
+    try:
+        pages = [
+            a["url_citation"]
+            for a in resp.json()["choices"][0]["message"].get("annotations") or []
+            if a.get("type") == "url_citation" and a.get("url_citation")
+        ]
+    except _MALFORMED as exc:
+        _fail_malformed(tier_name, resp, exc)
+        return None
+    if not pages:
+        logger.warning(
+            "background LLM: %s: reply cited no pages: %s", tier_name, resp.text[:200]
+        )
+        _fail(tier_name, "reply cited no pages")
+        return None
+    _record_success(tier_name)
+    return pages
 
 
 async def search_allowed() -> bool:
@@ -813,16 +808,11 @@ async def _llm_call_search(prompt: str, max_tokens: int) -> str | None:
     if budget is None:
         return None
     search_cfg = CONFIG["search"]
-    return await _background_attempt(
-        SEARCH_TIER,
-        search_cfg["provider"],
-        search_cfg["models"],
-        prompt,
-        max_tokens,
-        budget,
-        citations=True,
-        reasoning=search_cfg.get("reasoning"),
+    body = _prompt_body(prompt, max_tokens, reasoning=search_cfg.get("reasoning"))
+    resp = await _send_background(
+        SEARCH_TIER, search_cfg["provider"], search_cfg["models"], body, budget
     )
+    return None if resp is None else _reply_text(SEARCH_TIER, resp, citations=True)
 
 
 # The search engine for site-limited searches. Exa returns no Reddit
@@ -868,14 +858,9 @@ async def _site_search(
     if budget is None:
         return None
     search_cfg = CONFIG["search"]
-    found: list[dict] = []
-    reply = await _background_attempt(
-        tier_name,
-        search_cfg["provider"],
-        search_cfg["models"],
+    body = _prompt_body(
         f"{query}\n\nReply with OK.",
         20,
-        budget,
         reasoning=search_cfg.get("reasoning"),
         plugins=[
             {
@@ -885,13 +870,16 @@ async def _site_search(
                 "include_domains": include_domains,
             }
         ],
-        annotations_out=found,
     )
-    if reply is None:
+    resp = await _send_background(
+        tier_name, search_cfg["provider"], search_cfg["models"], body, budget
+    )
+    pages = None if resp is None else _cited_pages(tier_name, resp)
+    if pages is None:
         return None
     return [
         c
-        for c in found
+        for c in pages
         if c.get("url") and not _is_persona_citation(c["url"], c.get("title", ""))
     ]
 
