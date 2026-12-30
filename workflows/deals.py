@@ -79,7 +79,7 @@ _NOT_A_PRICE_BEFORE = re.compile(
 _NOT_A_PRICE_AFTER = re.compile(
     r"(?:\s*|-)(?:off\b(?![\s-]*lease)|(?:/\s*|per\s+|a\s+)mo(?:nth)?\b|monthly\b"
     r"|(?:CAD|CDN|AUD|NZD|HKD|SGD|MXN)\b"
-    # Up to two words of brand or kind: "$50 Best Buy gift card".
+    # Up to two words of brand or kind before "gift card" and the like.
     r"|(?:(?!(?:with|after|before|plus|and|or|no|via|using|free|get|for|by|in"
     r"|at|on|from|shipped|includ\w*)\b)\w[\w-]*\s+){0,2}"
     r"(?:gift\s?cards?|gc|rebates?|credit(?!\s+card)|coupon|discount|savings)\b)",

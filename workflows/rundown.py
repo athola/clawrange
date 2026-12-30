@@ -29,6 +29,7 @@ import tenant_profile
 from brain_db import project_list
 from errors import UpstreamError, describe
 from reddit_search import SearchHealth
+from research import links_in
 
 logger = logging.getLogger("clawrange.rundown")
 
@@ -48,7 +49,14 @@ PER_CHANNEL_CAP = 3
 WEB_TIMEOUT_S = 90.0
 HN_TIMEOUT_S = 15.0
 
-_URL_RE = re.compile(r"https?://[^\s)\]>]+")
+_URL_RE = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
+# What Telegram turns into a link without a scheme: "www.x" and "host.tld/y".
+# File names ("config.yaml/json") are kept when their ending is no domain.
+_BARE_URL_RE = re.compile(
+    r"(?<![\w@.-])(?:www\.[^\s)\]>]+|(?:[a-z0-9-]+\.)+"
+    r"(?!(?:jsx?|tsx?|json|ya?ml|toml|txt|html?|css)\b)[a-z]{2,}(?::\d+)?/[^\s)\]>]*)",
+    re.IGNORECASE,
+)
 _REF_RE = re.compile(r"\\\[([A-Z]\d+(?:\s*,\s*[A-Z]\d+)*)\]")
 
 
@@ -64,7 +72,7 @@ class Evidence:
     facts: str  # one line: engagement and context
     why: str = ""
     score: int = 0  # engagement, used to rank fallback action items
-    ref: str = ""  # "E#", assigned by build_report
+    ref: str = ""  # "E#", assigned by assign_refs
 
 
 @dataclass
@@ -109,7 +117,8 @@ def _keywords(project: dict) -> tuple[list[str], list[str]]:
     )
 
 
-def _queries(project: dict, n: int) -> list[str]:
+def queries(project: dict, n: int) -> list[str]:
+    """What a project is searched for: its first `n` search terms, or topics."""
     topics, terms = _keywords(project)
     return (terms or topics or [project["slug"]])[:n]
 
@@ -158,7 +167,7 @@ async def fetch_hn(project: dict, since_hours: int = 24) -> list[Evidence]:
     cutoff = int((datetime.now(UTC) - timedelta(hours=since_hours)).timestamp())
     found: dict[str, Evidence] = {}
     async with httpx.AsyncClient(timeout=HN_TIMEOUT_S) as client:
-        for query in _queries(project, 2):
+        for query in queries(project, 2):
             resp = await client.get(
                 HN_SEARCH_URL,
                 params={
@@ -183,7 +192,7 @@ async def fetch_github(project: dict, since_hours: int = 72) -> list[Evidence]:
     since = (datetime.now(UTC) - timedelta(hours=since_hours)).date().isoformat()
     own = f"github.com/{project['owner']}/{project['repo']}/".lower()
     out: list[Evidence] = []
-    for query in _queries(project, 1):
+    for query in queries(project, 1):
         issues = await github_search.search_issues(
             f'"{query}" in:title is:issue is:open created:>={since}', limit=10
         )
@@ -207,13 +216,33 @@ async def fetch_github(project: dict, since_hours: int = 72) -> list[Evidence]:
     return out[:PER_CHANNEL_CAP]
 
 
-def parse_web_lines(text: str, project: dict) -> list[Evidence]:
-    """Parse `- title | url | why` lines; anything else is ignored."""
+# A cell that is a link: bare, in brackets or backticks, or in Markdown.
+_LINK_CELL_RE = re.compile(r"(?:\[[^\]]*\]\()?[<(`*]*https?://")
+_RESULT_LINE_RE = re.compile(r"\s*[-•*]\s.*(?:\||https?://)")
+
+
+def parse_web_lines(
+    text: str, project: dict, unreadable: list[str] | None = None
+) -> list[Evidence]:
+    """Parse `- title | url | why` lines; anything else is ignored.
+
+    A bullet that gives no link where it should is added to `unreadable`.
+    Numbered lines are not: the cited pages follow the answer as such a list.
+    """
     out: list[Evidence] = []
     for line in text.splitlines():
         parts = [p.strip() for p in line.strip().lstrip("-•* ").split("|")]
-        if len(parts) < 2 or not _URL_RE.fullmatch(parts[1]):
+        links = (
+            links_in(parts[1])
+            if len(parts) > 1 and _LINK_CELL_RE.match(parts[1])
+            else []
+        )
+        if not links:
+            if unreadable is not None and _RESULT_LINE_RE.match(line):
+                unreadable.append(line)
             continue
+        # Brackets would end the Markdown link the report puts this in.
+        url = links[0].replace("(", "%28").replace(")", "%29")
         title = re.sub(r"^\[(.+?)\]\(.*?\)$", r"\1", parts[0])
         out.append(
             Evidence(
@@ -221,8 +250,8 @@ def parse_web_lines(text: str, project: dict) -> list[Evidence]:
                 group="Web (single source — verify before acting)",
                 project=project["slug"],
                 title=title,
-                url=parts[1],
-                facts=urlparse(parts[1]).netloc,
+                url=url,
+                facts=urlparse(url).netloc,
                 why=parts[2] if len(parts) > 2 else "",
             )
         )
@@ -236,10 +265,15 @@ DEFAULT_WEB_VENUES = (
 DEFAULT_AUDIENCE = "a maintainer promoting these open-source projects"
 
 
-async def fetch_web(project: dict, policy: dict | None = None) -> list[Evidence]:
+async def fetch_web(
+    project: dict,
+    policy: dict | None = None,
+    unreadable: list[str] | None = None,
+) -> list[Evidence]:
     """Web search for venues beyond Reddit/HN where the project fits.
 
     `outreach.web_venues` in the profile replaces the default venue list.
+    Lines of the answer that could not be read are added to `unreadable`.
     """
     topics, terms = _keywords(project)
     venues = (policy or {}).get("web_venues") or DEFAULT_WEB_VENUES
@@ -257,7 +291,7 @@ async def fetch_web(project: dict, policy: dict | None = None) -> list[Evidence]
     )
     if not text:
         raise UpstreamError("web search tier returned nothing")
-    return parse_web_lines(text, project)
+    return parse_web_lines(text, project, unreadable)
 
 
 _CHANNELS = (
@@ -287,12 +321,14 @@ async def gather_other_channels(
     seen: set[str] = set()
     for name, fn_name in _CHANNELS:
         fn = globals()[fn_name]  # looked up at call time so tests can patch
+        unreadable: list[str] = []
+        kwargs = (
+            {"policy": policy, "unreadable": unreadable}
+            if fn_name == "fetch_web"
+            else {}
+        )
         results = await asyncio.gather(
-            *(
-                fn(p, policy=policy) if fn_name == "fetch_web" else fn(p)
-                for p in projects
-            ),
-            return_exceptions=True,
+            *(fn(p, **kwargs) for p in projects), return_exceptions=True
         )
         failed = 0
         count = 0
@@ -310,6 +346,8 @@ async def gather_other_channels(
         detail = f"{count} items"
         if failed:
             detail += f" ({failed}/{len(results)} projects failed)"
+        if unreadable:
+            detail += f" ({len(unreadable)} lines unreadable)"
         statuses.append(SourceStatus(name, ok, detail, await _channel_fix(name, ok)))
     return evidence, statuses
 
@@ -324,10 +362,11 @@ def reddit_status(health: SearchHealth) -> SourceStatus:
     fix = ""
     if health.mode != "oauth":
         fix = (
-            "Reddit blocks keyless requests. Create a 'script' app at "
-            "https://www.reddit.com/prefs/apps, set REDDIT_CLIENT_ID, "
-            "REDDIT_CLIENT_SECRET, REDDIT_USERNAME and REDDIT_PASSWORD in "
-            ".env, then restart workflows."
+            "Reddit refuses keyless requests and approves new API access by "
+            "hand only (docs/tradeoffs.md, TR-028). Remove "
+            "REDDIT_PUBLIC_FALLBACK from .env to stop trying, or set "
+            "REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, REDDIT_USERNAME and "
+            "REDDIT_PASSWORD once approved; then restart workflows."
         )
     return SourceStatus("Reddit", ok, health.summary(), fix)
 
@@ -371,7 +410,7 @@ def link_citations(text: str, evidence: list[Evidence]) -> str:
 def link_refs(text: str, by_ref: dict[str, str]) -> str:
     """Link known [X#] refs (any capital-letter prefix); drop unknown refs
     and every raw URL, so model output can only point at gathered items."""
-    text = _URL_RE.sub("", text.replace("**", ""))
+    text = _BARE_URL_RE.sub("", _URL_RE.sub("", text.replace("**", "")))
     # Models sometimes cite a bare "E1"; bracket known refs so they link.
     # Unknown tokens (A6000, M4) are left alone.
     # Bracket groups ("[E1, E2, E3]") are left whole for _REF_RE.
@@ -567,6 +606,26 @@ async def check_capabilities(projects: list[dict], draft: str) -> str:
     return "\n".join(out)
 
 
+# Models add Markdown the prompt forbids: "**ACTION ITEMS**", "**1.** Reply".
+_ACTIONS_HEADER_RE = re.compile(r"^[\s#*_]*ACTION ITEMS\b", re.IGNORECASE)
+_NUMBERED_RE = re.compile(r"^([\s#*_]*)\d+(?=[.)][*_]*\s)")
+_BULLET_RE = re.compile(r"^\s*[-•*+–]\s")
+
+
+def _starts_item(line: str, block: list[str]) -> bool:
+    """Whether `line` opens an action item. A bullet indented further than
+    the item being read (`block`) belongs to that item."""
+    if _NUMBERED_RE.match(line):
+        return True
+    if not _BULLET_RE.match(line):
+        return False
+
+    def indent(text: str) -> int:
+        return len(text) - len(text.lstrip())
+
+    return not block or indent(line) <= indent(block[0])
+
+
 def filter_actions(
     text: str, evidence: list[Evidence], policy: dict | None = None
 ) -> str:
@@ -574,8 +633,8 @@ def filter_actions(
 
     A deterministic post-check (claim-to-evidence verification): the prompt
     asks for venue-bound actions, this enforces it. An item is a numbered
-    line plus its wrapped continuation lines; unnumbered prose (a 'little
-    fits today' line) passes through. Kept items are renumbered.
+    line or a bullet plus its wrapped continuation lines; plain prose (a
+    'little fits today' line) passes through. Kept items are renumbered.
     """
     known = {e.ref for e in evidence if e.ref}
     banned = _banned_re(policy)
@@ -592,20 +651,20 @@ def filter_actions(
         refs = set(re.findall(r"\b[A-Z]\d+\b", body)) & known
         if refs and not banned.search(body):
             kept += 1
-            out.append(re.sub(r"^(\s*)\d+", rf"\g<1>{kept}", block[0], count=1))
+            out.append(_NUMBERED_RE.sub(rf"\g<1>{kept}", block[0]))
             out.extend(block[1:])
         else:
             dropped += 1
         block.clear()
 
     for line in text.splitlines():
-        if re.match(r"^\s*ACTION ITEMS\b", line, re.IGNORECASE):
+        if _ACTIONS_HEADER_RE.match(line):
             in_actions = True
             out.append(line)
             continue
         if not in_actions:
             out.append(line)
-        elif re.match(r"^\s*\d+[.)]\s", line):
+        elif _starts_item(line, block):
             flush()
             block.append(line)
         elif block and line.strip() and not line.strip().isupper():
@@ -695,7 +754,7 @@ def build_report(
         mine = [e for e in evidence if e.project == p["slug"]]
         if not mine:
             continue
-        lines.append(f"*{p['slug']}* ({p['owner']}/{p['repo']})")
+        lines.append(f"*{p['slug']}* ({_escape_md(p['owner'] + '/' + p['repo'])})")
         for group in dict.fromkeys(e.group for e in mine):
             lines.append(f"  {group}:")
             for e in (x for x in mine if x.group == group):

@@ -1,8 +1,10 @@
 """Homelab deal sources: turn feeds and APIs into `deals.Listing`s.
 
-Verified 2026-09-26: Slickdeals search RSS, the ServeTheHome "Great Deals"
-RSS and Reddit's www.reddit.com `/new/.rss` Atom feeds answer without
-auth (Reddit rate-limits hard, so each subreddit gets one retry on 429).
+Verified 2026-09-26: Slickdeals search RSS and the ServeTheHome "Great
+Deals" RSS answer without auth. Reddit is read only with approved API
+credentials, or through its Atom feeds when REDDIT_PUBLIC_FALLBACK=1 opts
+in (it refuses most keyless requests, see TR-028); without either nothing
+is requested.
 The eBay Browse API needs free developer keys (EBAY_CLIENT_ID/SECRET);
 without them the source reports itself as not configured.
 
@@ -218,7 +220,8 @@ async def fetch_reddit(
     pace: float = 6.0,
     _sleep: Sleep | None = None,
 ) -> tuple[list[Listing], SourceStatus]:
-    """Newest posts from sale subreddits: OAuth when configured, else Atom.
+    """Newest posts from sale subreddits: through OAuth when configured,
+    through Atom feeds with REDDIT_PUBLIC_FALLBACK=1, else none (retired).
 
     Returns its own status because Reddit health (403/429 counts and the
     OAuth fix) is richer than "worked / raised".
