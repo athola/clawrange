@@ -26,4 +26,8 @@ def crm_sink(records: list[Record], spec: dict, crm) -> int:
             f"stored none of {len(records)} rows: none has the upsert key "
             f"'{upsert_key}'; check the column mapping"
         )
-    return crm.upsert(object_name, records, upsert_key)
+    count = crm.upsert(object_name, records, upsert_key)
+    keyed = sum(rec.get(upsert_key) not in (None, "") for rec in records)
+    if getattr(count, "rejected", 0) == keyed:
+        raise NothingKept(f"stored none of {keyed} rows: the CRM rejected each one")
+    return count

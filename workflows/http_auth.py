@@ -27,7 +27,7 @@ def auth_headers(auth: dict | None) -> dict[str, str]:
             return {ak.get("header", "X-API-Key"): ak["value"]}
     if kind == "basic":
         b = auth.get("basic") or {}
-        if b.get("username") is not None:
-            raw = f"{b.get('username', '')}:{b.get('password', '')}".encode()
+        if b.get("username"):
+            raw = f"{b['username']}:{b.get('password') or ''}".encode()
             return {"Authorization": f"Basic {base64.b64encode(raw).decode()}"}
     return {}

@@ -40,6 +40,15 @@ class TestPersonaReflectGenerator:
         assert rows[0]["source"] == "reflect"
         assert rows[0]["content"] == "Lead with the recommendation."
 
+    @pytest.mark.asyncio
+    async def test_a_repeated_suggestion_is_not_reported_as_queued(self, db):
+        with patch("llm._llm_call", new_callable=AsyncMock, return_value="Be terse."):
+            first = await reflection.persona_reflect_generator(db, profile_name="cos")
+            again = await reflection.persona_reflect_generator(db, profile_name="cos")
+        assert first == "ok (1 proposal queued)"
+        assert again == "ok (suggested again what is already pending)"
+        assert len(db.list_learnings(profile="cos")) == 1
+
 
 class TestSeedFromProfileOverlayGuard:
     def test_malformed_learned_yaml_does_not_crash_boot(

@@ -11,6 +11,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from connectors.base import NothingKept
+from connectors.sinks import crm_sink
 from crm import query
 from crm.rest_adapter import RestCRM
 from crm.sqlite_adapter import SQLiteCRM
@@ -162,8 +164,111 @@ def test_record_without_an_id_is_never_patched(record):
 def test_record_with_id_zero_is_patched():
     seen: list = []
     crm = _rest([{"id": 0, "email": "a@x.test"}], seen, update="PATCH /leads/{id}")
-    assert crm.upsert("leads", [{"email": "a@x.test"}], "email") == 1
+    assert crm.upsert("leads", [{"email": "a@x.test", "name": "A"}], "email") == 1
     assert seen[-1] == ("PATCH", "/leads/0")
+
+
+def test_a_record_the_crm_already_holds_as_it_is_is_not_sent_again():
+    seen: list = []
+    held = {"id": 7, "email": "Ann@x.test", "name": "Ann", "created_at": "2025"}
+    crm = _rest([held], seen, update="PATCH /leads/{id}")
+    record = {"email": "ann@x.test", "name": "Ann", "created_at": "2026"}
+    count = crm.upsert("leads", [record], "email")
+    assert (count, count.new, count.changed) == (0, 0, 0)
+    assert [method for method, _ in seen] == ["GET"]
+
+
+def _picky(answers: dict[str, int], posted: list) -> RestCRM:
+    """A CRM with no leads that answers a create by the email's status."""
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        email = json.loads(request.content)["email"]
+        posted.append(email)
+        return httpx.Response(answers.get(email, 201), json={})
+
+    client = httpx.Client(
+        base_url="https://crm.test", transport=httpx.MockTransport(handler)
+    )
+    leads = {"create": "POST /leads", "list": "GET /leads"}
+    return RestCRM({"objects": {"leads": leads}}, client)
+
+
+FOUR = [{"email": e} for e in ("a@x.test", "bad@x.test", "c@x.test", "d@x.test")]
+
+
+def test_a_rejected_record_does_not_stop_the_ones_after_it(caplog):
+    posted: list = []
+    count = _picky({"bad@x.test": 422}, posted).upsert("leads", FOUR, "email")
+    assert posted == [r["email"] for r in FOUR]
+    assert (count, count.new, count.rejected) == (3, 3, 1)
+    assert "record 2 rejected" in caplog.text and "HTTP 422" in caplog.text
+    assert "bad@x.test" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 503])
+def test_a_failure_every_record_would_meet_ends_the_run(status):
+    posted: list = []
+    with pytest.raises(UpstreamError, match=str(status)):
+        _picky({"bad@x.test": status}, posted).upsert("leads", FOUR, "email")
+    assert posted == ["a@x.test", "bad@x.test"]
+
+
+def test_a_sync_whose_every_record_is_rejected_is_an_error():
+    crm = _picky({r["email"]: 422 for r in FOUR}, [])
+    with pytest.raises(NothingKept, match="rejected"):
+        crm_sink(FOUR, {}, crm)
+
+
+@pytest.mark.parametrize("path", ["/leads?v=2", "/leads"])
+def test_a_query_in_the_list_path_is_kept(path):
+    seen: list = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json=[])
+
+    client = httpx.Client(
+        base_url="https://crm.test/api", transport=httpx.MockTransport(handler)
+    )
+    crm = RestCRM({"objects": {"leads": {"list": f"GET {path}"}}}, client)
+    crm.list("leads")
+    crm.list("leads", filters={"status": "won"})
+    crm._existing("leads", "email", "a+b@x.test")
+    own = {"v": "2"} if "v=2" in path else {}
+    assert seen == [own, own | {"status": "won"}, own | {"email": "a+b@x.test"}]
+
+
+def test_leads_route_filters_what_the_crm_did_not_and_says_there_is_more():
+    page = [
+        {"email": "a@x.test", "status": "new"},
+        {"email": "b@x.test", "status": "Won"},
+        {"email": "c@x.test"},
+    ]
+    body = _api(_rest(page)).get("/crm/leads", params={"status": "won"}).json()
+    assert body == {"rows": [page[1]], "truncated": False}
+    api = _api(_rest({"results": page, "has_more": True}))
+    assert api.get("/crm/leads").json() == {"rows": page, "truncated": True}
+    body = _api(_rest(page)).get("/crm/leads", params={"limit": 2}).json()
+    assert body == {"rows": page[:2], "truncated": True}
+    # No status at all: an empty answer would read as "no won leads".
+    api = _api(_rest([{"email": "a@x.test"}]))
+    assert api.get("/crm/leads", params={"status": "won"}).status_code == 502
+
+
+def test_leads_route_says_when_the_local_crm_holds_more(crm):
+    crm.upsert("leads", [{"email": f"{i}@x.test"} for i in range(3)], "email")
+    api = _api(crm)
+    body = api.get("/crm/leads", params={"limit": 2}).json()
+    assert (len(body["rows"]), body["truncated"]) == (2, True)
+    assert api.get("/crm/leads", params={"limit": 3}).json()["truncated"] is False
+
+
+def test_leads_route_on_a_crm_without_a_list_endpoint_is_409():
+    resp = _api(RestCRM({"base_url": "https://crm.test"})).get("/crm/leads")
+    assert resp.status_code == 409
+    assert "'list'" in resp.json()["detail"]
 
 
 def test_sync_route_says_why_nothing_was_kept(crm):
@@ -218,7 +323,7 @@ def test_lead_that_may_be_on_a_later_page_is_not_created(payload, headers):
         crm.upsert("leads", [{"email": "u120@x.test"}], "email")
     assert [method for method, _ in seen] == ["GET"]
     # Found on this page: the rest does not matter.
-    assert crm.upsert("leads", [{"email": "u2@x.test"}], "email") == 1
+    assert crm.upsert("leads", [{"email": "u2@x.test", "name": "U"}], "email") == 1
 
 
 @pytest.mark.parametrize(

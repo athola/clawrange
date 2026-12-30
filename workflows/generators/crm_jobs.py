@@ -13,9 +13,8 @@ import rundown
 import telegram
 import tenant_profile
 from connectors import run_connector
-from connectors.base import ConnectorBusy
+from connectors.base import ConnectorBusy, failure_text
 from crm import get_adapter
-from errors import describe
 from generators import common
 
 logger = logging.getLogger("clawrange.generators")
@@ -84,16 +83,19 @@ async def pipeline_generator(
         common._record_status(brain_db, schedule_id, f"skipped ({exc})", now)
         return None
     except Exception as exc:
-        logger.warning("pipeline: connector %s failed: %s", connector, describe(exc))
-        common._record_status(
-            brain_db, schedule_id, f"error ({common._redact_urls(str(exc))})", now
-        )
+        reason = failure_text(exc)
+        logger.warning("pipeline: connector %s failed: %s", connector, reason)
+        common._record_status(brain_db, schedule_id, f"error ({reason})", now)
         return None
 
+    # Nothing written, nothing sent: a row refused every hour shows in the
+    # schedule's status, not as an hourly message.
+    rejected = f", {counts['rejected']} rejected" if counts["rejected"] else ""
     delivery = ""
     if counts["written"]:
         sent, total = await telegram.notify_long(
-            f"Lead sync ({rundown._escape_md(connector)}): {counts['written']} written "
+            f"Lead sync ({rundown._escape_md(connector)}): {counts['new']} new, "
+            f"{counts['changed']} changed{rejected} "
             f"({counts['fetched']} fetched, {counts['kept']} kept)."
         )
         if sent < total:
@@ -103,9 +105,10 @@ async def pipeline_generator(
         logger.info("pipeline: %s wrote 0 rows; no telegram summary", connector)
 
     # Recorded after delivery so the status says whether the summary landed.
-    common._record_status(
-        brain_db, schedule_id, f"ok ({counts['written']} written{delivery})", now
-    )
+    # A failed delivery keeps its own status: the boot catch-up retries it.
+    outcome = "error" if rejected and not delivery else "ok"
+    status = f"{outcome} ({counts['written']} written{rejected}{delivery})"
+    common._record_status(brain_db, schedule_id, status, now)
     return counts
 
 

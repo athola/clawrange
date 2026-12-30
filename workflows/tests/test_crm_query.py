@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from crm.query import answer, route_nl
+from crm.query import _format_rows, answer, route_nl
 from crm.sqlite_adapter import SQLiteCRM
 
 TEMPLATES = [
@@ -91,6 +91,36 @@ async def test_answer_returns_count(crm):
     )
     assert "new_leads_count" in res["answer"]
     assert res["rows"][0]["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_null_parameter_means_its_default(crm):
+    llm = _stub('{"template": "new_leads_count", "params": {"window": null}}')
+    out = await answer("how many leads?", crm, TEMPLATES, llm=llm)
+    assert out["rows"] == [{"n": 2}]
+
+
+def _shown(rows):
+    return _format_rows({"name": "r"}, rows).splitlines()[1:]
+
+
+def test_a_long_time_series_keeps_its_recent_rows():
+    days = [{"bucket": f"2026-01-{d:02}", "n": d} for d in range(1, 32)]
+    lines = _shown(days)
+    assert len(lines) == 21
+    assert lines[0] == "2026-01-12: 12"
+    assert lines[-2:] == ["2026-01-31: 31", "(11 earlier rows not shown)"]
+    # A lead without a readable date has a null bucket, which sorts first.
+    assert "2026-01-31: 31" in _shown([{"bucket": None, "n": 1}, *days])
+
+
+def test_other_long_answers_keep_their_first_rows():
+    ids = [{"id": i, "email": f"u{i}@x.com"} for i in range(25)]
+    assert _shown(ids)[0] == "id=0, email=u0@x.com"
+    assert _shown(ids)[-1] == "(5 more rows not shown)"
+    newest_first = [{"day": f"2026-01-{d:02}", "n": d} for d in range(31, 0, -1)]
+    assert _shown(newest_first)[0] == "2026-01-31: 31"
+    assert len(_shown(ids[:20])) == 20
 
 
 @pytest.mark.asyncio

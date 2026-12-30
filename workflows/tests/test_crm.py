@@ -319,6 +319,8 @@ def test_rest_run_template_raises_documented():
             {"Authorization": "Basic dTpw"},
         ),
         ({"kind": "bearer"}, {}),
+        # Unset ${VAR}s resolve to "": no login, rather than an empty one.
+        ({"kind": "basic", "basic": {"username": "", "password": ""}}, {}),
         (None, {}),
     ],
 )

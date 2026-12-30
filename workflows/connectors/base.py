@@ -9,7 +9,12 @@ the backend-agnostic ``CRMAdapter``.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Protocol
+
+import httpx
+
+from errors import describe, http_reason
 
 
 class ConnectorNotConfigured(ValueError):
@@ -35,6 +40,17 @@ class ConnectorBusy(RuntimeError):
     """This connector is already syncing."""
 
 
+def failure_text(exc: Exception) -> str:
+    """What went wrong, for a log or a stored status, without a credential.
+
+    An httpx message can hold the full URL, whose query may carry a key, or a
+    header value it could not send.
+    """
+    if isinstance(exc, httpx.HTTPError | httpx.InvalidURL):
+        return http_reason(exc)
+    return re.sub(r"\w+://\S+", "<url>", describe(exc))
+
+
 # A row at any stage of the pipeline. Sources emit raw rows (source-column
 # keys); transforms emit CRM-field rows; sinks consume those.
 Record = dict[str, Any]
@@ -53,6 +69,7 @@ class Transform(Protocol):
 
 
 class Sink(Protocol):
-    """Persist records via a CRM adapter; return the count written."""
+    """Persist records via a CRM adapter; return the count written (an
+    ``UpsertCount`` when the adapter can tell its parts)."""
 
     def __call__(self, records: list[Record], spec: dict, crm: Any) -> int: ...

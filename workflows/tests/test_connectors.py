@@ -215,7 +215,14 @@ def test_run_connector_end_to_end(tmp_path):
     crm = SQLiteCRM(str(tmp_path / "crm.db"))
     crm.init()
     counts = run_connector(lead_spec(), crm, http_client=client)
-    assert counts == {"fetched": 3, "kept": 3, "written": 3}
+    assert counts == {
+        "fetched": 3,
+        "kept": 3,
+        "written": 3,
+        "new": 3,
+        "changed": 0,
+        "rejected": 0,
+    }
     assert len(crm.list("leads")) == 3
 
 

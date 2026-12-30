@@ -57,7 +57,9 @@ def coerce_params(template: dict, raw: dict | None) -> dict:
     for name, spec in spec_map.items():
         spec = spec or {}
         ptype = spec.get("type")
-        value = raw.get(name, spec.get("default"))
+        value = raw.get(name)
+        if value is None:  # a model may write null for "not given"
+            value = spec.get("default")
         bind = spec.get("bind", name)
 
         if ptype == "duration":
@@ -181,6 +183,16 @@ async def route_nl(prompt: str, templates: list[dict], *, llm=_default_llm) -> d
     return {"template": name, "params": params}
 
 
+MAX_SHOWN_ROWS = 20
+_PERIOD_RE = re.compile(r"\d{4}-\d\d")  # how a day, week or month bucket begins
+
+
+def _oldest_first(rows: list[dict]) -> bool:
+    """Whether the first column is a date or period that goes up."""
+    first = [str(v) for r in rows if (v := next(iter(r.values()), None)) is not None]
+    return all(map(_PERIOD_RE.match, first)) and first == sorted(first)
+
+
 def _format_rows(template: dict, rows: list[dict]) -> str:
     """Deterministically phrase result rows for a Telegram-friendly reply."""
     label = template.get("name", "result")
@@ -191,12 +203,17 @@ def _format_rows(template: dict, rows: list[dict]) -> str:
         return f"{label}: {value}"
     # rows shaped like {key, n} → "key: n" lines; otherwise compact dicts
     parts = []
-    for r in rows[:20]:
+    hidden = len(rows) - MAX_SHOWN_ROWS
+    # A time series is cut at its old end: the recent rows are the answer.
+    earlier = hidden > 0 and _oldest_first(rows)
+    for r in rows[-MAX_SHOWN_ROWS:] if earlier else rows[:MAX_SHOWN_ROWS]:
         if "n" in r and len(r) == 2:
             other = next(k for k in r if k != "n")
             parts.append(f"{r[other]}: {r['n']}")
         else:
             parts.append(", ".join(f"{k}={v}" for k, v in r.items()))
+    if hidden > 0:
+        parts.append(f"({hidden} {'earlier' if earlier else 'more'} rows not shown)")
     return f"{label}:\n" + "\n".join(parts)
 
 

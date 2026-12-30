@@ -38,7 +38,7 @@ def _warn(msg: str) -> None:
 
 def learnings(name: str, brain_path: str) -> list:
     """Approved learnings to render: brain approvals plus the overlay."""
-    overlay = pl.load_overlay(name)
+    overlay = pl.valid_entries(pl.load_overlay(name))
     if not os.path.exists(brain_path):
         # BrainDB() would create an empty DB here; never do that from setup.
         _warn(
