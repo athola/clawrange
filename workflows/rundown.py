@@ -49,7 +49,7 @@ PER_CHANNEL_CAP = 3
 WEB_TIMEOUT_S = 90.0
 HN_TIMEOUT_S = 15.0
 
-_URL_RE = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?|ftp|tg|ton)://[^\s)\]>]+", re.IGNORECASE)
 # What Telegram turns into a link without a scheme: "www.x" and "host.tld/y".
 # File names ("config.yaml/json") are kept when their ending is no domain.
 _BARE_URL_RE = re.compile(
@@ -57,6 +57,12 @@ _BARE_URL_RE = re.compile(
     r"(?!(?:jsx?|tsx?|json|ya?ml|toml|txt|html?|css)\b)[a-z]{2,}(?::\d+)?/[^\s)\]>]*)",
     re.IGNORECASE,
 )
+# Where Telegram would still see a link or a mention: the dot of a name (not
+# of a number), the first dot of an IPv4 address, and "@".
+_TAPPABLE_RE = re.compile(
+    r"(?<=\S)\.(?=[^\W\d])|(?<=[^\W\d])\.(?=\d)|(?<=\d)\.(?=\d+\.\d+\.\d)|@(?=\w)"
+)
+_WORD_JOINER = "\u2060"  # invisible, and it ends a link
 _REF_RE = re.compile(r"\\\[([A-Z]\d+(?:\s*,\s*[A-Z]\d+)*)\]")
 
 
@@ -409,7 +415,8 @@ def link_citations(text: str, evidence: list[Evidence]) -> str:
 
 def link_refs(text: str, by_ref: dict[str, str]) -> str:
     """Link known [X#] refs (any capital-letter prefix); drop unknown refs
-    and every raw URL, so model output can only point at gathered items."""
+    and every raw URL, so model output can only point at gathered items.
+    Any other name Telegram would link on its own is made unlinkable."""
     text = _BARE_URL_RE.sub("", _URL_RE.sub("", text.replace("**", "")))
     # Models sometimes cite a bare "E1"; bracket known refs so they link.
     # Unknown tokens (A6000, M4) are left alone.
@@ -422,6 +429,10 @@ def link_refs(text: str, by_ref: dict[str, str]) -> str:
         text,
     )
     text = _escape_md(text)
+    # Dotted names stay readable but cannot be tapped. No list of real domain
+    # endings: ".md" and ".sh" are among them. Before the refs become links,
+    # so the gathered URLs are not touched.
+    text = _TAPPABLE_RE.sub(lambda m: m.group() + _WORD_JOINER, text)
 
     def _link(m: re.Match[str]) -> str:
         refs = [r.strip() for r in m.group(1).split(",")]

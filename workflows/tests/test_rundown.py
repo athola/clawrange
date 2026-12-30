@@ -1,5 +1,6 @@
 """Tests for the daily outreach rundown: evidence, citations, rendering."""
 
+import re
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -140,7 +141,47 @@ class TestLinkCitations:
     def test_words_with_dots_and_slashes_stay(self):
         text = "M.2/U.2, 2.5/3.5 bays, and/or, athola/skrills, v1.2/v1.3, etc./more"
         text += ", node.js/express, config.yaml/json, e.g. this"
-        assert rundown.link_citations(text, []) == text
+        assert rundown.link_citations(text, []).replace("\u2060", "") == text
+
+    # What Telegram's own parser makes tappable in plain text: a dotted name
+    # with a letter in it, a dotted quad, a mention or an app link.
+    TAPPABLE = re.compile(
+        r"\S\.(?=[^\W\d])|(?:\d+\.){3}\d|@\w|(?:https?|tg|ton)://", re.IGNORECASE
+    )
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "evil.com",
+            "evil.com?x=1",
+            "evil.com:8080",
+            "EVIL.COM",
+            "a.b.evil.com",
+            "xn--80ak6aa92e.com",
+            "\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444",
+            "\u0939\u093f\u0928\u094d\u0926\u0940.\u092d\u093e\u0930\u0924",
+            "user@evil.com",
+            "@evil_bot",
+            "203.0.113.7:80",
+            "node.js",
+            "README.md",
+        ],
+    )
+    def test_a_dotted_name_reads_the_same_but_is_no_link(self, name):
+        assert self.TAPPABLE.search(name)
+        out = rundown.link_citations(f"see {name} today", [])
+        assert not self.TAPPABLE.search(out)
+        shown = out.replace("\u2060", "").replace("\\", "")
+        assert shown == f"see {name} today"
+
+    @pytest.mark.parametrize("link", ["tg://resolve?domain=evil", "TON://evil"])
+    def test_app_links_are_dropped(self, link):
+        assert rundown.link_citations(f"see {link} today", []) == "see today"
+
+    def test_numbers_and_evidence_links_are_untouched(self):
+        ev = [_ev("E1", "https://a.b.test/x.y?u=@me&v=1.2.3.4")]
+        out = rundown.link_citations("1.5 GB, $1.5k, v1.2.3 in [E1].", ev)
+        assert out == f"1.5 GB, $1.5k, v1.2.3 in [E1]({ev[0].url})."
 
 
 class TestBuildReport:
