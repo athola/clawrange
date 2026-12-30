@@ -1324,7 +1324,7 @@ class TestHotPulseGenerator:
 
         assert search_mock.await_count >= 1
         for call in search_mock.await_args_list:
-            assert call.kwargs.get("since") == "15m"
+            assert call.kwargs.get("since") == "3h"
 
     @pytest.mark.asyncio
     async def test_hot_pulse_window_is_overridable(self, monkeypatch, brain_db):

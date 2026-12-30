@@ -187,14 +187,14 @@ async def test_a_pulse_records_impressions_only_for_a_search_that_ran(
     assert await run_pulse() == 0
 
     web = AsyncMock(
-        return_value=pulse._WebPulse({}, "held", failed_all=False, held=True)
+        return_value=pulse._PulseScan({}, "web search", "held", "10d", held=True)
     )
     monkeypatch.setattr(reddit_web, "configured", lambda: True)
     monkeypatch.setattr(pulse, "_collect_web_pulse_candidates", web)
     assert await run_pulse() == 0
-    web.return_value = pulse._WebPulse({}, "down", failed_all=True, held=False)
+    web.return_value = pulse._PulseScan({}, "web search", "down", "10d", outage=True)
     assert await run_pulse() == 0
-    web.return_value = pulse._WebPulse({}, "ok", failed_all=False, held=False)
+    web.return_value = pulse._PulseScan({}, "web search", "ok", "10d")
     assert await run_pulse() == 1
 
 
