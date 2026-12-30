@@ -25,6 +25,46 @@ logger = logging.getLogger("clawrange.generators")
 # ─── Homelab deals ───────────────────────────────────────────────────
 
 
+def _judge_listings(
+    brain_db,
+    listings: list[deals.Listing],
+    targets: list[deals.WatchTarget],
+    history: dict[str, deals.PriceStats | None],
+) -> tuple[
+    list[deals.Deal],
+    list[tuple[deals.Listing, deals.WatchTarget]],
+    list[tuple[deals.Listing, deals.WatchTarget]],
+]:
+    """Judge each matched listing against `history` and record its price.
+
+    Returns the unseen deals, the misses (closest to their target first) and
+    the unseen leads, which matched a target but gave no price.
+    """
+    found: list[deals.Deal] = []
+    misses: list[tuple[deals.Listing, deals.WatchTarget]] = []
+    leads: list[tuple[deals.Listing, deals.WatchTarget]] = []
+    for listing in listings:
+        target = deals.match_target(listing, targets)
+        if target is None:
+            continue
+        key = f"{listing.source}:{listing.listing_id}"
+        total = listing.total
+        if total is None:
+            if not brain_db.is_seen("deal", key):
+                leads.append((listing, target))
+            continue
+        brain_db.record_deal_observation(
+            listing.source, listing.listing_id, target.name, total, title=listing.title
+        )
+        deal = deals.classify(listing, target, history[target.name])
+        if deal is None:
+            misses.append((listing, target))
+        elif not brain_db.is_seen("deal", key):
+            found.append(deal)
+    misses.sort(key=lambda lt: (lt[0].total or 0) / lt[1].great_price)
+    return found, misses, leads
+
+
 async def homelab_deals_generator(
     brain_db,
     profile_name: str | None = None,
@@ -49,29 +89,7 @@ async def homelab_deals_generator(
     # Medians skip observations today's rules reject (see history_stats).
     history = deals.history_stats(brain_db.deal_observations(), targets)
 
-    found: list[deals.Deal] = []
-    misses: list[tuple[deals.Listing, deals.WatchTarget]] = []
-    leads: list[tuple[deals.Listing, deals.WatchTarget]] = []
-    for listing in listings:
-        target = deals.match_target(listing, targets)
-        if target is None:
-            continue
-        key = f"{listing.source}:{listing.listing_id}"
-        total = listing.total
-        if total is None:
-            if not brain_db.is_seen("deal", key):
-                leads.append((listing, target))
-            continue
-        brain_db.record_deal_observation(
-            listing.source, listing.listing_id, target.name, total, title=listing.title
-        )
-        deal = deals.classify(listing, target, history[target.name])
-        if deal is None:
-            misses.append((listing, target))
-        elif not brain_db.is_seen("deal", key):
-            found.append(deal)
-    misses.sort(key=lambda lt: (lt[0].total or 0) / lt[1].great_price)
-
+    found, misses, leads = _judge_listings(brain_db, listings, targets, history)
     clean, flagged = deals.order_and_number(
         found, block.get("max_per_target") or deals.MAX_PER_TARGET
     )

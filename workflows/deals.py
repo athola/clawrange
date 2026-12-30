@@ -562,6 +562,65 @@ def _deal_lines(d: Deal) -> list[str]:
     return lines
 
 
+def _tier_sections(clean: list[Deal], flagged: list[Deal]) -> list[str]:
+    """The insane, great and look-twice sections; an empty one is left out."""
+    lines: list[str] = []
+    insane = [d for d in clean if d.tier == "insane"]
+    great = [d for d in clean if d.tier == "great"]
+    if insane:
+        lines.append("*🔥 Insane deals*")
+        for d in insane:
+            lines += _deal_lines(d)
+        lines.append("")
+    if great:
+        lines.append("*Great deals*")
+        for d in great:
+            lines += _deal_lines(d)
+        lines.append("")
+    if flagged:
+        lines.append("*Look twice* (cheap, but red flags)")
+        for d in flagged:
+            lines += _deal_lines(d)
+        lines.append("")
+    return lines
+
+
+def _closest_misses(misses: list[tuple[Listing, WatchTarget]]) -> list[str]:
+    """What the report says instead of deals when nothing beat a target."""
+    from rundown import _clean_title, _escape_md
+
+    lines = ["No listing beat a target today."]
+    if misses:
+        lines.append("Closest:")
+        for listing, target in misses[:MAX_MISSES]:
+            over = (listing.total or 0) / target.great_price - 1
+            lines.append(
+                f"• [{_clean_title(listing.title)}]({listing.url}) — "
+                f"${listing.total:,.0f}, {over:.0%} over "
+                f"${target.great_price:,.0f} ({_escape_md(target.name)})"
+            )
+    lines.append("")
+    return lines
+
+
+def _lead_lines(leads: list[tuple[Listing, WatchTarget]]) -> list[str]:
+    """The leads section.
+
+    `leads` are matched listings whose price could not be parsed (forum
+    posts often put it in a table); they are worth a click, not a verdict.
+    """
+    from rundown import _clean_title, _escape_md
+
+    lines = ["*Leads* (matched a target, no price parsed)"]
+    for listing, target in leads[:MAX_LEADS]:
+        lines.append(
+            f"• [{_clean_title(listing.title)}]({listing.url}) — "
+            f"{_escape_md(target.name)} · {_escape_md(listing.source)}"
+        )
+    lines.append("")
+    return lines
+
+
 def render_report(
     found: list[Deal],
     misses: list[tuple[Listing, WatchTarget]],
@@ -573,19 +632,9 @@ def render_report(
     goal: str = "",
     title: str = "Deal rundown",
 ) -> str:
-    """Render the daily deal rundown. Never returns an empty report.
+    """Render the daily deal rundown. Never returns an empty report."""
 
-    `leads` are matched listings whose price could not be parsed (forum
-    posts often put it in a table); they are worth a click, not a verdict.
-    """
-
-    from rundown import (
-        _clean_title,
-        _escape_md,
-        link_refs,
-        report_header,
-        setup_lines,
-    )
+    from rundown import _escape_md, link_refs, report_header, setup_lines
 
     if not all(d.ref for d in found):
         clean, flagged = order_and_number(found)
@@ -612,23 +661,7 @@ def render_report(
     elif clean or flagged:
         lines += ["*Buy read* unavailable: the LLM gave no answer", ""]
 
-    insane = [d for d in clean if d.tier == "insane"]
-    great = [d for d in clean if d.tier == "great"]
-    if insane:
-        lines.append("*🔥 Insane deals*")
-        for d in insane:
-            lines += _deal_lines(d)
-        lines.append("")
-    if great:
-        lines.append("*Great deals*")
-        for d in great:
-            lines += _deal_lines(d)
-        lines.append("")
-    if flagged:
-        lines.append("*Look twice* (cheap, but red flags)")
-        for d in flagged:
-            lines += _deal_lines(d)
-        lines.append("")
+    lines += _tier_sections(clean, flagged)
 
     if more:
         lines.append(
@@ -638,26 +671,10 @@ def render_report(
         lines.append("")
 
     if not clean and not flagged:
-        lines.append("No listing beat a target today.")
-        if misses:
-            lines.append("Closest:")
-            for listing, target in misses[:MAX_MISSES]:
-                over = (listing.total or 0) / target.great_price - 1
-                lines.append(
-                    f"• [{_clean_title(listing.title)}]({listing.url}) — "
-                    f"${listing.total:,.0f}, {over:.0%} over "
-                    f"${target.great_price:,.0f} ({_escape_md(target.name)})"
-                )
-        lines.append("")
+        lines += _closest_misses(misses)
 
     if leads:
-        lines.append("*Leads* (matched a target, no price parsed)")
-        for listing, target in leads[:MAX_LEADS]:
-            lines.append(
-                f"• [{_clean_title(listing.title)}]({listing.url}) — "
-                f"{_escape_md(target.name)} · {_escape_md(listing.source)}"
-            )
-        lines.append("")
+        lines += _lead_lines(leads)
 
     lines += setup_lines(statuses)
     return "\n".join(lines).strip()

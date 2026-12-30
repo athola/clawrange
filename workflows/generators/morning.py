@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import statistics
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -63,10 +64,85 @@ async def morning_digest_generator(
 ) -> None:
     """Deliver the daily outreach rundown to Telegram.
 
-    The report combines Reddit picks (below) with the other channels
+    The report combines Reddit picks (`_pick_reddit`) with the other channels
     from `rundown.gather_other_channels` (Hacker News, GitHub issues,
     web search), an LLM synthesis, per-source health, and the subreddit
     coverage report.
+
+    Filters posts already surfaced for that project via scan_cache.
+    Marks every delivered post as `seen` so tomorrow's digest won't
+    repeat it. Each pick renders as a 3-line block in Telegram:
+    title-with-link / facts / why-comment. No comment drafts are
+    queued — the operator reads, taps the direct URL, and writes
+    their own replies.
+    """
+
+    plan = post_picks._scan_plan(
+        brain_db, project_slugs, extra_subreddits, "morning_digest"
+    )
+    if plan is None:
+        return
+    projects, _, _ = plan
+
+    reddit = await _pick_reddit(
+        brain_db, plan, top_per_project, popularity_multiplier, popular_bonus_cap
+    )
+
+    # Non-curated subs that crossed the auto-promote threshold since the
+    # last digest. The report names them, and only a delivered report
+    # promotes them: otherwise a failed send changes the project's list and
+    # the owner is never told.
+    promotions = _find_promotions(brain_db, projects)
+
+    report, evidence, synthesis = await _compose_digest(
+        brain_db, projects, reddit, promotions, kwargs.get("profile_name")
+    )
+    sent, total = await telegram.notify_long(report)
+
+    # The status row is how "did it arrive?" gets answered later, so it
+    # records delivery, not just that the cron fired.
+    counts = (
+        f"{len(evidence)} items, "
+        f"{sum(len(v) for v in reddit.by_project.values())} reddit picks, "
+        f"{len(promotions) if sent == total else 0} promoted, "
+        f"synthesis {'ok' if synthesis else 'off'}"
+    )
+    status = common._delivery_status(sent, total, counts)
+    common._record_status(brain_db, schedule_id, status)
+
+    if sent < total:
+        logger.warning("morning_digest: %s; not marking seen", status)
+        return
+
+    _mark_digest_delivered(
+        brain_db,
+        [p["slug"] for p in projects],
+        reddit.by_project,
+        reddit.emerging,
+    )
+    _promote_subreddits(brain_db, promotions)
+    logger.info("morning_digest: %s", status)
+
+
+@dataclass
+class _RedditPicks:
+    """What Reddit gave this digest, and how its searches went."""
+
+    # Strict picks then bonus picks per project, as (post, is_bonus) pairs.
+    by_project: dict[str, list[tuple[RedditPost, bool]]]
+    # Picks from subreddits outside the project's list.
+    emerging: dict[str, list[RedditPost]]
+    health: reddit_search.SearchHealth
+
+
+async def _pick_reddit(
+    brain_db,
+    plan: tuple[list[dict], list[str], dict[str, set[str]]],
+    top_per_project: int,
+    popularity_multiplier: float,
+    popular_bonus_cap: int,
+) -> _RedditPicks:
+    """Search Reddit for the digest's picks. `plan` is `_scan_plan`'s.
 
     Two-tier Reddit picks per project:
     - Strict tier: posts whose title/snippet literally matches the
@@ -82,20 +158,7 @@ async def morning_digest_generator(
     The adaptive threshold makes the bonus tier fair across busy and
     quiet subs: r/resumes' "popular" bar is far lower than
     r/ClaudeCode's, but each gets the same relative treatment.
-
-    Filters posts already surfaced for that project via scan_cache.
-    Marks every delivered post as `seen` so tomorrow's digest won't
-    repeat it. Each pick renders as a 3-line block in Telegram:
-    title-with-link / facts / why-comment. No comment drafts are
-    queued — the operator reads, taps the direct URL, and writes
-    their own replies.
     """
-
-    plan = post_picks._scan_plan(
-        brain_db, project_slugs, extra_subreddits, "morning_digest"
-    )
-    if plan is None:
-        return
     projects, scan_subreddits, project_sub_sets = plan
 
     # One tally across every Reddit call this run, so the report can say
@@ -121,34 +184,39 @@ async def morning_digest_generator(
     # that match relevance get tagged emerging — surfaced in their own
     # 🆕 section AND, once delivered, recorded as hits in subreddit_stats
     # so they accumulate toward the auto-promote threshold (≥5 hits in 14d).
-    emerging_picks_by_project = await _discover_emerging(
+    emerging = await _discover_emerging(
         brain_db,
         projects,
         project_sub_sets,
         health=health,
         taken={p.id for picks in picks_by_project.values() for p, _ in picks},
     )
+    return _RedditPicks(picks_by_project, emerging, health)
 
-    # Non-curated subs that crossed the auto-promote threshold since the
-    # last digest. The report names them, and only a delivered report
-    # promotes them: otherwise a failed send changes the project's list and
-    # the owner is never told.
-    promotions = _find_promotions(brain_db, projects)
 
+async def _compose_digest(
+    brain_db,
+    projects: list[dict],
+    reddit: _RedditPicks,
+    promotions: list[tuple[str, str]],
+    profile_name: str | None,
+) -> tuple[str, list[rundown.Evidence], str | None]:
+    """Add the other channels and the synthesis to the Reddit picks.
+    Returns the report, its evidence and the synthesis (None when off)."""
     # Evidence from every channel. Reddit picks keep their tiering; the
     # other channels degrade independently so one outage never empties
     # the report.
     evidence: list[rundown.Evidence] = []
     for project in projects:
         slug = project["slug"]
-        for post, is_bonus in picks_by_project.get(slug, []):
+        for post, is_bonus in reddit.by_project.get(slug, []):
             evidence.append(_reddit_evidence(project, post, is_bonus, "Reddit"))
-        for post in emerging_picks_by_project.get(slug, []):
+        for post in reddit.emerging.get(slug, []):
             evidence.append(_reddit_evidence(project, post, False, "🆕 Emerging subs"))
-    policy = _outreach_policy(kwargs.get("profile_name"))
+    policy = _outreach_policy(profile_name)
     other, statuses = await rundown.gather_other_channels(projects, policy)
     evidence = rundown.assign_refs(projects, evidence + other)
-    statuses.insert(0, rundown.reddit_status(health))
+    statuses.insert(0, rundown.reddit_status(reddit.health))
     synthesis = await rundown.synthesize(projects, evidence, policy)
 
     report = rundown.build_report(
@@ -160,31 +228,7 @@ async def morning_digest_generator(
         now=datetime.now(UTC),
         policy=policy,
     )
-    sent, total = await telegram.notify_long(report)
-
-    # The status row is how "did it arrive?" gets answered later, so it
-    # records delivery, not just that the cron fired.
-    counts = (
-        f"{len(evidence)} items, "
-        f"{sum(len(v) for v in picks_by_project.values())} reddit picks, "
-        f"{len(promotions) if sent == total else 0} promoted, "
-        f"synthesis {'ok' if synthesis else 'off'}"
-    )
-    status = common._delivery_status(sent, total, counts)
-    common._record_status(brain_db, schedule_id, status)
-
-    if sent < total:
-        logger.warning("morning_digest: %s; not marking seen", status)
-        return
-
-    _mark_digest_delivered(
-        brain_db,
-        [p["slug"] for p in projects],
-        picks_by_project,
-        emerging_picks_by_project,
-    )
-    _promote_subreddits(brain_db, promotions)
-    logger.info("morning_digest: %s", status)
+    return report, evidence, synthesis
 
 
 async def _collect_digest_candidates(
