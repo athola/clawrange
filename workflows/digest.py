@@ -13,6 +13,7 @@ import re
 import time
 
 import telegram
+from state_file import heartbeat_seen_path, read_json, write_json
 
 logger = logging.getLogger("clawrange.digest")
 
@@ -33,7 +34,7 @@ HEARTBEAT_DIGEST_INTERVAL = float(
 
 HEARTBEAT_DIGEST_MAX_MESSAGES = int(
     os.getenv("HEARTBEAT_DIGEST_MAX_MESSAGES", "20")
-)  # direct sends per flush; Telegram rate-limits bots to ~20 msgs/min/chat
+)  # items per digest, not messages: an item too long for one takes several
 
 DIGEST_RESULT_LIMIT = int(
     os.getenv("HEARTBEAT_DIGEST_RESULT_LIMIT", "3500")
@@ -75,21 +76,12 @@ def record_heartbeat_done(now: float | None = None) -> None:
 
 def _write_stamp(key: str, now: float | None) -> None:
     """Update one key of the heartbeat stamp file, keeping the other."""
-    path = os.getenv("HEARTBEAT_SEEN_PATH", "/data/heartbeat_seen.json")
+    path = heartbeat_seen_path()
+    saved = read_json(path)
+    data = {"ts": saved.get("ts"), "done_ts": saved.get("done_ts")}
+    data[key] = now if now is not None else time.time()
     try:
-        try:
-            with open(path) as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        data.setdefault("done_ts", None)
-        data[key] = now if now is not None else time.time()
-        tmp = f"{path}.tmp"
-        with open(tmp, "w") as fh:
-            json.dump({"ts": data.get("ts"), "done_ts": data["done_ts"]}, fh)
-        os.replace(tmp, path)
+        write_json(path, data)
     except OSError as exc:
         # The stamp is an observability aid; a heartbeat must never fail
         # because it could not be recorded.
@@ -142,22 +134,19 @@ def _digest_load() -> None:
 
 
 def _digest_save() -> None:
-    """Persist the buffer and clock atomically (tmp + ``os.replace``)."""
+    """Persist the buffer and clock."""
     path = _digest_state_path()
     try:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        tmp = f"{path}.tmp"
-        with open(tmp, "w") as fh:
-            json.dump(
-                {
-                    "lines": _digest_state["lines"],
-                    "last_flush": _digest_state["last_flush"],
-                },
-                fh,
-            )
-        os.replace(tmp, path)
+        write_json(
+            path,
+            {
+                "lines": _digest_state["lines"],
+                "last_flush": _digest_state["last_flush"],
+            },
+        )
     except OSError as exc:
         logger.error("digest state save failed: %s", exc)
 
@@ -241,7 +230,7 @@ def _digest_commit(
     """Release the flushed lines, keeping what was not delivered.
 
     Re-buffered: lines with any failed message, and lines deferred past the
-    per-digest message cap. Lines recorded while the sends were in flight
+    per-digest item cap. Lines recorded while the sends were in flight
     (anything after the taken prefix) are preserved.
     """
     _digest_load()
@@ -323,8 +312,9 @@ def _digest_plan(lines: list[str]) -> tuple[list[str], list[int | None], int]:
     The hour's header rides the first message; an item longer than the send
     limit chunks across messages instead of being clipped. A runaway hour
     (scheduler bug, burst of created-task lines) stops at
-    HEARTBEAT_DIGEST_MAX_MESSAGES direct sends — Telegram rate-limits bots —
-    and names what was deferred; deferred items stay buffered for the next digest.
+    HEARTBEAT_DIGEST_MAX_MESSAGES items — Telegram rate-limits bots to about
+    20 messages a minute — and names what was deferred; deferred items stay
+    buffered for the next digest. Long items can still add up to more messages.
     """
     item_word = "item" if len(lines) == 1 else "items"
     header = f"Heartbeat digest ({len(lines)} {item_word} this hour):"
