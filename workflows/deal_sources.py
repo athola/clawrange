@@ -96,7 +96,13 @@ def parse_feed(xml_text: str, source: str) -> list[Listing]:
     """
     if re.search(r"<!(DOCTYPE|ENTITY)", xml_text, re.IGNORECASE):
         raise ValueError("feed declares a DTD; refusing to parse")
-    root = ET.fromstring(xml_text)  # noqa: S314 - DTDs rejected above
+    try:
+        root = ET.fromstring(xml_text)  # noqa: S314 - DTDs rejected above
+    except ET.ParseError as exc:
+        raise ValueError(f"feed unparseable: {exc}") from exc
+    if root.tag not in ("rss", f"{{{_NS['atom']}}}feed"):
+        # A block page can be well-formed; it must not read as an empty feed.
+        raise ValueError("page is not a feed")
     out: list[Listing] = []
     for item in root.iter("item"):
         title = (item.findtext("title") or "").strip()
@@ -245,11 +251,18 @@ async def fetch_reddit(
             resp = await reddit_search.get_retrying_429(
                 client, url, {"User-Agent": USER_AGENT}, health, sleep, pace * 2
             )
-            if resp.status_code == 200:
-                out.extend(parse_feed(resp.text, f"r/{sub}"))
         except Exception as exc:
             logger.warning("deals: reddit r/%s feed failed: %r", sub, exc)
             health.record("error")
+            continue
+        if resp.status_code != 200:
+            continue
+        try:
+            out.extend(parse_feed(resp.text, f"r/{sub}"))
+            health.record(200)
+        except ValueError as exc:
+            logger.warning("deals: reddit r/%s: %s", sub, exc)
+            health.record_block_page()
     return out, reddit_status(health)
 
 
