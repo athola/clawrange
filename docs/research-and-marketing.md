@@ -512,8 +512,9 @@ The income loop (TR-014) reviews money weekly. Its input is the ledger
   The proxy drops both the replies and your `/ledger` messages
   (string or content-part turns) from the history it forwards, and
   redacts them in its log line. The weekly review task sees totals only.
-  Not covered: a summary OpenClaw writes on its own (compaction) that
-  folds earlier turns into one message.
+  Summaries OpenClaw asks for or stores are covered too. The limit left:
+  a part you quote from a reply that is no longer in the request cannot
+  be recognized.
 - **It is not your books.** Lenders read business bank statements, tax
   returns and accounting-software P&L. Use the ledger for the weekly
   loop, and keep a separate business bank account.

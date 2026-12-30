@@ -197,7 +197,9 @@ Every call also checks that its path survives unchanged.
    - Funnel: `tailscale funnel --bg 8765` (the first run may ask you to
      allow Funnel in the tailnet policy).
    - Caddy: `mcp.YOUR_DOMAIN { reverse_proxy <node tailscale ip>:8765 }`,
-     and add the Tailscale IP binding to the connector's ports.
+     and add the Tailscale IP binding to the connector's ports. The policy
+     in the deployment guide lets the gateway reach only ports 3000, 5678
+     and 2026, so allow `tag:node:8765` there too.
 6. Check from outside: `curl -s <public URL>/.well-known/oauth-protected-resource/mcp`
    should show `"resource": "<public URL>/mcp"`.
 7. In Claude: Customize > Connectors > Add custom connector, URL

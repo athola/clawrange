@@ -63,8 +63,8 @@ paper: {...}             # paper-trading sleeves, never real orders (optional)
 
 `${VAR}` tokens in any value are resolved from the environment at load time.
 An **unset variable resolves to `""`** and the affected connector or CRM is
-treated as *unconfigured*. It logs a warning and is skipped rather than
-crashing boot. Put real secrets in `.env` (see `.env.example`), never in the
+treated as *unconfigured*. The service still starts, and each run of that
+connector's sync records an error (`no url configured`) until it is set. Put real secrets in `.env` (see `.env.example`), never in the
 committed profile.
 
 ## 2. Persona (`assistant`)

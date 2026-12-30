@@ -431,7 +431,7 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 **Persona & meta-learning (profile-driven, identity block optional)**
 - `POST /persona/propose` `{kind, target, content, source}`: queue a
   persona/identity enhancement as a pending learning and `[DRAFT]` task
-- `GET  /persona/proposals?status=&profile=`: list proposals
+- `GET  /persona/proposals?status=`: list the active profile's proposals
 - `POST /persona/proposals/{id}/approve`: approve → append and atomic re-render
 - `POST /persona/proposals/{id}/reject`: reject (idempotent)
 - `POST /persona/render`: re-render current profile to its targets

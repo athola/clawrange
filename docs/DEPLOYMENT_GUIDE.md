@@ -141,11 +141,8 @@ Create a DNS A record:
 |------|------|-------|-----|
 | A | `ai` (or `@`) | `<droplet-public-ip>` | 300 |
 
-If you need to expose workflow webhooks (e.g. Telegram callbacks) on a separate hostname:
-
-| Type | Name | Value | TTL |
-|------|------|-------|-----|
-| A | `webhooks` | `<droplet-public-ip>` | 300 |
+The stack needs no other public name: Telegram is polled, so nothing calls
+back. Add a second record only for a webhook route you write yourself.
 
 ### 2.3 Run the gateway setup script
 
@@ -212,7 +209,7 @@ curl -s https://ai.yourdomain.com/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <your-gateway-token>" \
   -d '{
-    "messages": [{"role": "user", "content": "What homes do you have?"}]
+    "messages": [{"role": "user", "content": "What can you help me with?"}]
   }'
 ```
 

@@ -15,7 +15,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   with `openssl rand -hex 32`.
 - **Stricter requests.** `PATCH /sched/{id}` answers 422 to a field it does
   not know. Task priorities outside 1 to 5 and limits below 1 are 422
-  instead of being adjusted. A duplicate schedule name or project repo is
+  instead of being adjusted, except on `/brain/search`, which still
+  brings its limit into range. A duplicate schedule name or project repo is
   409. `/brain/search` answers 500 when the index is broken instead of an
   empty list, and `POST /persona/reflect` 502 when no LLM answered.
 - **Profiles are checked harder.** Settings that used to load and then break
@@ -70,7 +71,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 - **Reddit without credentials is retired.** With no `REDDIT_*`
   credentials nothing calls Reddit any more: reports show it as
   retired, not as an outage, `morning_scan` queues GitHub tasks only,
-  `/research` drops `discourse` from its defaults and `POST /scan/reddit`
+  `/research` drops `discourse` from its defaults unless
+  `OPENROUTER_API_KEY` is set (see below), and `POST /scan/reddit`
   returns 503. Reddit stopped issuing self-service keys and is ending
   keyless access. Set `REDDIT_PUBLIC_FALLBACK=1` to keep the old keyless
   path while it lasts.
@@ -98,8 +100,8 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
   and profiles refuse a schedule that lacks a required kwarg (`pipeline`
   needs `connector`) or names a date that never comes. A page slug may not
   be blank or end in a sub-resource name (`/links`, `/tags`, `/timeline`,
-  `/versions`, `/chunks`, `/graph`) or in `/links/<x>` or `/tags/<x>`. List limits above 1000 and text with
-  half an emoji are 422.
+  `/versions`, `/chunks`, `/graph`) or in `/links/<x>` or `/tags/<x>`. List limits above 1000 (not on
+  `/brain/search`) and text with half an emoji are 422.
 - **Time windows are `15m`, `24h` or `7d`.** `since` on `/scan/reddit` and
   `/research`, and the pulse `window`, take any number of `m`, `h` or `d`.
   Other values used to mean a week and are now refused, so check any stored

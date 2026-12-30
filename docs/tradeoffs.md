@@ -33,7 +33,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 | TR-008 | specify | accepted | Brain is SQLite (FTS5 and sqlite-vec) in the workflows container, not a separate vector DB |
 | TR-007 | execute | accepted | Workflows keeps running as root; persona renders copy the target's mode and owner |
 | TR-006 | execute | accepted | `/healthz` stays 200 while degraded; the body, boot alert and logs carry the state |
-| TR-005 | execute | proposed | Keyword fallback ORs terms; hybrid with vectors unchanged until the eval shows a win |
+| TR-005 | execute | accepted | Keyword fallback ORs terms; hybrid with vectors unchanged until the eval shows a win |
 | TR-004 | execute | superseded | Keep per-file dev mounts; directory mount blocked by the nested soul.md bind (resolved: soul.md moved to `/opt`) |
 | TR-003 | plan | accepted | Regression-lock marketing seeds (RED equivalence test) before deleting constants |
 | TR-002 | specify | accepted | Minimal CRMAdapter interface and templated-SQL only (no LLM raw SQL) |
@@ -572,7 +572,7 @@ is not built.
   tiers and emerging-subreddit discovery. Keyless tests now need the
   opt-in flag, which `conftest.py` sets for the whole suite.
 - **Evidence**: `retired()`, `RETIRED_REASON` and `RedditRetired` in
-  `workflows/reddit_search.py`; callers in `generators.py`, `research.py`,
+  `workflows/reddit_search.py`; callers in `generators/`, `research.py`,
   `research_router.py`, `app.py`, `chat_commands.py`, `deal_sources.py`
   and `rundown.reddit_status`; `workflows/tests/test_reddit_retired.py`.
   Devvit sources: `docs/guides/faq.mdx`, `docs/devvit_rules.md` and
@@ -957,10 +957,11 @@ is not built.
 - **Changed by TR-032**: `security_status` and `hardening_plan` add the
   new-device window, per-CVE KEV detail and the plan to what the owner's
   Claude reads. The same limits hold.
-- **Negative consequences**: the marker filter only covers string content;
-  if OpenClaw ever reformats stored assistant turns, the strip misses them.
-  A quoted reply is dropped from a user turn only when OpenClaw puts it in
-  a leading metadata block.
+- **Changed by TR-022**: the filter reads every form OpenClaw 2026.11.6
+  writes, content parts and quotes included. The limit left is a part
+  quoted after its message has gone.
+- **Negative consequences**: a new OpenClaw format can get past the filter,
+  so its fixture is rebuilt when the image is bumped.
 - **Evidence**: `homelab_get`/`homelab_put` in `workflows/brain_db.py`,
   the `homelab-census` network in `docker-compose.yml`,
   `HOMELAB_REPLY_MARKER` and its proxy test.
@@ -998,8 +999,8 @@ is not built.
 - **Borrowed rules**: PSD2 dynamic linking (approval bound to the literal
   action), rail interlocking (deny on any failure), the nuclear weak-link
   idea (repeated failure disables actuation instead of allowing guesses).
-- **Negative consequences**: codes and lockout state are in memory, so a
-  restart clears them. A non-admin `clawrange` HA user is recommended;
+- **Negative consequences**: pending codes are in memory, so a restart
+  clears them. A non-admin `clawrange` HA user is recommended;
   HA's read-only group may not be selectable in its UI.
 - **Evidence**: `workflows/homelab/actions.py`, `service.request_action`
   and `confirm_action`, `workflows/tests/test_homelab_actions.py`.
@@ -1187,7 +1188,7 @@ is not built.
   - The strategy doc is `config/profiles/marketing/income-strategy.md`,
     not `docs/income-strategy.md`.
   - The review checklist is the profile's `income_review` block, with a
-    generic default in `generators.py`.
+    generic default in `generators/money.py`.
 - **Deferred**: an `!income` command family (status, review, propose) and
   a ccxt exchange adapter: balance reads first, a paper engine, then
   approval-gated orders with trade-only keys. Both wait on a funded
@@ -1456,7 +1457,8 @@ is not built.
 ## TR-005: Measure retrieval offline before tuning it
 
 - **Phase**: execute
-- **Status**: proposed
+- **Status**: accepted; the eval gates every push. Chunk size (chunk-150
+  below) is still open.
 - **Decision (Y-statement)**: In the context of brain search quality, facing
   levers that the literature says help (RRF k and weights, contextual
   headers, chunk size, Matryoshka truncation), we decided to **gate changes on
