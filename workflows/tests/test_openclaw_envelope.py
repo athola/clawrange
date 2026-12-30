@@ -3,7 +3,8 @@
 ``fixtures/openclaw/context-2026.11.6.json`` is the output of OpenClaw 2026.11.6's
 own functions (``buildInboundUserContextPrefix`` and the summary serializer)
 for invented messages; ``context.mjs`` beside it prints it. Each value ends
-where the user's text begins, except ``stored`` and ``summary``.
+where the user's text begins, except ``stored``, ``summary`` and
+``unanswered``.
 """
 
 import json
@@ -27,6 +28,9 @@ FORMS = json.loads(
 SUMMARY = FORMS.pop("summary")
 # A summary OpenClaw stored without a model, replayed at the head of every turn.
 STORED = FORMS.pop("stored")
+# A message that got no answer (OpenClaw restarted, say), put in front of the
+# next one; the second is the same for a message no person sent.
+UNANSWERED = [FORMS.pop("unanswered"), FORMS.pop("unanswered_internal")]
 PRIVATE = {
     "role": "assistant",
     "content": f"{LEDGER_REPLY_MARKER}\n\n*December*\nincome acme $450.00\n",
@@ -423,7 +427,7 @@ def test_a_text_part_without_text_is_read(client, provider):
 
 
 def test_the_runtime_context_loses_its_private_lines():
-    """The filled form is assumed: OpenClaw's own output has not been seen."""
+    """The heading is OpenClaw's; how it lists the inputs is assumed."""
     text = (
         "OpenClaw runtime context:\n## Temporal context\n- Now: Wednesday\n"
         "## Interrupted inputs\n- /ledger add 450 income acme\n"
@@ -435,8 +439,8 @@ def test_the_runtime_context_loses_its_private_lines():
 
 
 QUEUED = (
-    "[Queued messages while agent was busy]\n\n---\nQueued #1\n/todo call the clinic"
-    "\n\n---\nQueued #2\nwhen do the bins go out?"
+    "[Queued messages while agent was busy]\n\n---\nQueued #1 (from Al)\n"
+    "/todo call the clinic\n\n---\nQueued #2 (from Al)\nwhen do the bins go out?"
 )
 
 
@@ -444,13 +448,65 @@ QUEUED = (
 def test_a_command_among_queued_messages_is_refused_not_forwarded(
     client, provider, command
 ):
-    """The layout is assumed: OpenClaw's own output has not been seen."""
+    """The layout of OpenClaw's buildCollectItemPrefix. Telegram messages are
+    never collected like this, those of other channels are."""
     turn = _user(QUEUED.replace("/todo call the clinic", command))
     reply = _post(client, turn).json()["choices"][0]["message"]
     assert "own message" in reply["content"] and provider == []
     assert _post(client, turn, reply, _user("well?")).status_code == 200
     sent = json.dumps(provider)
     assert "clinic" not in sent and "when do the bins" in sent
+
+
+def _unanswered(form: str, old: str, new: str) -> dict:
+    return _user(form.replace("OLD MESSAGE", old).replace("NEW MESSAGE", new))
+
+
+@pytest.mark.parametrize("form", UNANSWERED, ids=["user", "internal"])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("/todo call the clinic", "when do the bins go out?"),
+        ("/home clinic", "when do the bins go out?"),
+        ("/todo\nmilk\n\ncall the clinic", "when do the bins go out?"),
+        ("when do the bins go out?", "/todo call the clinic"),
+        ("when do the bins go out?\n\nand the glass?", "/shop\nmilk\nclinic"),
+    ],
+)
+def test_a_command_beside_an_unanswered_message_is_refused(
+    client, provider, form, old, new
+):
+    turn = _unanswered(form, old, new)
+    reply = _post(client, turn).json()["choices"][0]["message"]
+    assert "own message" in reply["content"] and provider == []
+    assert _post(client, turn, reply, _user("well?")).status_code == 200
+    assert "clinic" not in json.dumps(provider)
+
+
+@pytest.mark.parametrize("form", UNANSWERED, ids=["user", "internal"])
+def test_a_ledger_command_beside_an_unanswered_message_stays_here(
+    client, provider, form
+):
+    for old, new in ((TOLD, "hello"), ("hello", TOLD)):
+        assert _post(client, _unanswered(form, old, new)).status_code == 200
+    assert provider == []
+
+
+@pytest.mark.parametrize("form", UNANSWERED, ids=["user", "internal"])
+def test_ordinary_messages_beside_an_unanswered_one_are_answered(
+    client, provider, form
+):
+    turn = _unanswered(form, "is it cold?\n\nand wet?", "what about /etc/hosts?")
+    assert _post(client, turn).status_code == 200
+    sent = json.dumps(provider)
+    assert "and wet?" in sent and "/etc/hosts" in sent
+
+
+def test_an_unanswered_reply_to_a_private_message_loses_its_quote(client, provider):
+    turn = _unanswered(UNANSWERED[0], FORMS["reply"] + "what is this?", "hello?")
+    assert _post(client, turn).status_code == 200
+    sent = json.dumps(provider)
+    assert "what is this?" in sent and "450" not in sent
 
 
 def test_a_pasted_list_as_last_queued_message_is_refused(client, provider):
@@ -508,8 +564,20 @@ def test_text_that_only_looks_like_an_envelope_stays():
         "x: ⟦openclaw:ctx⟧\n```json\n{\n" * 4_000,
         "[ledger] " * 10_000,
         "Queued #1\n" * 10_000,
+        UNANSWERED[0].split("\n")[0] + "\n" + "\n\n/" * 20_000,
+        (UNANSWERED[0].split("\n")[0] + "\nx\n\n") * 3_000,
     ],
-    ids=["quote", "window", "summary", "line breaks", "blocks", "markers", "queue"],
+    ids=[
+        "quote",
+        "window",
+        "summary",
+        "line breaks",
+        "blocks",
+        "markers",
+        "queue",
+        "starts",
+        "earlier",
+    ],
 )
 def test_long_input_is_read_quickly(text):
     start = time.perf_counter()

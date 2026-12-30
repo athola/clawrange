@@ -466,6 +466,9 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 - Quoting a homelab alert, report or confirmation code no longer puts its
   text in front of a model, and a forwarded or pasted ledger, home or list
   reply is refused.
+- When a message got no answer and OpenClaw puts it in front of the next one,
+  a `/todo`, `/shop` or `/home` line in it is refused instead of being sent to
+  a model. `/ledger` lines and quotes were already caught there.
 - Stopping the Claude bridge with a request queued, or in its first moment,
   no longer leaves that conversation on disk.
 - Names in model-written rundown text can no longer be tapped as links.

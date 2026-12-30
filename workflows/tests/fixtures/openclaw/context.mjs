@@ -46,4 +46,13 @@ await summaries.d([
 undefined, summary, undefined, (_model, context) => { sent = context; throw new Error("captured"); }, {},
 ).catch(() => {});
 out.summary = sent.messages[0].content[0].text;
+
+// A message that got no answer, put in front of the next one.
+const attempt = await import("/app/dist/attempt-prompt-helpers-CdWNYyB-.mjs");
+const earlier = (kind) => attempt.r({
+  prompt: out.plain + "NEW MESSAGE",
+  leafMessage: { ...say("user", out.plain + "OLD MESSAGE"), ...(kind && { provenance: { kind } }) },
+}).prompt;
+out.unanswered = earlier();
+out.unanswered_internal = earlier("internal_system");
 console.log(JSON.stringify(out, null, 1));

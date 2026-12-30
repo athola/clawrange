@@ -973,6 +973,10 @@ is not built.
 - **Changed by TR-022**: the filter reads every form OpenClaw 2026.11.6
   writes, content parts and quotes included. The limit left is a part
   quoted after its message has gone.
+- **Joined messages**: OpenClaw puts a message that got no answer in front of
+  the next one, and collects queued ones outside Telegram. Nothing marks where
+  the next message begins, so every blank line before new context or a `/` is
+  tried. One private command among them refuses the whole turn.
 - **Alerts and reports have no marker**, so the proxy compares quotes with
   the homelab rows of the alert log (30 days). Codes are never logged; those
   messages start with `[homelab]` instead. A quote of under 8 letters or

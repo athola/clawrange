@@ -63,8 +63,22 @@ _RUNTIME_LINE = "runtime: agent="
 # OpenClaw 2026.8+ appends a separate user message carrying runtime context
 # (temporal context, interrupted inputs) after the real one.
 _RUNTIME_CONTEXT = "openclaw runtime context:"
-# Messages that came in while OpenClaw was busy, joined into one turn.
-_QUEUED_RE = re.compile(r"^(?:---[ \t]*\n)?Queued #\d+[^\n]*\n", re.I | re.M)
+# What stands before each message of a turn that joins several: those that came
+# in while OpenClaw was busy, or one that got no answer before the next.
+_UNANSWERED = (
+    r"\[(?:Earlier unanswered user message\."
+    r"|Queued user message from a previous active turn;)[^\]\n]*\]\n"
+)
+_QUEUED_RE = re.compile(
+    rf"^(?:(?:---[ \t]*\n)?Queued #\d+[^\n]*\n|{_UNANSWERED})", re.I | re.M
+)
+_UNANSWERED_RE = re.compile(_UNANSWERED, re.I)
+# Nothing marks where the next message begins after an unanswered one, so
+# each blank line before new context or a command may be the place.
+_NEXT_RE = re.compile(
+    rf"(?<=\n)[ \t]*\n(?=/|\[cron:|\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d|{_LABEL})",
+    re.I | re.M,
+)
 
 # A line of a message window: "#41 2026-12-30 02:50:01 UTC [reply target] bot: …"
 _LINE_HEAD_RE = re.compile(r"^[^\n]*?: ")
@@ -198,9 +212,24 @@ def is_runtime_context(text: str) -> bool:
     return text.lstrip().lower().startswith(_RUNTIME_CONTEXT)
 
 
+def _joined(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """A turn that joins several messages: what stands before the first, then
+    each heading with its message. Put together again they are ``text``."""
+    heads = _QUEUED_RE.findall(text)
+    start, *parts = _QUEUED_RE.split(text)
+    found: list[tuple[str, str]] = []
+    for head, part in zip(heads, parts, strict=True):
+        begin = 0
+        for gap in _NEXT_RE.finditer(part) if _UNANSWERED_RE.match(head) else ():
+            found.append((head, part[begin : gap.start()]))
+            head, begin = gap.group(), gap.end()
+        found.append((head, part[begin:]))
+    return start, found
+
+
 def queued(text: str) -> list[str]:
     """The user's messages in a turn that joins several; [] for a single one."""
-    return [strip(part) for part in _QUEUED_RE.split(text)[1:]]
+    return [strip(part) for _, part in _joined(text)[1]]
 
 
 def is_summary(text: str) -> bool:
@@ -260,13 +289,10 @@ def _entry(label: str, text: str, known: Known) -> str | None:
 
 def _queue(text: str, known: Known) -> str:
     """Without the private commands among messages joined into one turn."""
-    heads = _QUEUED_RE.findall(text)
-    if not heads:
-        return text
-    start, *parts = _QUEUED_RE.split(text)
+    start, found = _joined(text)
     return start + "".join(
         head + (f"{HIDDEN_MESSAGE}\n\n" if known.command(strip(part)) else part)
-        for head, part in zip(heads, parts, strict=True)
+        for head, part in found
     )
 
 
