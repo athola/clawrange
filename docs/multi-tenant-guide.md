@@ -333,6 +333,15 @@ the one in `.env`, then the default `data/crm/crm.db`. The container reads
 `data/brain/crm.db`, so run `CRM_DB_PATH=data/brain/crm.db make seed-demo`
 (or set it in `.env`) to seed the database the running stack uses.
 
+On Linux the container runs as root and creates `crm.db` on its first start
+with this profile. After that `make seed-demo` stops with "attempt to write a
+readonly database"; seed from a one-off container instead:
+
+```bash
+docker compose run --rm --no-deps -e PYTHONPATH=/app \
+  -v "$PWD/scripts:/scripts:ro" --entrypoint python workflows /scripts/seed_demo.py
+```
+
 ## 8. Outreach and deal policy
 
 ### `reddit` and `awesome_lists`
