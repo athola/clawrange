@@ -182,7 +182,9 @@ def render_net(
     age_h = (obs.now - aware(cen.when)).total_seconds() / 3600
     random_n = sum(1 for d in cen.devices if d.randomized)
     lines = [
-        f"Census: {age_h:.1f}h old",
+        f"Census: {age_h:.1f}h old"
+        if age_h >= 0
+        else f"Census: dated {-age_h:.1f}h in the future",
         f"Devices: {len(cen.devices)} "
         f"({len(cen.devices) - random_n} universal, {random_n} randomized)",
     ]

@@ -14,7 +14,7 @@ import json
 import logging
 import ssl
 from collections.abc import Awaitable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
@@ -25,6 +25,7 @@ from errors import UpstreamError, http_reason
 from .config import HomelabConfig
 from .models import Census, EntityState, Monitor, Observation
 from .parse import (
+    aware,
     devices_from_census,
     entities_from_states,
     has_mac_table,
@@ -104,7 +105,12 @@ async def fetch_ha_states(
     )
     if not isinstance(payload, list):
         raise UpstreamError("unexpected response shape")
-    return entities_from_states(payload)
+    entities = entities_from_states(payload)
+    if not entities:
+        # Home Assistant always has some. None would clear what the watch
+        # knows about entities that are down.
+        raise UpstreamError("no entities in the answer")
+    return entities
 
 
 async def call_ha_service(
@@ -201,7 +207,9 @@ async def fetch_kuma(
     if not isinstance(beats, dict) or not isinstance(beats.get("heartbeatList"), dict):
         raise UpstreamError("unexpected heartbeat shape")
     monitors = monitors_from_kuma(page, beats)
-    if monitors and all(m.status is None for m in monitors):
+    if not monitors:
+        raise UpstreamError("no monitors on the status page")
+    if all(m.status is None for m in monitors):
         # Listed but never beaten: reading that as "nothing is down" would
         # hide a dead Kuma.
         raise UpstreamError("no heartbeat data for any monitor")
@@ -209,6 +217,20 @@ async def fetch_kuma(
 
 
 # ─── Census ─────────────────────────────────────────────────────────
+
+
+# Two clocks may differ by this much before a date counts as ahead.
+CLOCK_SLACK = timedelta(minutes=5)
+
+
+def _clock_error(census: Census, now: datetime) -> str | None:
+    """Why the census dates cannot be trusted: a file dated ahead would hide
+    a scanner that stopped for as long as it is ahead."""
+    dates = (census.when, census.ports_when, census.router_when, census.kev_when)
+    ahead = max(aware(d) for d in dates if d is not None) - now
+    if ahead <= CLOCK_SLACK:
+        return None
+    return f"dated {ahead.total_seconds() / 3600:.0f}h ahead; check the scanner clock"
 
 
 def _when(payload: Any) -> datetime | None:
@@ -332,7 +354,10 @@ async def observe(
             data[source] = result
     census = data.get("census")
     if census is not None:
-        for part, reason in census.part_errors.items():
+        parts = dict(census.part_errors)
+        if clock := _clock_error(census, now):
+            parts["clock"] = clock
+        for part, reason in parts.items():
             errors[f"census.{part}"] = reason
             logger.warning("homelab census.%s: %s", part, reason)
     return Observation(
