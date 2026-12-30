@@ -164,6 +164,115 @@ def _unseen(brain_db, kind: str, items: list, slug: str) -> list:
     return [x for x in items if not brain_db.is_seen(kind, str(x.id), slug)]
 
 
+def _scan_query(search_terms: list[str], topics: list[str]) -> str:
+    """What a scan searches for: the project's search terms, else its topics."""
+    return " OR ".join(search_terms[:3]) if search_terms else " ".join(topics[:3])
+
+
+async def _scan_reddit(slug: str, brain_db) -> str | None:
+    """New Reddit posts for a project, marked seen; None for an unknown one."""
+    project = brain_db.get_project(slug)
+    if not project:
+        return None
+
+    topics = project_list(project, "topics")
+    subreddits = project_list(project, "subreddits")
+    search_terms = project_list(project, "search_terms")
+
+    if reddit_search.retired():
+        return f"Reddit scan for {slug}: skipped. {reddit_search.RETIRED_REASON}."
+    query = _scan_query(search_terms, topics)
+    results = _unseen(
+        brain_db,
+        "reddit_post",
+        await reddit_search.search_subreddits(
+            query, subreddits or tenant_profile.default_subreddits()
+        ),
+        slug,
+    )
+
+    if not results:
+        return f"Reddit scan for {slug}: no new relevant posts found."
+
+    shown = results[:_REDDIT_SHOWN]
+    lines = [f"Reddit scan for {slug} ({len(results)} results):\n"]
+    for i, r in enumerate(shown, 1):
+        lines.append(
+            f"{i}. {r.title}\n"
+            f"   r/{r.subreddit} | {r.score}pts | {r.comments} comments\n"
+            f"   {r.url}"
+        )
+
+    for r in shown:
+        brain_db.mark_seen("reddit_post", r.id, slug)
+
+    return "\n".join(lines)
+
+
+async def _scan_github(slug: str, brain_db) -> str | None:
+    """New repos and issues for a project, marked seen; None for an unknown one."""
+    project = brain_db.get_project(slug)
+    if not project:
+        return None
+
+    search_terms = project_list(project, "search_terms")
+    topics = project_list(project, "topics")
+    query = _scan_query(search_terms, topics)
+
+    # Many: the same ones come first every time, and are shown once.
+    repos = await github_search.search_repos(query, min_stars=5, limit=50)
+    issues = await github_search.search_issues(query, limit=50)
+    repos = _unseen(brain_db, "github_repo", repos, slug)
+    issues = _unseen(brain_db, "github_issue", issues, slug)
+    if not repos and not issues:
+        return f"GitHub scan for {slug}: no new repos or issues found."
+
+    lines = [f"GitHub scan for {slug} ({len(repos)} repos, {len(issues)} issues):\n"]
+
+    shown_repos = repos[:_GITHUB_SHOWN]
+    if shown_repos:
+        lines.append("Adjacent repos:")
+        for i, repo in enumerate(shown_repos, 1):
+            lines.append(
+                f"  {i}. {repo.full_name} ({repo.stars}*) — "
+                f"{repo.description or ''}\n"
+                f"     {repo.url}"
+            )
+
+    shown_issues = issues[:_GITHUB_SHOWN]
+    if shown_issues:
+        lines.append("\nRecent issues:")
+        for i, iss in enumerate(shown_issues, 1):
+            lines.append(
+                f"  {i}. {iss.title} — {iss.repository}#{iss.number}\n     {iss.url}"
+            )
+
+    for seen_repo in shown_repos:
+        brain_db.mark_seen("github_repo", str(seen_repo.id), slug)
+    for seen_issue in shown_issues:
+        brain_db.mark_seen("github_issue", str(seen_issue.id), slug)
+
+    return "\n".join(lines)
+
+
+async def _report_traffic(owner: str, repo_name: str) -> str:
+    """Two weeks of views and clones, or why there are none to show."""
+    traffic = await github_search.get_self_traffic(owner, repo_name)
+    if not traffic:
+        reason = await traffic_unavailable(owner, repo_name)
+        if not await github_search.is_configured():
+            return reason
+        # The PAT is set, so the API call itself failed: that is a
+        # failed task, not an answer.
+        raise UpstreamError(reason)
+
+    return (
+        f"Traffic for {owner}/{repo_name} (14 days):\n"
+        f"  Views: {traffic.views_count} ({traffic.views_uniques} unique)\n"
+        f"  Clones: {traffic.clones_count} ({traffic.clones_uniques} unique)"
+    )
+
+
 async def _try_marketing_scan(description: str, brain_db) -> str | None:
     """Detect and execute structured marketing scan tasks.
 
@@ -175,116 +284,11 @@ async def _try_marketing_scan(description: str, brain_db) -> str | None:
             continue
 
         if kind == "reddit":
-            slug = match.group(1)
-            project = brain_db.get_project(slug)
-            if not project:
-                return None
-
-            topics = project_list(project, "topics")
-            subreddits = project_list(project, "subreddits")
-            search_terms = project_list(project, "search_terms")
-
-            if reddit_search.retired():
-                return (
-                    f"Reddit scan for {slug}: skipped. {reddit_search.RETIRED_REASON}."
-                )
-            query = (
-                " OR ".join(search_terms[:3]) if search_terms else " ".join(topics[:3])
-            )
-            results = _unseen(
-                brain_db,
-                "reddit_post",
-                await reddit_search.search_subreddits(
-                    query, subreddits or tenant_profile.default_subreddits()
-                ),
-                slug,
-            )
-
-            if not results:
-                return f"Reddit scan for {slug}: no new relevant posts found."
-
-            shown = results[:_REDDIT_SHOWN]
-            lines = [f"Reddit scan for {slug} ({len(results)} results):\n"]
-            for i, r in enumerate(shown, 1):
-                lines.append(
-                    f"{i}. {r.title}\n"
-                    f"   r/{r.subreddit} | {r.score}pts | {r.comments} comments\n"
-                    f"   {r.url}"
-                )
-
-            for r in shown:
-                brain_db.mark_seen("reddit_post", r.id, slug)
-
-            return "\n".join(lines)
-
+            return await _scan_reddit(match.group(1), brain_db)
         if kind == "github":
-            slug = match.group(1)
-            project = brain_db.get_project(slug)
-            if not project:
-                return None
-
-            search_terms = project_list(project, "search_terms")
-            topics = project_list(project, "topics")
-            query = (
-                " OR ".join(search_terms[:3]) if search_terms else " ".join(topics[:3])
-            )
-
-            # Many: the same ones come first every time, and are shown once.
-            repos = await github_search.search_repos(query, min_stars=5, limit=50)
-            issues = await github_search.search_issues(query, limit=50)
-            repos = _unseen(brain_db, "github_repo", repos, slug)
-            issues = _unseen(brain_db, "github_issue", issues, slug)
-            if not repos and not issues:
-                return f"GitHub scan for {slug}: no new repos or issues found."
-
-            lines = [
-                f"GitHub scan for {slug} ({len(repos)} repos, {len(issues)} issues):\n"
-            ]
-
-            shown_repos = repos[:_GITHUB_SHOWN]
-            if shown_repos:
-                lines.append("Adjacent repos:")
-                for i, repo in enumerate(shown_repos, 1):
-                    lines.append(
-                        f"  {i}. {repo.full_name} ({repo.stars}*) — "
-                        f"{repo.description or ''}\n"
-                        f"     {repo.url}"
-                    )
-
-            shown_issues = issues[:_GITHUB_SHOWN]
-            if shown_issues:
-                lines.append("\nRecent issues:")
-                for i, iss in enumerate(shown_issues, 1):
-                    lines.append(
-                        f"  {i}. {iss.title} — {iss.repository}#{iss.number}\n"
-                        f"     {iss.url}"
-                    )
-
-            for seen_repo in shown_repos:
-                brain_db.mark_seen("github_repo", str(seen_repo.id), slug)
-            for seen_issue in shown_issues:
-                brain_db.mark_seen("github_issue", str(seen_issue.id), slug)
-
-            return "\n".join(lines)
-
+            return await _scan_github(match.group(1), brain_db)
         if kind == "traffic":
-            owner, repo_name = match.group(1), match.group(2)
-
-            traffic = await github_search.get_self_traffic(owner, repo_name)
-            if not traffic:
-                reason = await traffic_unavailable(owner, repo_name)
-                if not await github_search.is_configured():
-                    return reason
-                # The PAT is set, so the API call itself failed: that is a
-                # failed task, not an answer.
-                raise UpstreamError(reason)
-
-            return (
-                f"Traffic for {owner}/{repo_name} (14 days):\n"
-                f"  Views: {traffic.views_count} ({traffic.views_uniques} unique)\n"
-                f"  Clones: {traffic.clones_count} ({traffic.clones_uniques} unique)"
-            )
-
+            return await _report_traffic(match.group(1), match.group(2))
         if kind == "awesome":
             # These tasks are typically LLM-generated drafts, let them fall through
             return None
