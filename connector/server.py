@@ -35,6 +35,7 @@ from urllib.parse import quote, urlsplit
 import controls
 import httpx
 import security_tools
+from controls import READ, WRITE, WRITE_OUT
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.oauth_proxy.models import ProxyDCRClient
@@ -97,9 +98,6 @@ SIGNIN_LIMIT = 300  # /authorize and /consent requests per window, all callers
 SIGNIN_WINDOW_SECONDS = 300
 # Registrations made before the two fixed clients existed expire.
 REGISTRATION_TTL_SECONDS = 30 * 24 * 3600
-
-READ = {"readOnlyHint": True, "openWorldHint": False}
-WRITE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 
 
 def allowed_logins(raw: str | None = None) -> frozenset[str]:
@@ -630,7 +628,7 @@ def create_server(
         )
 
     # ── Research ──────────────────────────────────────────────────
-    @mcp.tool(annotations={**WRITE, "openWorldHint": True})
+    @mcp.tool(annotations=WRITE_OUT)
     async def research_run(
         topic: str,
         channels: Annotated[
@@ -726,6 +724,10 @@ def create_server(
             "alerts": alerts,
         }
 
+    # Resolved at call time, so tests that patch _call reach these tools too.
+    async def call(*args: Any, **kwargs: Any) -> Any:
+        return await _call(*args, **kwargs)
+
     if "homelab" in enabled:
 
         @mcp.tool(annotations=READ)
@@ -736,11 +738,7 @@ def create_server(
             leave out the `ignored` entities the watch never alerts on."""
             return await _call("GET", "/homelab/status")
 
-        # Late-bound so tests that patch server._call reach these tools too.
-        async def _late_call(*args: Any, **kw: Any) -> Any:
-            return await _call(*args, **kw)
-
-        security_tools.register(mcp, _late_call)
+        security_tools.register(mcp, call)
 
     if "crm" in enabled:
 
@@ -748,10 +746,6 @@ def create_server(
         async def crm_query(prompt: str) -> Any:
             """Ask the CRM a question in plain words."""
             return await _call("POST", "/crm/query", json={"prompt": prompt})
-
-    # Resolved at call time, so tests that patch _call reach these tools too.
-    async def call(*args: Any, **kwargs: Any) -> Any:
-        return await _call(*args, **kwargs)
 
     controls.register(mcp, call, enabled)
     return mcp

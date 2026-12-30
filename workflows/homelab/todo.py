@@ -62,19 +62,12 @@ def clean_item(raw: str) -> str | None:
     return text
 
 
-def split_items(word: str, text: str) -> list[str]:
-    """Turn one chat message into the raw item texts to add.
+def split_items(word: str, text: str) -> tuple[list[str], int]:
+    """Turn one chat message into the raw item texts to add, plus how many
+    lines were left out (ticked or a fence) so the reply can say so.
 
     ``word`` is the list ("todo" or "shop"); ``text`` is everything after it.
     Each returned string still goes through ``clean_item``.
-    """
-    return split_items_counted(word, text)[0]
-
-
-def split_items_counted(word: str, text: str) -> tuple[list[str], int]:
-    """``split_items`` plus how many lines it left out (ticked or a fence).
-
-    The count lets the reply say so, rather than dropping lines unseen.
     """
     # One item per line, so a list pasted below /todo works. Within a line,
     # /shop splits on "," and ";" (shopping items rarely hold a comma); a

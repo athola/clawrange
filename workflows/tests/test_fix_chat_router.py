@@ -3,17 +3,19 @@ research_router (cluster K2)."""
 
 import json
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 import chat_commands
 import generators
 import github_search
+import heartbeat
 import llm_proxy
 import reddit_search
 import research
@@ -551,18 +553,70 @@ class TestHelpAndText:
 
 
 class TestTaskHandlersEndToEnd:
-    @pytest.mark.asyncio
-    async def test_stream_wraps_once(self, brain_db):
-        resp = await chat_commands._dispatch_task_command(
-            {"type": "list"}, is_stream=True, brain_db=brain_db
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "/tier",
+            "!help",
+            "ClawRange heartbeat: check in",
+            "!tasks",
+            "/projects list",
+            "!persona",
+            "/todo",
+            "/todo\nmilk\nstatus",
+            "/home",
+            "/ledger list",
+        ],
+    )
+    def test_every_command_answers_streamed_and_plain(
+        self, text, client, brain_db, monkeypatch
+    ):
+        """GIVEN each command path WHEN stream is on THEN the reply is SSE with
+        the same text the plain JSON reply carries, and no LLM is called."""
+        monkeypatch.setattr(llm_proxy, "PROXY_AUTH_TOKEN", "t")
+        monkeypatch.setattr(
+            llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=50.0)
         )
-        assert isinstance(resp, StreamingResponse)
-        resp = await chat_commands._dispatch_marketing_command(
-            {"verb": "projects", "subcmd": "list", "args": ""},
-            is_stream=True,
-            brain_db=brain_db,
-        )
-        assert isinstance(resp, StreamingResponse)
+        llm = AsyncMock(side_effect=AssertionError("a command reached an LLM"))
+        monkeypatch.setattr(llm_proxy, "_call_provider", llm)
+        now = time.monotonic()
+        for key in ("stale_tasks", "llm_thinking"):
+            monkeypatch.setitem(heartbeat._proactive_state, key, now)
+
+        by_code: list[bool] = []
+        answer = llm_proxy._answer_by_code
+
+        async def spy(*args, **kwargs):
+            reply = await answer(*args, **kwargs)
+            by_code.append(reply is not None)
+            return reply
+
+        monkeypatch.setattr(llm_proxy, "_answer_by_code", spy)
+
+        def ask(stream: bool):
+            return client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": text}],
+                    "stream": stream,
+                },
+                headers={"Authorization": "Bearer t"},
+            )
+
+        plain, streamed = ask(False), ask(True)
+        assert by_code == [True, True]
+        assert plain.status_code == streamed.status_code == 200
+        assert plain.headers["content-type"].startswith("application/json")
+        assert streamed.headers["content-type"].startswith("text/event-stream")
+        assert streamed.text.count("data: [DONE]") == 1
+        chunks = [
+            json.loads(line[len("data: ") :])
+            for line in streamed.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        joined = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        assert joined == plain.json()["choices"][0]["message"]["content"]
+        llm.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cancel_and_priority(self, brain_db):

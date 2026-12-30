@@ -51,7 +51,7 @@ class Stub:
         first, _, below = text.partition("\n")
         if below and (m := LIST.fullmatch(first.strip())) and m.group(1) != "todos":
             # A list pasted below /todo or /shop; the proxy's own splitter.
-            parts = [] if self.bug == "no_paste" else split_items(m.group(1), below)
+            parts = [] if self.bug == "no_paste" else split_items(m.group(1), below)[0]
             self.items[LISTS[m.group(1)]].extend(parts)
             return f"Added to {m.group(1)}: " + "; ".join(parts)
         last = text.rsplit("\n", 1)[-1].strip()

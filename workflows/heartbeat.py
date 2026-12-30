@@ -16,7 +16,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 import digest
 import llm_proxy
@@ -1115,9 +1115,7 @@ async def _flush_digest(
     return text
 
 
-async def _handle_heartbeat(
-    is_stream: bool, *, brain_db, profile=None
-) -> JSONResponse | StreamingResponse:
+async def _handle_heartbeat(*, brain_db, profile=None) -> JSONResponse:
     """Run heartbeat checks in Python instead of relying on the LLM.
 
     Three layers of initiative:
@@ -1237,6 +1235,4 @@ async def _handle_heartbeat(
     # heartbeats keep arriving without this stamp moving.
     digest.record_heartbeat_done()
 
-    if is_stream:
-        return llm_proxy._wrap_json_as_sse(resp)
     return resp

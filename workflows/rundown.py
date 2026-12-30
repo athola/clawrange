@@ -342,6 +342,15 @@ def _escape_md(text: str) -> str:
     return text
 
 
+def setup_lines(statuses) -> list[str]:
+    """The numbered *Setup needed* list, empty when no source needs a fix."""
+    fixes = [s.fix for s in statuses if s.fix]
+    if not fixes:
+        return []
+    numbered = [f"{i}. {_escape_md(f)}" for i, f in enumerate(fixes, 1)]
+    return ["*Setup needed*", *numbered, ""]
+
+
 def _clean_title(title: str) -> str:
     """A title safe inside a Markdown link: no markup, URLs or line breaks.
 
@@ -696,11 +705,7 @@ def build_report(
                     lines.append(f"    Why: {_escape_md(e.why)}")
         lines.append("")
 
-    fixes = [s.fix for s in statuses if s.fix]
-    if fixes:
-        lines.append("*Setup needed*")
-        lines += [f"{i}. {_escape_md(f)}" for i, f in enumerate(fixes, 1)]
-        lines.append("")
+    lines += setup_lines(statuses)
 
     if coverage:
         lines.append(coverage)

@@ -605,13 +605,9 @@ async def delete_schedule(schedule_id: str, brain_db: Brain, scheduler: LiveSche
 
 
 @router.post("/sched/{schedule_id}/run")
-async def run_schedule(schedule_id: str, brain_db: Brain, scheduler: LiveScheduler):
+async def run_schedule(schedule_id: str, brain_db: Brain):
     try:
-        return await run_schedule_now(
-            scheduler,
-            brain_db,
-            schedule_id,
-        )
+        return await run_schedule_now(brain_db, schedule_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 

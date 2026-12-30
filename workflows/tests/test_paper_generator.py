@@ -7,7 +7,8 @@ import pytest
 import generators
 from paper import service
 from tenant_profile import Profile
-from tests.test_income_review import LEDGER, _log, _pending_descs
+from tests.helpers import pending_descs
+from tests.test_income_review import LEDGER, _log
 from tests.test_paper_models import BLOCK
 
 
@@ -88,7 +89,7 @@ async def test_queued_review_carries_paper_lines(paper_env, brain_db, monkeypatc
     )
     _log(brain_db)
     await generators.income_review_generator(brain_db)
-    [desc] = _pending_descs(brain_db=brain_db)
+    [desc] = pending_descs(brain_db=brain_db)
     assert "Paper (simulated, never traded): crypto-trend active since x: ok." in desc
 
 
@@ -96,7 +97,7 @@ async def test_queued_review_carries_paper_lines(paper_env, brain_db, monkeypatc
 async def test_paper_activity_alone_still_nudges(paper_env, brain_db, monkeypatch):
     monkeypatch.setattr(service, "summary_lines", lambda db, cfg: ["line"])
     await generators.income_review_generator(brain_db)
-    assert _pending_descs(brain_db=brain_db) == []
+    assert pending_descs(brain_db=brain_db) == []
     assert "No ledger entries since" in paper_env["sent"][-1]
 
 

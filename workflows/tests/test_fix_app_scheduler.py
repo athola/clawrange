@@ -27,18 +27,10 @@ import auth
 import generators
 import llm_proxy
 import scheduler as sch
-from brain_db import BrainDB
 from errors import UpstreamError
 from tenant_profile import load_profile
 
 APP_SRC = Path(app_module.__file__).read_text()
-
-
-@pytest.fixture()
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "k4.db"))
-    d.init_db()
-    return d
 
 
 @pytest.fixture()
@@ -339,7 +331,7 @@ class TestRunScheduleNow:
     async def _run(self, db, monkeypatch, gen):
         monkeypatch.setitem(sch.GENERATORS, "k4_fake", gen)
         db.upsert_schedule("k4-run", "K4", "k4_fake", "0 9 * * *")
-        return await sch.run_schedule_now(None, db, "k4-run")
+        return await sch.run_schedule_now(db, "k4-run")
 
     async def test_passes_schedule_id(self, db, monkeypatch, brain_db):
         seen = {}

@@ -186,7 +186,7 @@ async def test_add_todo_failure_raises_without_token():
     ],
 )
 def test_split_items(word, text, expected):
-    assert todo.split_items(word, text) == expected
+    assert todo.split_items(word, text)[0] == expected
 
 
 @pytest.mark.parametrize(
@@ -214,7 +214,7 @@ def test_split_items(word, text, expected):
     ],
 )
 def test_split_items_takes_one_item_per_line(word, text, expected):
-    assert todo.split_items(word, text) == expected
+    assert todo.split_items(word, text)[0] == expected
 
 
 @pytest.mark.parametrize(
@@ -234,7 +234,7 @@ def test_split_items_takes_one_item_per_line(word, text, expected):
     ],
 )
 def test_split_items_keeps_the_item_text(text, expected):
-    assert todo.split_items("todo", text) == expected
+    assert todo.split_items("todo", text)[0] == expected
 
 
 def test_render_items_caps_the_list_and_says_so():

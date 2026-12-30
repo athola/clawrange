@@ -500,8 +500,10 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   identity.
 - New test scripts go in `scripts/tests/<name>.sh` and get a Makefile target.
 - Pytest unit tests go in `workflows/tests/test_*.py`. Ask for the
-  `brain_db`, `app` and `client` fixtures (fresh per test, from
-  `conftest.py`); never share a module-level app or `TestClient`. The
+  `brain_db`, `app` and `client` fixtures, or `db` for a bare brain (fresh
+  per test, from `conftest.py`); never share a module-level app or
+  `TestClient`.
+  Helpers several modules need go in `workflows/tests/helpers.py`. The
   suite runs in parallel (pytest-xdist: `make test-unit`, the pre-push
   hook and CI pass `-n auto`), so a test must not write a fixed path
   outside `tmp_path` or depend on another test's state.

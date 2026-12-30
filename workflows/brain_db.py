@@ -268,6 +268,17 @@ class BrainDB:
         self._vec_table: str | None = None  # set by use_vector_table()
 
     def init_db(self) -> None:
+        """Create what is missing, then bring an older database up to date."""
+        self._create_core_tables()
+        self._create_marketing_tables()
+        self._create_state_tables()
+        self._create_ledger_tables()
+        self._create_paper_tables()
+        self._run_migrations()
+        self._conn.commit()
+
+    def _create_core_tables(self) -> None:
+        """Pages, tasks, links and tags, with the full-text index."""
         conn = self._conn
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS pages (
@@ -362,7 +373,9 @@ class BrainDB:
             END;
         """)
 
-        # Marketing orchestrator tables
+    def _create_marketing_tables(self) -> None:
+        """Marketing orchestrator, alert log and research tables."""
+        conn = self._conn
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS projects (
                 slug         TEXT PRIMARY KEY,
@@ -474,7 +487,9 @@ class BrainDB:
                 ON research_findings(session_id);
         """)
 
-        # Persona learnings
+    def _create_state_tables(self) -> None:
+        """Persona learnings and the homelab watch state."""
+        conn = self._conn
         conn.execute("""
             CREATE TABLE IF NOT EXISTS persona_learnings (
                 id          TEXT PRIMARY KEY,
@@ -500,6 +515,9 @@ class BrainDB:
             )
         """)
 
+    def _create_ledger_tables(self) -> None:
+        """The income ledger and its append-only triggers."""
+        conn = self._conn
         # Income ledger (TR-022): append-only money and hours entries, read
         # and written by ledger/store.py. Never brain pages, which get
         # embedded and searched; never sent to an LLM except as aggregates.
@@ -542,6 +560,9 @@ class BrainDB:
                 BEGIN SELECT RAISE(ABORT, 'ledger_entries is append-only'); END
             """)
 
+    def _create_paper_tables(self) -> None:
+        """The paper-trading events and their append-only triggers."""
+        conn = self._conn
         # Paper sleeves (TR-023): its own append-only, hash-chained table,
         # never mixed with ledger money. One event per (track, bar, kind).
         conn.execute("""
@@ -569,6 +590,9 @@ class BrainDB:
                 BEGIN SELECT RAISE(ABORT, 'paper_events is append-only'); END
             """)
 
+    def _run_migrations(self) -> None:
+        """Add columns that databases from older versions lack."""
+        conn = self._conn
         # Databases created before claimed_at existed: add it in place. The
         # stale-active reaper needs the claim time, not the creation time.
         task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
@@ -578,8 +602,6 @@ class BrainDB:
         alert_cols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)")}
         if "caught_up_at" not in alert_cols:
             conn.execute("ALTER TABLE alerts ADD COLUMN caught_up_at TEXT")
-
-        conn.commit()
 
     # ─── Internal helpers ────────────────────────────────────────
 

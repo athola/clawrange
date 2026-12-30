@@ -44,13 +44,6 @@ def _profile(**assistant) -> Profile:
     return Profile("t", {"profile": "t", "assistant": assistant})
 
 
-@pytest.fixture
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "b.db"))
-    d.init_db()
-    return d
-
-
 # ─── #16: rendered files stay readable by OpenClaw ─────────────────
 
 

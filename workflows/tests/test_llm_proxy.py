@@ -592,19 +592,6 @@ class TestBalanceGuard:
     def setup_method(self):
         _reset_state()
 
-    def test_check_returns_none_when_not_configured(self):
-        import asyncio
-
-        import llm_proxy
-
-        llm_proxy._balance_cache.clear()
-        try:
-            with patch.dict("os.environ", {"OPENROUTER_API_KEY": ""}):
-                result = asyncio.run(llm_proxy._check_openrouter_balance())
-            assert result is None
-        finally:
-            llm_proxy._balance_cache.clear()
-
     @patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"})
     def test_balance_reads_credits_api(self):
         """remaining = total_credits - total_usage, straight from /credits."""
@@ -826,12 +813,6 @@ class TestResetSecondsParsing:
 
         resp = httpx.Response(429, content=b"{}", headers={"retry-after": "15"})
         assert _get_reset_seconds(resp) == 15
-
-    def test_get_reset_seconds_none_when_no_info(self):
-        from llm_proxy import _get_reset_seconds
-
-        resp = httpx.Response(429, content=b"{}")
-        assert _get_reset_seconds(resp) is None
 
 
 @patch.dict("os.environ", FAKE_ENV)
@@ -4620,7 +4601,7 @@ class TestGenericOperatorWording:
             patch.object(llm_proxy, "_llm_call", AsyncMock(return_value="")),
             patch.object(heartbeat, "_build_work_prompt", AsyncMock(return_value="P")),
         ):
-            asyncio.run(heartbeat._handle_heartbeat(False, brain_db=brain_db))
+            asyncio.run(heartbeat._handle_heartbeat(brain_db=brain_db))
         result = brain_db.get_task(task["id"])["result"]
         # The starter profile's placeholder owner.name is "Operator".
         assert "Operator should handle it manually" in result
@@ -4709,7 +4690,6 @@ class TestHeartbeatLeavesForeignTasks:
 
         heartbeat._proactive_state["stale_tasks"] = _time.monotonic()
         heartbeat._proactive_state["llm_thinking"] = _time.monotonic()
-        heartbeat._proactive_state["pending_reminder"] = _time.monotonic()
         t = brain_db.create_task("research:tome: agent platforms")
         caller = AsyncMock(return_value=_mock_response(200))
         with patch("llm_proxy._call_provider", caller):
@@ -4984,7 +4964,7 @@ class TestFailureReasons:
         """GIVEN every tier fails with known causes
         WHEN the heartbeat re-queues a task
         THEN its digest line names those causes instead of "LLM unreachable"."""
-        for key in ("stale_tasks", "llm_thinking", "pending_reminder"):
+        for key in ("stale_tasks", "llm_thinking"):
             heartbeat._proactive_state[key] = time.monotonic()
         t = brain_db.create_task("Summarize the open deals")
 
@@ -5015,7 +4995,7 @@ class TestFailureReasons:
 class TestHeartbeatRobustness:
     def setup_method(self):
         _reset_state()
-        for key in ("stale_tasks", "llm_thinking", "pending_reminder"):
+        for key in ("stale_tasks", "llm_thinking"):
             heartbeat._proactive_state[key] = time.monotonic()
 
     def _beat(self, *, client):
@@ -5248,7 +5228,7 @@ class TestBackgroundTasksHeld:
 class TestDigestNotLostOnFailure:
     def setup_method(self):
         _reset_state()
-        for key in ("stale_tasks", "llm_thinking", "pending_reminder"):
+        for key in ("stale_tasks", "llm_thinking"):
             heartbeat._proactive_state[key] = time.monotonic()
         digest._digest_state["last_flush"] = (
             time.time() - digest.HEARTBEAT_DIGEST_INTERVAL - 1

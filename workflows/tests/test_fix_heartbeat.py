@@ -20,6 +20,7 @@ import research_router
 import watchdog
 from brain_db import BrainDB
 from errors import UpstreamError
+from tests.helpers import beat
 
 
 @pytest.fixture()
@@ -40,10 +41,6 @@ def quiet(monkeypatch):
     monkeypatch.setattr(heartbeat, "_llm_retry_counts", {})
     monkeypatch.setattr(heartbeat, "_balance_unknown_since", None)
     monkeypatch.setattr("telegram.notify", AsyncMock(return_value=True))
-
-
-def _beat(*, brain_db) -> None:
-    asyncio.run(heartbeat._handle_heartbeat(False, brain_db=brain_db))
 
 
 def _backdate(db, task_id: str, column: str, hours: float) -> None:
@@ -111,8 +108,8 @@ class TestLlmUnavailable:
     def test_outage_repends_task_with_one_digest_line(self, db, brain_db):
         task = db.create_task("Summarize standup notes", source="user")
         with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value=None)):
-            _beat(brain_db=brain_db)
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         after = db.get_task(task["id"])
         assert after["status"] == "pending"
         lines = [ln for ln in digest._digest_state["lines"] if task["id"] in ln]
@@ -124,7 +121,7 @@ class TestLlmUnavailable:
         task = db.create_task("Summarize standup notes")
         with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value=None)):
             for _ in range(heartbeat.LLM_RETRY_LIMIT):
-                _beat(brain_db=brain_db)
+                beat(brain_db=brain_db)
         after = db.get_task(task["id"])
         assert after["status"] == "failed"
         assert "LLM" in after["result"]
@@ -133,9 +130,9 @@ class TestLlmUnavailable:
     def test_recovery_completes_and_resets_counter(self, db, brain_db):
         task = db.create_task("Summarize standup notes")
         with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value=None)):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value="done")):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         assert db.get_task(task["id"])["status"] == "completed"
         assert task["id"] not in heartbeat._llm_retry_counts
 
@@ -147,7 +144,7 @@ class TestLlmUnavailable:
             "_try_marketing_scan",
             AsyncMock(side_effect=UpstreamError("reddit unreachable")),
         ):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         after = db.get_task(task["id"])
         assert after["status"] == "failed"
         assert "reddit unreachable" in after["result"]
@@ -169,7 +166,7 @@ class TestLlmUnavailable:
                 AsyncMock(side_effect=UpstreamError("all channels failed")),
             ),
         ):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         after = db.get_task(task["id"])
         assert after["status"] == "failed"
         assert "all channels failed" in after["result"]
@@ -185,7 +182,7 @@ class TestLlmUnavailable:
             "_try_marketing_scan",
             AsyncMock(return_value=""),
         ):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         assert db.get_task(task["id"])["status"] == "completed"
 
 
@@ -256,7 +253,7 @@ class TestTaskReleaseAndReap:
         task = db.create_task("research:tome: stuck dig")
         db.claim_task(task["id"])
         _backdate(db, task["id"], "claimed_at", 30)
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         assert db.get_task(task["id"])["status"] == "failed"
         assert any(
             task["id"] in ln and "active" in ln for ln in digest._digest_state["lines"]
@@ -283,7 +280,7 @@ class TestStaleNudgeDedup:
         # Bypass the 30-minute timer so each heartbeat runs the stale scan.
         heartbeat._proactive_state.pop("stale_tasks", None)
         with patch.object(llm_proxy, "_llm_call", AsyncMock(return_value="Looked.")):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
 
     def test_three_heartbeats_create_one_nudge(self, db, brain_db):
         stale = db.create_task("research:tome: waits for the bridge")
@@ -300,7 +297,7 @@ class TestStaleNudgeDedup:
         # window; it must not trigger a fresh nudge about itself.
         with patch.object(heartbeat, "_next_heartbeat_task", return_value=None):
             heartbeat._proactive_state.pop("stale_tasks", None)
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         assert len(_nudges(db)) == 1
 
 
@@ -325,8 +322,8 @@ class TestStaleNudgeClosesWithLiveQueue:
         llm = AsyncMock(return_value="First, let me check the queue")
         with patch.object(llm_proxy, "_llm_call", llm):
             heartbeat._proactive_state.pop("stale_tasks", None)
-            _beat(brain_db=brain_db)  # creates the nudge
-            _beat(brain_db=brain_db)  # works it
+            beat(brain_db=brain_db)  # creates the nudge
+            beat(brain_db=brain_db)  # works it
         (nudge,) = _nudges(db)
         assert nudge["status"] == "completed"
         result = nudge["result"].lower()
@@ -372,7 +369,7 @@ class TestAlertDedup:
             "_circuit_open",
             lambda name, probe=True: name in {"openrouter-free", "claude-sub"},
         )
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         descs = [t["description"] for t in db.list_tasks()]
         assert descs.count("Investigate tier recovery: claude-sub") == 1
         assert descs.count("Investigate tier recovery: openrouter-free") == 1
@@ -402,7 +399,7 @@ class TestUnknownBalanceAlert:
     def test_brief_lookup_failure_does_not_alert(self, db, monkeypatch, brain_db):
         monkeypatch.setattr(heartbeat, "_balance_unknown_since", None)
         with patch.object(heartbeat, "_next_heartbeat_task", return_value=None):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         assert self._alerts(db) == []
 
     def _alerts(self, db):
@@ -414,8 +411,8 @@ class TestUnknownBalanceAlert:
 
     def test_failed_lookup_creates_one_alert(self, db, brain_db):
         with patch.object(heartbeat, "_next_heartbeat_task", return_value=None):
-            _beat(brain_db=brain_db)
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         alerts = self._alerts(db)
         assert len(alerts) == 1
         assert heartbeat._is_status_alert(alerts[0]["description"])
@@ -423,16 +420,16 @@ class TestUnknownBalanceAlert:
     def test_no_key_means_no_alert(self, db, monkeypatch, brain_db):
         monkeypatch.delenv("OPENROUTER_API_KEY")
         with patch.object(heartbeat, "_next_heartbeat_task", return_value=None):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         assert self._alerts(db) == []
 
     def test_unknown_alert_does_not_suppress_low_alert(self, db, monkeypatch, brain_db):
         with patch.object(heartbeat, "_next_heartbeat_task", return_value=None):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
             monkeypatch.setattr(
                 llm_proxy, "_check_openrouter_balance", AsyncMock(return_value=1.0)
             )
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         assert any(
             t["description"].startswith("Low balance alert:") for t in db.list_tasks()
         )
@@ -536,7 +533,7 @@ class TestWatchdogCompletionStamp:
 
     @pytest.mark.usefixtures("quiet")
     def test_handler_stamps_completion(self, wd, brain_db):
-        _beat(brain_db=brain_db)
+        beat(brain_db=brain_db)
         data = json.loads((wd / "seen.json").read_text())
         assert data["done_ts"] is not None
 
@@ -546,7 +543,7 @@ class TestWatchdogCompletionStamp:
             digest, "_digest_due", lambda now=None: (_ for _ in ()).throw(OSError())
         )
         with pytest.raises(OSError):
-            _beat(brain_db=brain_db)
+            beat(brain_db=brain_db)
         data = json.loads((wd / "seen.json").read_text())
         assert data.get("done_ts") is None
         assert data["ts"] is not None

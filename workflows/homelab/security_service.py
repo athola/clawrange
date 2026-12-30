@@ -11,10 +11,11 @@ forgets them.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import telegram
+from clock import utcnow
 from errors import UpstreamError
 
 from . import security, service, sources
@@ -72,10 +73,6 @@ async def _observe(cfg: HomelabConfig, now: datetime):
     return obs
 
 
-def _utcnow() -> datetime:
-    return datetime.now(UTC)
-
-
 def load_settings(brain_db) -> dict[str, Any]:
     if brain_db is None:
         return security.empty_settings()
@@ -94,7 +91,7 @@ async def status(
     brain_db, cfg: HomelabConfig, *, new_days: int, now: datetime | None = None
 ) -> dict[str, Any]:
     eff = effective(brain_db, cfg)
-    obs = await _observe(cfg, now or _utcnow())
+    obs = await _observe(cfg, now or utcnow())
     return security.security_summary(
         obs, service.load_state(brain_db), eff.watch, new_days=new_days
     )
@@ -156,7 +153,7 @@ async def propose(
     Raises ValueError for a change that cannot apply and Throttled when a
     code was asked for too soon (nothing is stored or sent then).
     """
-    now = now or _utcnow()
+    now = now or utcnow()
     notify = notify or telegram.notify_private
     change = security.validate_change(raw)
     ports = await _current_ports(cfg) if change["kind"] == "accept_ports" else None
@@ -231,7 +228,7 @@ async def confirm(
     pending change, the owner is told on Telegram, as for HA actions; the
     notice carries no code, so it may go on the alert log.
     """
-    now = now or _utcnow()
+    now = now or utcnow()
     try:
         proposed = _codes.redeem(code, now)
     except Cancelled as exc:

@@ -409,7 +409,7 @@ def _note_failure(tier_name: str, reason: str) -> None:
 
 def describe_last_failure() -> str:
     """'tier: cause; ...' for the last background call that got no answer."""
-    return "; ".join(f"{t}: {r}" for t, r in _last_call_failures.items())
+    return _failure_summary(_last_call_failures)
 
 
 def tier_failure(tier_name: str) -> str:
@@ -1705,8 +1705,8 @@ _FILE_ACCESS_HINT = (
 
 
 async def _answer_by_code(
-    last_user_msg: str, is_stream: bool, state: Any, *, heartbeat_ok: bool
-) -> JSONResponse | StreamingResponse | None:
+    last_user_msg: str, state: Any, *, heartbeat_ok: bool
+) -> JSONResponse | None:
     """The reply to a chat command (or, with ``heartbeat_ok``, a heartbeat),
     or None when the message is for the LLM.
 
@@ -1727,7 +1727,6 @@ async def _answer_by_code(
     if ledger_cmd is not None:
         return await chat_commands._dispatch_ledger_command(
             ledger_cmd,
-            is_stream,
             brain_db=brain_db,
             profile=getattr(state, "profile", None),
         )
@@ -1741,7 +1740,7 @@ async def _answer_by_code(
                 scheduler=getattr(state, "scheduler", None),
             ),
         )
-        return None if reply is None else chat_commands._reply(reply, is_stream)
+        return None if reply is None else chat_commands._reply(reply)
 
     # A list pasted below /todo or /shop owns all its lines: none of them may
     # fall through to the last-line checks below ("status" is an item here).
@@ -1753,22 +1752,16 @@ async def _answer_by_code(
     # Intercept !help — return full command reference
     last_line = msg_lower.rstrip().rsplit("\n", 1)[-1].strip()
     if msg_lower in _HELP_COMMANDS or last_line in _HELP_COMMANDS:
-        resp = chat_commands._handle_help()
-        if is_stream:
-            return _wrap_json_as_sse(resp)
-        return resp
+        return chat_commands._handle_help()
 
     if msg_lower in _TIER_COMMANDS or last_line in _TIER_COMMANDS:
-        resp = await chat_commands._handle_tier_command()
-        if is_stream:
-            return _wrap_json_as_sse(resp)
-        return resp
+        return await chat_commands._handle_tier_command()
 
     # Intercept heartbeat messages — run checks in Python instead of LLM
     if heartbeat_ok and heartbeat._is_heartbeat(last_user_msg):
         print("[PROXY] heartbeat intercepted — running checks in Python", flush=True)
         return await heartbeat._handle_heartbeat(
-            is_stream, brain_db=brain_db, profile=getattr(state, "profile", None)
+            brain_db=brain_db, profile=getattr(state, "profile", None)
         )
 
     # Intercept !task commands — enqueue, list, cancel, reprioritize
@@ -1779,7 +1772,7 @@ async def _answer_by_code(
     ) or chat_commands._extract_task_command(raw_last_line)
     if task_action is not None:
         return await chat_commands._dispatch_task_command(
-            task_action, is_stream, brain_db=brain_db
+            task_action, brain_db=brain_db
         )
 
     # Intercept marketing commands (/sched, /scan, /projects, /marketing)
@@ -1787,7 +1780,6 @@ async def _answer_by_code(
     if marketing_cmd is not None:
         return await chat_commands._dispatch_marketing_command(
             marketing_cmd,
-            is_stream,
             brain_db=brain_db,
             scheduler=getattr(state, "scheduler", None),
         )
@@ -1798,7 +1790,6 @@ async def _answer_by_code(
     if persona_args is not None:
         return await chat_commands._dispatch_persona_command(
             persona_args,
-            is_stream,
             brain_db=brain_db,
             profile_provider=state.profile_provider,
         )
@@ -1817,7 +1808,6 @@ async def _answer_by_code(
     if home_cmd is not None:
         return await chat_commands._dispatch_home_command(
             home_cmd,
-            is_stream,
             brain_db=brain_db,
             profile=getattr(state, "profile", None),
         )
@@ -1882,11 +1872,9 @@ async def run_command(
     # context. Refused before any dispatch, so nothing is read or written.
     if chat_commands._extract_ledger_command(message) is not None:
         raise HTTPException(status_code=403, detail=LEDGER_REFUSED)
-    resp = await _answer_by_code(message, False, request.app.state, heartbeat_ok=False)
+    resp = await _answer_by_code(message, request.app.state, heartbeat_ok=False)
     if resp is None:
         return {"handled": False, "reply": None}
-    if not isinstance(resp, JSONResponse):  # is_stream=False never streams
-        raise HTTPException(status_code=500, detail="command reply was streamed")
     data = json.loads(bytes(resp.body))
     reply = data["choices"][0]["message"]["content"]
     first, sep, rest = reply.partition("\n")
@@ -1918,10 +1906,10 @@ async def chat_completions(
 
     # Chat commands and the heartbeat are answered by code, never an LLM.
     answered = await _answer_by_code(
-        last_user_msg, is_stream, request.app.state, heartbeat_ok=True
+        last_user_msg, request.app.state, heartbeat_ok=True
     )
     if answered is not None:
-        return answered
+        return _wrap_json_as_sse(answered) if is_stream else answered
 
     # Earlier /ledger commands are the operator's money, and /todo and /shop
     # turns were answered by code: drop those user turns from forwarded
@@ -2191,5 +2179,5 @@ async def _handle_non_streaming(
 
 
 def _failure_summary(failures: dict[str, str]) -> str:
-    """``tier: reason; tier: reason`` for a user-facing failure line."""
+    """``tier: reason; tier: reason`` for a failure line."""
     return "; ".join(f"{name}: {why}" for name, why in failures.items())

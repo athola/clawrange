@@ -188,11 +188,7 @@ assistant:
       !task cancel <id>         Cancel a pending or active task
       !task priority <id> <1-5> Change priority (1=urgent, 5=low)
 
-    BRAIN: Knowledge Management
-      !remember <slug> <info>   Append info to a page's timeline
-      !recall <query>           Search the brain (keyword and semantic)
-      !page <slug>              Show a page with full timeline
-
+    BRAIN: slugs and page types
       Slug format: client/acme-corp, incident/wifi-site2, person/bob-smith
       Page types: client, system, incident, decision, note, person, company, project
 

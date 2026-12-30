@@ -21,13 +21,6 @@ from brain_db import BrainDB, TaskStatus, _chunk_text
 
 
 @pytest.fixture
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "brain.db"))
-    d.init_db()
-    return d
-
-
-@pytest.fixture
 def vec_db(db):
     if not db._has_vec:
         pytest.skip("sqlite-vec unavailable")

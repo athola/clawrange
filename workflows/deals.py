@@ -533,7 +533,13 @@ def render_report(
     posts often put it in a table); they are worth a click, not a verdict.
     """
 
-    from rundown import _clean_title, _escape_md, link_refs, report_header
+    from rundown import (
+        _clean_title,
+        _escape_md,
+        link_refs,
+        report_header,
+        setup_lines,
+    )
 
     if not all(d.ref for d in found):
         clean, flagged = order_and_number(found)
@@ -605,10 +611,7 @@ def render_report(
             )
         lines.append("")
 
-    fixes = [s.fix for s in statuses if s.fix]
-    if fixes:
-        lines.append("*Setup needed*")
-        lines += [f"{i}. {_escape_md(f)}" for i, f in enumerate(fixes, 1)]
+    lines += setup_lines(statuses)
     return "\n".join(lines).strip()
 
 

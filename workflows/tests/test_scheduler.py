@@ -9,14 +9,6 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 import scheduler as sch
-from brain_db import BrainDB
-
-
-@pytest.fixture()
-def db(tmp_path):
-    d = BrainDB(str(tmp_path / "s.db"))
-    d.init_db()
-    return d
 
 
 def _fires(cron: str, start: datetime, n: int = 3) -> list[datetime]:

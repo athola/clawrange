@@ -4,10 +4,14 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
 def utcnow_iso() -> str:
     """Current UTC time as ISO 8601 with offset, the format every store
     writes to its created_at / updated_at columns."""
-    return datetime.now(UTC).isoformat()
+    return utcnow().isoformat()
 
 
 def local_time(when: datetime, tz_name: str) -> str:

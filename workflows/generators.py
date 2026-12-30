@@ -234,7 +234,6 @@ async def awesome_lists_watch_generator(
 async def custom_scan_generator(
     brain_db,
     topic: str = "",
-    kind: str = "web",
     project_slug: str | None = None,
     **kwargs,
 ) -> None:
@@ -931,6 +930,75 @@ def _render_subreddit_report(
     return " ".join(parts)
 
 
+def _pulse_gated(
+    brain_db,
+    now: datetime,
+    schedule_id: str,
+    min_delivery_interval_minutes: int,
+    quiet_hours_start: int,
+    quiet_hours_end: int,
+    quiet_hours_tz: str | None,
+) -> bool:
+    """True when this fire must not scan or send: quiet hours, or too soon
+    after the last delivery. Records why on the schedule row."""
+    global _HOT_PULSE_IN_QUIET_HOURS
+
+    # Quiet-hours gate: skip Reddit + Telegram entirely when the
+    # operator is asleep: default 00:00-05:00 in the operator timezone
+    # (assistant.timezone / SCHEDULER_TZ) unless the schedule passes
+    # quiet_hours_tz. Status row is written
+    # exactly once on the boundary fire entering quiet hours; later
+    # fires inside the window are silent to avoid 60 status writes
+    # per night. On the first non-quiet fire after the window the
+    # flag clears and the normal flow resumes (and naturally rewrites
+    # last_status with "ok"/"throttled" as part of delivery).
+    quiet_hours_tz = quiet_hours_tz or tenant_profile.operator_timezone()
+    in_quiet = _is_quiet_hours(now, quiet_hours_start, quiet_hours_end, quiet_hours_tz)
+    if in_quiet:
+        if not _HOT_PULSE_IN_QUIET_HOURS:
+            local_now = now.astimezone(ZoneInfo(quiet_hours_tz)).strftime("%H:%M")
+            _record_status(
+                brain_db,
+                schedule_id,
+                f"quiet hours (entered at {local_now} {quiet_hours_tz}, "
+                f"resume {quiet_hours_end:02d}:00)",
+                when=now,
+            )
+            _HOT_PULSE_IN_QUIET_HOURS = True
+            logger.info(
+                "hot_pulse: entering quiet hours (%02d:00-%02d:00 %s), "
+                "suppressing delivery until window ends",
+                quiet_hours_start,
+                quiet_hours_end,
+                quiet_hours_tz,
+            )
+        return True
+    if _HOT_PULSE_IN_QUIET_HOURS:
+        logger.info("hot_pulse: exiting quiet hours, resuming normal delivery")
+        _HOT_PULSE_IN_QUIET_HOURS = False
+
+    # Delivery throttle: Telegram delivery is gated to once per
+    # min_delivery_interval_minutes. On throttled fires we skip the scan
+    # and Telegram and just update the schedule status, so the operator
+    # sees the schedule is still alive.
+    if _LAST_HOT_PULSE_DELIVERY_AT is not None:
+        elapsed_min = (now - _LAST_HOT_PULSE_DELIVERY_AT).total_seconds() / 60.0
+        if elapsed_min < min_delivery_interval_minutes:
+            _record_status(
+                brain_db,
+                schedule_id,
+                f"throttled ({elapsed_min:.1f}m of {min_delivery_interval_minutes}m)",
+                when=now,
+            )
+            logger.info(
+                "hot_pulse: throttled — %.1fm since last delivery (min interval %dm)",
+                elapsed_min,
+                min_delivery_interval_minutes,
+            )
+            return True
+    return False
+
+
 async def hot_pulse_generator(
     brain_db,
     project_slugs: list[str] | None = None,
@@ -994,63 +1062,20 @@ async def hot_pulse_generator(
     Skips Telegram delivery silently when no fresh picks exist
     (logged as a heartbeat WARNING so the cron is still observable).
     """
-    global _LAST_HOT_PULSE_DELIVERY_AT, _HOT_PULSE_IN_QUIET_HOURS
+    global _LAST_HOT_PULSE_DELIVERY_AT
 
     now = datetime.now(UTC)
 
-    # Quiet-hours gate: skip Reddit + Telegram entirely when the
-    # operator is asleep: default 00:00-05:00 in the operator timezone
-    # (assistant.timezone / SCHEDULER_TZ) unless the schedule passes
-    # quiet_hours_tz. Status row is written
-    # exactly once on the boundary fire entering quiet hours; later
-    # fires inside the window are silent to avoid 60 status writes
-    # per night. On the first non-quiet fire after the window the
-    # flag clears and the normal flow resumes (and naturally rewrites
-    # last_status with "ok"/"throttled" as part of delivery).
-    quiet_hours_tz = quiet_hours_tz or tenant_profile.operator_timezone()
-    in_quiet = _is_quiet_hours(now, quiet_hours_start, quiet_hours_end, quiet_hours_tz)
-    if in_quiet:
-        if not _HOT_PULSE_IN_QUIET_HOURS:
-            local_now = now.astimezone(ZoneInfo(quiet_hours_tz)).strftime("%H:%M")
-            _record_status(
-                brain_db,
-                schedule_id,
-                f"quiet hours (entered at {local_now} {quiet_hours_tz}, "
-                f"resume {quiet_hours_end:02d}:00)",
-                when=now,
-            )
-            _HOT_PULSE_IN_QUIET_HOURS = True
-            logger.info(
-                "hot_pulse: entering quiet hours (%02d:00-%02d:00 %s), "
-                "suppressing delivery until window ends",
-                quiet_hours_start,
-                quiet_hours_end,
-                quiet_hours_tz,
-            )
+    if _pulse_gated(
+        brain_db,
+        now,
+        schedule_id,
+        min_delivery_interval_minutes,
+        quiet_hours_start,
+        quiet_hours_end,
+        quiet_hours_tz,
+    ):
         return
-    if _HOT_PULSE_IN_QUIET_HOURS:
-        logger.info("hot_pulse: exiting quiet hours, resuming normal delivery")
-        _HOT_PULSE_IN_QUIET_HOURS = False
-
-    # Delivery throttle: Telegram delivery is gated to once per
-    # min_delivery_interval_minutes. On throttled fires we skip the scan
-    # and Telegram and just update the schedule status, so the operator
-    # sees the schedule is still alive.
-    if _LAST_HOT_PULSE_DELIVERY_AT is not None:
-        elapsed_min = (now - _LAST_HOT_PULSE_DELIVERY_AT).total_seconds() / 60.0
-        if elapsed_min < min_delivery_interval_minutes:
-            _record_status(
-                brain_db,
-                schedule_id,
-                f"throttled ({elapsed_min:.1f}m of {min_delivery_interval_minutes}m)",
-                when=now,
-            )
-            logger.info(
-                "hot_pulse: throttled — %.1fm since last delivery (min interval %dm)",
-                elapsed_min,
-                min_delivery_interval_minutes,
-            )
-            return
 
     plan = _scan_plan(brain_db, project_slugs, extra_subreddits, "hot_pulse")
     if plan is None:

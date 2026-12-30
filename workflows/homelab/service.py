@@ -19,7 +19,7 @@ from typing import Any
 import connectivity
 import telegram
 import tenant_profile
-from clock import local_label, local_time
+from clock import local_label, local_time, utcnow
 from errors import UpstreamError
 
 from . import actions, findings, security, sources, todo
@@ -27,7 +27,7 @@ from .actions import authorize
 from .codes import Cancelled, InvalidCode, Throttled
 from .config import HomelabConfig
 from .models import SOURCES, Observation, WatchState
-from .parse import safe_label
+from .parse import as_dict, parse_time, safe_label
 from .report import render_net
 
 logger = logging.getLogger("clawrange.homelab")
@@ -57,14 +57,6 @@ def reset_actions() -> None:
     global _pending
     _pending = actions.new_codes()
     _issued.clear()
-
-
-def _utcnow() -> datetime:
-    return datetime.now(UTC)
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
 
 
 def _short(text: str) -> str:
@@ -126,19 +118,19 @@ def _load_state_checked(brain_db) -> tuple[WatchState, bool]:
 
 
 async def live_observation(cfg: HomelabConfig, now: datetime | None = None):
-    return await sources.observe(cfg, now or _utcnow())
+    return await sources.observe(cfg, now or utcnow())
 
 
 def _health_record(
     brain_db, cfg: HomelabConfig, obs: Observation, state: WatchState, now: datetime
 ) -> dict[str, Any]:
     stored = brain_db.homelab_get("health") or {}
-    previous = _as_dict(stored.get("sources"))
+    previous = as_dict(stored.get("sources"))
     record: dict[str, Any] = {}
     for source in SOURCES:
         if source not in cfg.configured:
             continue
-        old = _as_dict(previous.get(source))
+        old = as_dict(previous.get(source))
         ok = getattr(obs, source) is not None
         record[source] = {
             "ok": ok,
@@ -194,25 +186,25 @@ def _cap_outbox(lines: list[str]) -> tuple[list[str], int]:
 
 def _outbox_lines(brain_db) -> list[str]:
     value, unreadable = brain_db.homelab_load("outbox")
-    if unreadable or not isinstance(_as_dict(value).get("lines", []), list):
+    if unreadable or not isinstance(as_dict(value).get("lines", []), list):
         logger.error("homelab: stored outbox is unreadable; starting it empty")
         return []
-    return [str(x) for x in _as_dict(value).get("lines", [])]
+    return [str(x) for x in as_dict(value).get("lines", [])]
 
 
 OFFLINE_KEY = "offline"
 
 
 def _load_offline(brain_db) -> findings.Offline | None:
-    raw = _as_dict(brain_db.homelab_get(OFFLINE_KEY))
-    since = _parse_until(raw.get("since"))
+    raw = as_dict(brain_db.homelab_get(OFFLINE_KEY))
+    since = parse_time(raw.get("since"))
     if since is None:
         return None
     checks = raw.get("checks")
     return findings.Offline(
         since,
         checks if isinstance(checks, int) else 1,
-        _parse_until(raw.get("ended")),
+        parse_time(raw.get("ended")),
     )
 
 
@@ -260,7 +252,7 @@ async def run_watch(
         return {"status": "disabled"}
     async with _watch_lock:
         cfg = effective_config(brain_db, cfg)
-        now = now or _utcnow()
+        now = now or utcnow()
         state, unreadable = _load_state_checked(brain_db)
         obs = await sources.observe(cfg, now)
         muted = active_mutes(brain_db, now)
@@ -337,34 +329,24 @@ def _stored_mutes(brain_db, now: datetime) -> dict[str, Any]:
     """The live mutes: ``targets`` (mute key -> {until, label}),
     ``quiet_until`` and ``quiet_since``. Expired and malformed entries are
     dropped."""
-    raw = _as_dict(brain_db.homelab_get(MUTES_KEY))
+    raw = as_dict(brain_db.homelab_get(MUTES_KEY))
     targets: dict[str, dict[str, str]] = {}
-    for key, entry in _as_dict(raw.get("targets")).items():
-        entry = _as_dict(entry)
-        until = _parse_until(entry.get("until"))
+    for key, entry in as_dict(raw.get("targets")).items():
+        entry = as_dict(entry)
+        until = parse_time(entry.get("until"))
         if until is not None and until > now:
             targets[str(key)] = {
                 "until": until.isoformat(),
                 "label": str(entry.get("label") or key),
             }
-    quiet = _parse_until(raw.get("quiet_until"))
-    since = _parse_until(raw.get("quiet_since"))
+    quiet = parse_time(raw.get("quiet_until"))
+    since = parse_time(raw.get("quiet_since"))
     on = quiet is not None and quiet > now
     return {
         "targets": targets,
         "quiet_until": quiet.isoformat() if on and quiet else None,
         "quiet_since": (since or now).isoformat() if on else None,
     }
-
-
-def _parse_until(value: Any) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        when = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
 def active_mutes(brain_db, now: datetime) -> frozenset[str]:
@@ -377,7 +359,7 @@ def active_mutes(brain_db, now: datetime) -> frozenset[str]:
 
 
 def mutes_view(brain_db, now: datetime | None = None) -> dict[str, Any]:
-    now = now or _utcnow()
+    now = now or utcnow()
     mutes = _stored_mutes(brain_db, now)
     return {
         "quiet_until": mutes["quiet_until"],
@@ -477,7 +459,7 @@ async def snooze(
     """Keep one entity's or monitor's watch alerts quiet for ``minutes``;
     0 ends the snooze. Both come from a request body unchecked, so they
     are checked here. Raises ValueError with the reason."""
-    now = now or _utcnow()
+    now = now or utcnow()
     minutes = _check_minutes(minutes, SNOOZE_MAX_MINUTES)
     if not isinstance(target, str) or not target.strip():
         raise ValueError("target must be an entity id or a monitor name")
@@ -503,14 +485,14 @@ async def quiet(brain_db, minutes: Any, now: datetime | None = None) -> dict[str
     """Quiet mode: no new watch alerts for ``minutes`` (a reboot); 0 ends
     it. It may be extended, but never past QUIET_MAX_MINUTES from when it
     started, so a repeated request cannot keep the watch silent."""
-    now = now or _utcnow()
+    now = now or utcnow()
     minutes = _check_minutes(minutes, QUIET_MAX_MINUTES)
     async with _mutes_lock:
         mutes = _stored_mutes(brain_db, now)
         if not minutes:
             mutes["quiet_until"] = mutes["quiet_since"] = None
         else:
-            since = _parse_until(mutes["quiet_since"]) or now
+            since = parse_time(mutes["quiet_since"]) or now
             until = now + timedelta(minutes=minutes)
             limit = since + timedelta(minutes=QUIET_MAX_MINUTES)
             if until > limit:
@@ -553,15 +535,15 @@ def health(
     ``degraded`` also covers a watch that stopped running (no pass for
     three intervals) and a census file that has gone stale.
     """
-    now = now or _utcnow()
+    now = now or utcnow()
     cfg = effective_config(brain_db, cfg)
     rec = brain_db.homelab_get("health") or {}
-    recorded = _as_dict(rec.get("sources"))
+    recorded = as_dict(rec.get("sources"))
     out: dict[str, Any] = {}
     problems: list[str] = []
     for source in SOURCES:
         configured = source in cfg.configured
-        entry = _as_dict(recorded.get(source))
+        entry = as_dict(recorded.get(source))
         ok = bool(entry.get("ok")) if configured else None
         item: dict[str, Any] = {
             "configured": configured,
@@ -594,7 +576,7 @@ def health(
             timedelta(hours=cfg.watch.census_max_age_hours),
         ):
             problems.append("census_stale")
-        parts = _as_dict(rec.get("census_parts"))
+        parts = as_dict(rec.get("census_parts"))
         if "census" in cfg.configured and parts:
             problems.append("census_parts")
             if detail:
@@ -773,7 +755,7 @@ async def add_todo(cfg: HomelabConfig, word: str, text: str) -> str:
     if "ha" not in cfg.configured or word not in lists:
         return TODO_NOT_CONFIGURED
     label = todo.LIST_LABELS[word]
-    raw_items, skipped = todo.split_items_counted(word, text)
+    raw_items, skipped = todo.split_items(word, text)
     cleaned = [todo.clean_item(raw) for raw in raw_items]
     items = [item for item in cleaned if item is not None]
     if skipped and not cleaned:

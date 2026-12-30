@@ -15,16 +15,13 @@ owner can read, so Claude cannot apply a change on its own (TR-018, TR-032).
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
+from controls import READ, Call
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-Call = Callable[..., Awaitable[Any]]
-
-READ = {"readOnlyHint": True, "openWorldHint": False}
 # Both steps can silence monitoring for good (ignore an entity, mark a CVE
 # reviewed, accept new ports), so clients ask the owner first (TR-031).
 DESTRUCTIVE = {
