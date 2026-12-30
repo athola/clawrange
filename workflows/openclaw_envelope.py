@@ -11,7 +11,8 @@ Pure: the caller says what is private. The formats are those of OpenClaw
 
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
+from dataclasses import dataclass
 
 # "<label> (untrusted metadata):", or since 2026.11 "<label>: ⟦openclaw:ctx⟧",
 # with a timestamp envelope or anything else in front on the same line.
@@ -19,8 +20,12 @@ _TAG = r":[ \t]*⟦openclaw:[a-z_-]+⟧"
 _LABEL = rf"^[^\n]*(?:\(untrusted[^()\n]*\)\s*:|{_TAG})"
 # A block ends at a fence on its own line: JSON has no raw newline inside a
 # string, so quoted text cannot fake one. The possessive quantifiers keep a
-# long run of blanks or lines from being tried every way.
-_JSON = rf"{_LABEL}\s*```json\s*(?:\{{|\[).*?[\]}}][ \t\r]*\n[ \t]*```\s*+"
+# long run of blanks or lines from being tried every way, and no block is
+# searched past the first fence, or many unclosed ones would take minutes.
+_JSON = (
+    rf"{_LABEL}\s*```json\s*(?:\{{|\[)(?:[^\n]*+\n(?![ \t]*```))*+"
+    r"[^\n]*[\]}][ \t\r]*\n[ \t]*```\s*+"
+)
 # One message per line, up to a blank line.
 _LINES = (
     rf"^[^\n]*{_TAG}[ \t\r]*\n(?!\s*```)"
@@ -54,7 +59,12 @@ _TIMESTAMP_ENVELOPE_RE = re.compile(
 _AUTOMATION_TAG_RE = re.compile(r"^\[cron:[^\s\]]+(?: [^\]\n]*)?\]\s*")
 # First turn of a fresh session: "\n\nRuntime: agent=<id> | session=... | ...".
 # Any agent id matches.
-_RUNTIME_LINE_RE = re.compile(r"\n\s*runtime: agent=[^\n]*\s*$", re.IGNORECASE)
+_RUNTIME_LINE = "runtime: agent="
+# OpenClaw 2026.8+ appends a separate user message carrying runtime context
+# (temporal context, interrupted inputs) after the real one.
+_RUNTIME_CONTEXT = "openclaw runtime context:"
+# Messages that came in while OpenClaw was busy, joined into one turn.
+_QUEUED_RE = re.compile(r"^(?:---[ \t]*\n)?Queued #\d+[^\n]*\n", re.I | re.M)
 
 # A line of a message window: "#41 2026-12-30 02:50:01 UTC [reply target] bot: …"
 _LINE_HEAD_RE = re.compile(r"^[^\n]*?: ")
@@ -70,11 +80,91 @@ _ENTRY_RE = re.compile(
 )
 
 HIDDEN = "[Replying to: a private reply, not shown]"
-HIDDEN_REQUEST = '"(a private message, not shown)"'
+HIDDEN_MESSAGE = "(a private message, not shown)"
 # Shorter text than this proves nothing when found inside a private reply.
 _MIN_MATCH = 8
+# The same for text that is no quote: the user may well type a name or a few
+# common words that a private reply also holds.
+_MIN_PASTE = 16
 
 Private = Callable[[str], bool]
+
+
+@dataclass(frozen=True)
+class Known:
+    """What one request says about private text; build it with ``known``.
+
+    ``marker`` finds a private reply's marker in a text, ``pasted`` a reply
+    that the user sent on as their own message, ``command`` a message that is
+    a private command and ``command_line`` a line that starts with one.
+    """
+
+    marker: Private
+    pasted: Private
+    command: Private
+    command_line: Private
+    replies: str  # folded private replies and alerts
+    reply_lines: frozenset[str]
+    secrets: str  # folded private replies and commands of this request
+    shown: str  # folded assistant turns the model sees anyway
+
+    def hides(self, body: str, shortest: int = _MIN_MATCH) -> bool:
+        """A text repeated from somewhere, with nothing to say who wrote it.
+
+        A part of a message has no marker: the message itself, in the same
+        request, gives it away. Assistant advice that ends in "/shop milk"
+        reads like the user's command, but stands in ``shown``. A part quoted
+        after its message has left the request cannot be recognized."""
+        if self.marker(body):
+            return True
+        part = fold(body)
+        if len(part) >= _MIN_MATCH and part in self.shown:
+            return False
+        return (
+            any(map(self.command, {body, strip(body)}))
+            or (len(part) >= shortest and part in self.secrets)
+            or (len(part) >= _MIN_MATCH and part in self.replies)
+        )
+
+    def repeats(self, body: str) -> bool:
+        """The user's own message, when it is (or holds a whole line of) a
+        private reply or alert."""
+        if self.pasted(body):
+            return True
+        part = fold(body)
+        return (len(part) >= _MIN_PASTE and part in self.replies) or any(
+            fold(line) in self.reply_lines for line in body.splitlines()
+        )
+
+
+def known(
+    *,
+    marker: Private,
+    pasted: Private,
+    command: Private,
+    command_line: Private,
+    replies: list[str],
+    alerts: list[str],
+    commands: list[str],
+    shown: list[str],
+) -> Known:
+    """Fold every text once per request, not once per turn. Folded text has no
+    line break, so nothing matches across two texts.
+
+    ``alerts`` are messages from outside the conversation, a month of them:
+    a quote of a few letters ("yes") would nearly always be found in there."""
+    private = [*replies, *alerts]
+    lines = (fold(line) for text in private for line in text.splitlines())
+    return Known(
+        marker=marker,
+        pasted=pasted,
+        command=command,
+        command_line=command_line,
+        replies="\n".join(map(fold, private)),
+        reply_lines=frozenset(line for line in lines if len(line) >= _MIN_PASTE),
+        secrets="\n".join(map(fold, [*replies, *commands])),
+        shown="\n".join(map(fold, shown)),
+    )
 
 
 def strip(text: str) -> str:
@@ -83,9 +173,18 @@ def strip(text: str) -> str:
     The only place that decides this, so a command is known as one wherever
     it stands: as the current message, in the history or in a summary."""
     text = _LEADING_RE.sub("", text, count=1).strip()
-    text = _RUNTIME_LINE_RE.sub("", text)
+    before, newline, last = text.rpartition("\n")
+    if newline and last.lstrip().lower().startswith(_RUNTIME_LINE):
+        text = before.rstrip()
     text = _TIMESTAMP_ENVELOPE_RE.sub("", text)
     return _AUTOMATION_TAG_RE.sub("", text).strip()
+
+
+def own_text(text: str) -> str:
+    """``strip``, and without the context between messages joined into one."""
+    for context in (_JSON_RE, _LINES_RE, _QUOTE_RE):
+        text = context.sub("", text)
+    return strip(text)
 
 
 def fold(text: str) -> str:
@@ -94,10 +193,14 @@ def fold(text: str) -> str:
     return "".join(ch for ch in text.casefold() if ch.isalnum())
 
 
-def fold_all(texts: Iterable[str]) -> str:
-    """Folded texts, one per line: folded text has no line break, so nothing
-    matches across two of them. Fold once per request, not once per turn."""
-    return "\n".join(map(fold, texts))
+def is_runtime_context(text: str) -> bool:
+    """OpenClaw's own message about its state, sent in the user's name."""
+    return text.lstrip().lower().startswith(_RUNTIME_CONTEXT)
+
+
+def queued(text: str) -> list[str]:
+    """The user's messages in a turn that joins several; [] for a single one."""
+    return [strip(part) for part in _QUEUED_RE.split(text)[1:]]
 
 
 def is_summary(text: str) -> bool:
@@ -114,69 +217,104 @@ def summary_entries(text: str) -> list[tuple[str, str]]:
     return [_split_entry(entry) for entry in entries if entry]
 
 
-def without_private(text: str, private: Private, secrets: str) -> str:
-    """``text`` without the private messages its context repeats.
+def is_user_entry(label: str) -> bool:
+    """A turn of a summary request that the user wrote, or nobody we know."""
+    return not label or label[1:].lower().startswith("user")
 
-    ``private`` knows a private message by its own text; ``secrets``, from
-    ``fold_all``, are the private messages of the same request, which give
-    away a quoted part that has no marker. A part quoted after its message
-    has left the request cannot be recognized.
-    """
 
-    def hidden(body: str, shortest: int = _MIN_MATCH) -> bool:
-        part = fold(body)
-        return any(map(private, {body, strip(body)})) or (
-            len(part) >= shortest and part in secrets
-        )
-
+def without_private(text: str, known: Known) -> str:
+    """``text`` without the private messages its context repeats."""
+    if is_runtime_context(text):
+        return _prose(text, known)
     if (span := _summary_span(text)) is None:
-        return _scrub(text, private, hidden)
+        kept = _scrub(text, known)
+        return _prose(kept, known) if is_summary(text) else _queue(kept, known)
     cleaned = [
-        (label, _without_leftovers(body, private, hidden))
-        for label, body in summary_entries(text)
+        (label, _entry(label, body, known)) for label, body in summary_entries(text)
     ]
     start, end = span
     return (
         text[:start]
         + "\n\n".join(f"{label}{body}" for label, body in cleaned if body is not None)
-        + _scrub(text[end:], private, hidden)
+        + _prose(_scrub(text[end:], known), known)
     )
 
 
-def _without_leftovers(
-    text: str, private: Private, hidden: Callable[..., bool]
-) -> str | None:
+def _entry(label: str, text: str, known: Known) -> str | None:
     """One message that is repeated whole, scrubbed; None when it is private.
 
-    Also None when it still looks private afterwards: OpenClaw cuts the middle
-    out of a long one, so its context may no longer be readable."""
-    kept = _scrub(text, private, hidden)
-    return None if private(strip(text)) or private(kept) else kept
+    Also None when a marker still shows afterwards: OpenClaw cuts the middle
+    out of a long one, so its context may no longer be readable. Only what
+    the user wrote can be a command: the assistant may explain one."""
+    kept = _queue(_scrub(text, known), known)
+    if known.marker(kept):
+        return None
+    if is_user_entry(label) and (
+        known.command(strip(text))
+        or known.command(kept)
+        or known.repeats(own_text(text))
+    ):
+        return None
+    return kept
 
 
-def _scrub(text: str, private: Private, hidden: Callable[..., bool]) -> str:
+def _queue(text: str, known: Known) -> str:
+    """Without the private commands among messages joined into one turn."""
+    heads = _QUEUED_RE.findall(text)
+    if not heads:
+        return text
+    start, *parts = _QUEUED_RE.split(text)
+    return start + "".join(
+        head + (f"{HIDDEN_MESSAGE}\n\n" if known.command(strip(part)) else part)
+        for head, part in zip(heads, parts, strict=True)
+    )
+
+
+def _prose(text: str, known: Known) -> str:
+    """Free text that may repeat a message anywhere, without private lines.
+
+    A reply whose marker stands alone runs to the next heading or tag."""
+    kept: list[str] = []
+    in_reply = False
+    for line in text.splitlines(keepends=True):
+        part = fold(line)
+        long = len(part) >= _MIN_PASTE
+        marked = known.marker(line)
+        in_reply = (in_reply and not line.startswith(("#", "<"))) or (
+            marked and not long
+        )
+        if in_reply or marked:
+            continue
+        if not (long and part in known.shown) and (
+            known.command_line(line)
+            or (long and (part in known.secrets or part in known.replies))
+        ):
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def _scrub(text: str, known: Known) -> str:
     """Wherever it stands: OpenClaw also joins queued messages into one."""
 
     def block(m: re.Match) -> str:
-        return "" if any(map(hidden, _strings(m.group()))) else m.group()
+        return "" if any(map(known.hides, _strings(m.group()))) else m.group()
 
     def lines(m: re.Match) -> str:
         label, *rest = re.findall(r"[^\n]*\n|[^\n]+", m.group())
         kept = [
             line
             for line in rest
-            if not any(map(hidden, {line, _LINE_HEAD_RE.sub("", line, count=1)}))
+            if not any(map(known.hides, {line, _LINE_HEAD_RE.sub("", line, count=1)}))
         ]
         return label + "".join(kept) if any(map(str.strip, kept)) else ""
 
     def quote(m: re.Match) -> str:
-        return HIDDEN if hidden(_loads(m.group(1)), 1) else m.group()
+        return HIDDEN if known.hides(_loads(m.group(1)), 1) else m.group()
 
     def repeated(m: re.Match) -> str:
-        kept = _without_leftovers(_loads(m.group(2)), private, hidden)
-        if kept is None:
-            return m.group(1) + HIDDEN_REQUEST
-        return m.group(1) + json.dumps(kept, ensure_ascii=False)
+        kept = _entry("", _loads(m.group(2)), known)
+        return m.group(1) + json.dumps(kept or HIDDEN_MESSAGE, ensure_ascii=False)
 
     text = _REPEATED_RE.sub(repeated, text)
     text = _JSON_RE.sub(block, text)

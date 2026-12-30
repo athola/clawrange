@@ -1295,6 +1295,7 @@ async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
     )
     escaped = entity.replace("_", "\\_")
     assert f"Ignore {escaped}:" in sent[0]
+    assert sent[0].startswith("\\[homelab] ")
     # The API reply is not Markdown.
     assert f"Ignore {entity}:" in out["plan"]["summary"]
     code = re.search(r"\b\d{6}\b", sent[0]).group()

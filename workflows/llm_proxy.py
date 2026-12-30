@@ -24,6 +24,7 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+import alert_catchup
 import auth
 import chat_commands
 import embeddings
@@ -141,17 +142,14 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
     )
 
 
-# OpenClaw 2026.8+ appends a separate user message carrying runtime context
-# (temporal context, interrupted inputs) after the real one.
-_RUNTIME_CONTEXT_PREFIX = "openclaw runtime context:"
-
-
 def _content_text(content: object) -> str:
-    """A message's text: the string itself, or its text parts joined."""
+    """A message's text: the string itself, or its text parts, one per line so
+    that a command which starts a part starts a line too."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+        texts = [b.get("text") for b in content if isinstance(b, dict)]
+        return "\n".join(str(text) for text in texts if text)
     return ""
 
 
@@ -160,17 +158,9 @@ def _user_texts(messages: list[dict]):
     for msg in reversed(messages):
         if msg.get("role") != "user":
             continue
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            content = " ".join(
-                b.get("text", "") for b in content if isinstance(b, dict)
-            )
-        if not isinstance(content, str):
-            yield ""
-            continue
-        if content.lstrip().lower().startswith(_RUNTIME_CONTEXT_PREFIX):
-            continue
-        yield content
+        text = _content_text(msg.get("content"))
+        if not openclaw_envelope.is_runtime_context(text):
+            yield text
 
 
 def _get_last_user_message(messages: list[dict]) -> str:
@@ -510,6 +500,12 @@ _CONFIRM_CODE_RE = re.compile(
 )  # one-time codes stay out of logs
 # Wider than the command itself: any mention hides the line from the log.
 _LEDGER_MENTION_RE = re.compile(r"[!/]ledger\b", re.IGNORECASE)
+# The marker lines that lead code-answered replies: /home and /net replies carry
+# attacker-chosen names, /ledger replies the operator's money (TR-022), and
+# registered commands declare their own. /commands/run drops the leading one.
+_REPLY_MARKERS = tuple(
+    dict.fromkeys((HOMELAB_REPLY_MARKER, LEDGER_REPLY_MARKER, *REGISTRY.markers()))
+)
 # Assistant history turns containing these are our own synthetic replies or
 # hallucinated tool syntax; they are stripped before the next request.
 _POISON_MARKERS: tuple[str, ...] = (
@@ -518,11 +514,8 @@ _POISON_MARKERS: tuple[str, ...] = (
     "<exec",
     "[[exec",
     "<tool_call",
-    HOMELAB_REPLY_MARKER,  # !home / !net replies carry attacker-chosen names
-    LEDGER_REPLY_MARKER,  # /ledger replies carry the operator's money (TR-022)
+    *_REPLY_MARKERS,
 )
-# Registered commands declare their own reply markers.
-_POISON_MARKERS = tuple(dict.fromkeys(_POISON_MARKERS + REGISTRY.markers()))
 
 # Appended as a TRAILING system message. LLMs weight instructions near the
 # end of context most heavily: at the start (where soul.md lives) it gets
@@ -562,6 +555,37 @@ _FILE_ACCESS_HINT = (
 
 
 TASK_OWN_MESSAGE = "Send `/task` as its own message; nothing was changed."
+PRIVATE_PASTE = (
+    "This repeats a private message (ledger, home or lists), so I did not pass "
+    "it to a model. Ask again without that text."
+)
+
+
+def _private_paste_reply(text: str) -> JSONResponse:
+    """The refusal of a private reply the user sent on as their own message.
+
+    It has a marker itself, so it leaves the history with that message."""
+    marker = next((m for m in _REPLY_MARKERS if m in text), HOMELAB_REPLY_MARKER)
+    return chat_commands._reply(f"{marker}\n{PRIVATE_PASTE}")
+
+
+def _queued_command_reply(text: str) -> JSONResponse | None:
+    """The refusal of a private command that is not the last of several
+    messages OpenClaw joined into one turn: none of them runs it, and a
+    model must not see it."""
+    *earlier, last = openclaw_envelope.queued(text) or [""]
+    if not _is_private_command(text):
+        earlier.append(last)
+    for part in earlier:
+        if hit := REGISTRY.match(part):
+            return chat_commands._reply(
+                f"{hit.command.marker}\n{hit.command.own_message}"
+            )
+        if _is_private_command(part):
+            return chat_commands._reply(
+                f"{HOMELAB_REPLY_MARKER}\n{chat_commands.HOME_OWN_MESSAGE}"
+            )
+    return None
 
 
 async def _registry_reply(last_user_msg: str, state: Any) -> JSONResponse | None:
@@ -669,6 +693,12 @@ async def _answer_by_code(
             profile=getattr(state, "profile", None),
         )
 
+    # Before any command that would store the text or hand it to a model.
+    if _is_pasted_reply(openclaw_envelope.own_text(last_user_msg)):
+        return _private_paste_reply(last_user_msg)
+    if refused := _queued_command_reply(last_user_msg):
+        return refused
+
     # A list pasted below /todo or /shop owns all its lines: none of them may
     # fall through to the last-line checks below ("status" is an item here).
     if REGISTRY.takes_lines_below(last_user_msg):
@@ -719,11 +749,6 @@ async def _answer_by_code(
     return None
 
 
-# The marker lines that lead code-answered replies (they keep those turns out
-# of forwarded LLM history); /commands/run drops the leading one.
-_REPLY_MARKERS = frozenset(
-    {HOMELAB_REPLY_MARKER, LEDGER_REPLY_MARKER, *REGISTRY.markers()}
-)
 COMMAND_TEXT_MAX = 8000
 LEDGER_REFUSED = (
     "The ledger is Telegram only: its replies never reach a model (TR-022)."
@@ -788,15 +813,39 @@ async def run_command(
     return {"handled": True, "reply": reply}
 
 
-def _is_code_answered(msg: dict) -> bool:
-    """A user turn answered by code: /ledger, or a registered command."""
-    if msg.get("role") != "user":
-        return False
-    text = _get_last_user_message([msg])
+def _is_private_command(text: str) -> bool:
+    """A user message that code answers and no model may see: /ledger, /home,
+    /net or a registered command."""
     return (
         chat_commands._extract_ledger_command(text) is not None
         or REGISTRY.match(text) is not None
+        or chat_commands._extract_home_command(text) is not None
     )
+
+
+_PRIVATE_WORDS = frozenset({"ledger", "home", "net"}) | REGISTRY.words()
+
+
+def _starts_private_command(line: str) -> bool:
+    return chat_commands.leading_command(line) in _PRIVATE_WORDS
+
+
+def _has_marker(text: str) -> bool:
+    return any(marker in text for marker in _REPLY_MARKERS)
+
+
+def _is_pasted_reply(text: str) -> bool:
+    """The user's own text that holds a private reply, known by its marker: at
+    the start of a line, or with a number behind it. A question about the
+    marker ("what does [ledger] mean?") is neither."""
+    for line in text.splitlines():
+        at = min((i for m in _REPLY_MARKERS if (i := line.find(m)) >= 0), default=-1)
+        if at >= 0 and (
+            not any(ch.isalnum() for ch in line[:at])
+            or any(ch.isdigit() for ch in line[at:])
+        ):
+            return True
+    return False
 
 
 def _is_poisoned(msg: dict) -> bool:
@@ -818,46 +867,93 @@ def _is_poisoned(msg: dict) -> bool:
     )
 
 
-def _is_private(text: str) -> bool:
-    """A message, quoted somewhere, that no model may see: a reply under one
-    of _REPLY_MARKERS, or a /ledger or registered command."""
-    return (
-        any(marker in text for marker in _REPLY_MARKERS)
-        or chat_commands._extract_ledger_command(text) is not None
-        or REGISTRY.match(text) is not None
-    )
+# Schedules whose messages name what is in the house.
+_HOMELAB_KINDS = ("homelab_watch", "homelab_report")
+# As long as the alert log keeps a message, and more rows than that holds.
+_ALERT_HOURS, _ALERT_ROWS = 30 * 24, 500
 
 
-def _private_texts(messages: list[dict]) -> list[str]:
-    """Every private message in the request, also inside a session that
-    OpenClaw asks to be summarized."""
-    found = []
+def _homelab_alerts(brain_db: Any) -> list[str]:
+    """What the homelab watch and report sent to Telegram.
+
+    These messages have no marker and are no turn of the conversation, so when
+    the user replies to one, only the alert log says what is quoted (TR-019).
+    A schedule sends under its own id. The catch-up summary repeats others."""
+    senders = {"homelab", *_HOMELAB_KINDS} | {
+        row["id"] for row in brain_db.list_schedules() if row["kind"] in _HOMELAB_KINDS
+    }
+
+    def sent_by(source: str) -> list[str]:
+        rows = brain_db.list_alerts(
+            hours=_ALERT_HOURS, limit=_ALERT_ROWS, source=source
+        )
+        return [row["text"] for row in rows]
+
+    named = [f", {s[: alert_catchup.SOURCE_CHARS]}: " for s in senders]
+    summed_up = [
+        text
+        for text in sent_by(alert_catchup.SOURCE)
+        if any(name in text for name in named)
+    ]
+    return [text for s in sorted(senders) for text in sent_by(s)] + summed_up
+
+
+def _known_private(messages: list[dict], alerts: list[str]) -> openclaw_envelope.Known:
+    """What the messages of one request, and the alert log, say is private."""
+    replies: list[str] = []
+    commands: list[str] = []
+    shown: list[str] = []
+
+    def note(text: str, by_user: bool) -> None:
+        if not by_user:
+            (replies if _has_marker(text) else shown).append(text)
+            return
+        text = openclaw_envelope.strip(text)
+        if _is_pasted_reply(own := openclaw_envelope.own_text(text)):
+            replies.append(own)
+        commands.extend(
+            part
+            for part in [text, *openclaw_envelope.queued(text)]
+            if _is_private_command(part)
+        )
+
     for msg in messages:
         text = _content_text(msg.get("content"))
         if msg.get("role") == "assistant":
-            found.append(text)
+            note(text, by_user=False)
         elif msg.get("role") == "user":
-            entries = [body for _, body in openclaw_envelope.summary_entries(text)]
+            for label, body in openclaw_envelope.summary_entries(text):
+                note(body, openclaw_envelope.is_user_entry(label))
             if not openclaw_envelope.is_summary(text):
-                entries = [text]
-            found += map(openclaw_envelope.strip, entries)
-    return [text for text in found if _is_private(text)]
+                note(text, by_user=True)
+    return openclaw_envelope.known(
+        marker=_has_marker,
+        pasted=_is_pasted_reply,
+        command=_is_private_command,
+        command_line=_starts_private_command,
+        replies=replies,
+        alerts=alerts,
+        commands=commands,
+        shown=shown,
+    )
 
 
-def _forwardable_turn(msg: dict, secrets: str) -> dict:
-    """The message as a model may see it: a user turn loses private quotes."""
+def _forwardable_turn(msg: dict, known: openclaw_envelope.Known) -> dict | None:
+    """The message as a model may see it, or None when it may see none of it.
 
-    def clean(text: str) -> str:
-        return openclaw_envelope.without_private(text, _is_private, secrets)
-
+    A user turn loses the private messages it quotes. It goes as a whole when
+    code answered it, or when it is itself a private reply or alert."""
     if msg.get("role") != "user":
-        return msg
+        return None if _is_poisoned(msg) else msg
+    text = _get_last_user_message([msg])
+    if _is_private_command(text) or known.repeats(openclaw_envelope.own_text(text)):
+        return None
     content = msg.get("content")
     if isinstance(content, str):
-        return {**msg, "content": clean(content)}
+        return {**msg, "content": openclaw_envelope.without_private(content, known)}
     if isinstance(content, list):
         parts = [
-            {**part, "text": clean(part["text"])}
+            {**part, "text": openclaw_envelope.without_private(part["text"], known)}
             if isinstance(part, dict) and isinstance(part.get("text"), str)
             else part
             for part in content
@@ -866,22 +962,24 @@ def _forwardable_turn(msg: dict, secrets: str) -> dict:
     return msg
 
 
-def _forwardable_history(messages: list[dict]) -> list[dict]:
-    """The chat history a model may see: no turn that code answered (money,
-    lists, homelab names), none of its text quoted in a later turn, and no
-    poisoned assistant turn."""
-    secrets = openclaw_envelope.fold_all(_private_texts(messages))
-    return [
-        _forwardable_turn(m, secrets)
-        for m in messages
-        if not _is_code_answered(m) and not _is_poisoned(m)
-    ]
+def _forwardable_history(
+    messages: list[dict], known: openclaw_envelope.Known | None = None
+) -> list[dict]:
+    """The chat history a model may see: no turn that a private command or its
+    reply made (money, lists, homelab names), none of their text or of a
+    homelab alert quoted in another turn, and no poisoned assistant turn.
+    Turns of other commands, such as /task, stay."""
+    known = known or _known_private(messages, [])
+    turns = (_forwardable_turn(m, known) for m in messages)
+    return [turn for turn in turns if turn is not None]
 
 
-def _forwardable_body(raw_body: dict, messages: list[dict]) -> dict:
+def _forwardable_body(
+    raw_body: dict, messages: list[dict], known: openclaw_envelope.Known
+) -> dict:
     """The request body a provider gets: allowed fields only, the history a
     model may see, and our reminder as its last message."""
-    messages = _forwardable_history(messages)
+    messages = _forwardable_history(messages, known)
 
     # Allowlist body fields
     body = {k: v for k, v in raw_body.items() if k in ALLOWED_BODY_FIELDS}
@@ -928,7 +1026,11 @@ async def chat_completions(
     if answered is not None:
         return _wrap_json_as_sse(answered) if is_stream else answered
 
-    body = _forwardable_body(raw_body, messages)
+    known = _known_private(messages, _homelab_alerts(request.app.state.brain_db))
+    if known.repeats(openclaw_envelope.own_text(last_user_msg)):
+        refused = _private_paste_reply(last_user_msg)
+        return _wrap_json_as_sse(refused) if is_stream else refused
+    body = _forwardable_body(raw_body, messages, known)
 
     # Tier routing — explicit !keyword overrides, otherwise race all free tiers
     forced_tier = _detect_tier_hint(body["messages"])

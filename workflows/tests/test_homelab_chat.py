@@ -294,6 +294,8 @@ def test_unset_env_block_is_not_configured(rig):
 def test_do_sends_code_separately_and_reply_has_no_code(rig):
     reply = rig.say("!home do light.turn_on light.kitchen")
     assert len(rig.sink.sent) == 1
+    # How the proxy knows a quote of it; Telegram drops the backslash.
+    assert rig.sink.sent[0].startswith("\\[homelab] ")
     code = rig.sink.sent[0].split("/home confirm ")[1].split("`")[0]
     assert len(code) == 6 and code.isdigit()
     assert code not in reply
