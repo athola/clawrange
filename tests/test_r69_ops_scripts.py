@@ -269,6 +269,22 @@ def test_start_moves_an_existing_deerflow_clone_to_the_wanted_ref(deerflow):
     assert _version(host) == "two" and data.read_text() == "keep"
 
 
+def test_deerflow_gets_the_key_privately_and_stays_on_loopback(deerflow):
+    host, (one, _), _ = deerflow
+    args = ("scripts/start.sh", "--with-deerflow")
+    assert host.run(*args, DEERFLOW_REF=one).returncode == 0
+    written = [host.root / "deer-flow" / name for name in ("config.yaml", ".env")]
+    # A file from an older start keeps its mode when it is only written to.
+    for path in written:
+        path.chmod(0o644)
+    assert host.run(*args, DEERFLOW_REF=one).returncode == 0
+    assert [path.stat().st_mode & 0o777 for path in written] == [0o600, 0o600]
+    config, env = (path.read_text() for path in written)
+    assert "sk-test" in config and "$OPENROUTER_API_KEY" not in config
+    assert "OPENAI_API_KEY=sk-test" in env.splitlines()
+    assert "BIND_HOST=127.0.0.1" in env.splitlines()
+
+
 def test_start_needs_no_network_when_the_clone_is_at_the_ref(deerflow):
     host, (one, two), upstream = deerflow
     args = ("scripts/start.sh", "--with-deerflow")
@@ -322,7 +338,7 @@ def stop(host):
     for name in ("stop.sh", "reset.sh"):
         (host.root / "scripts" / name).chmod(0o755)
     host.stub("docker")
-    host.stub("rm")  # reset.sh deletes a fixed path under /tmp
+    host.stub("rm")
     return host
 
 
@@ -350,6 +366,46 @@ def test_stop_still_stops_deerflow_and_reports_its_failure(stop):
     assert proc.returncode != 0 and "All services stopped" not in proc.stdout
 
 
+@pytest.fixture
+def stop_with_deerflow(stop):
+    """A DeerFlow clone whose own stop works."""
+    (stop.root / "deer-flow" / "docker").mkdir(parents=True)
+    (stop.root / "deer-flow" / "docker" / "docker-compose.yaml").write_text("x: 1\n")
+    (stop.root / "deer-flow" / "scripts").mkdir()
+    deploy = stop.root / "deer-flow" / "scripts" / "deploy.sh"
+    deploy.write_text("#!/bin/sh\nexit 0\n")
+    deploy.chmod(0o755)
+    return stop
+
+
+@pytest.mark.parametrize("broken", ["ls", "rm"])
+def test_stop_all_fails_when_deerflow_volumes_stay(stop_with_deerflow, broken):
+    host = stop_with_deerflow
+    host.stub(
+        "docker",
+        'case "$1 $2" in\n'
+        f'"volume {broken}") echo "volume trouble" >&2; exit 1 ;;\n'
+        '"volume ls") echo df_one; echo df_two ;;\n'
+        "esac\n",
+    )
+    proc = host.run("scripts/stop.sh", "--all")
+    assert proc.returncode != 0 and "volume trouble" in proc.stderr
+    assert "All services stopped" not in proc.stdout
+
+
+@pytest.mark.parametrize("volumes", ["df_one df_two", ""])
+def test_stop_all_removes_deerflow_volumes_if_there_are_any(
+    stop_with_deerflow, volumes
+):
+    host = stop_with_deerflow
+    listing = f'printf "%s\\n" {volumes}' if volumes else "true"
+    host.stub("docker", f'case "$1 $2" in "volume ls") {listing} ;; esac\n')
+    proc = host.run("scripts/stop.sh", "--all")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ("docker volume rm df_one df_two" in host.calls) is bool(volumes)
+    assert ("volume rm" in host.calls) is bool(volumes)
+
+
 def test_stop_succeeds_when_everything_stopped(stop):
     proc = stop.run("scripts/stop.sh")
     assert proc.returncode == 0 and "All services stopped." in proc.stdout
@@ -369,6 +425,13 @@ def test_reset_goes_on_after_a_clean_stop(stop):
     proc = stop.run("scripts/reset.sh", "--force")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "rm -rf deer-flow" in stop.calls and "container prune" in stop.calls
+
+
+def test_reset_deletes_only_inside_the_project(stop):
+    (stop.root / "deer-flow").mkdir()
+    stop.run("scripts/reset.sh", "--force")
+    removed = [c for c in stop.calls.splitlines() if c.startswith("rm ")]
+    assert removed == ["rm -rf deer-flow"]
 
 
 # ─── scripts/tests/workflows.sh ───────────────────────────────────
@@ -414,6 +477,27 @@ def test_only_a_missing_crm_route_skips_the_crm_tests(smoke, code, ok, word):
     assert word in proc.stdout
     if not ok:
         assert "SKIP" not in proc.stdout and code in proc.stdout
+
+
+# ─── scripts/tests/openclaw.sh ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("text", "ok", "summary"),
+    [
+        ("PONG", True, "3 passed, 0 failed, 0 skipped"),
+        ("Insufficient credits", True, "2 passed, 0 failed, 1 skipped"),
+        ("I am fine", False, "2 passed, 1 failed, 0 skipped"),
+    ],
+)
+def test_an_answer_about_an_empty_balance_is_not_a_pass(host, text, ok, summary):
+    host.add("scripts/tests/openclaw.sh")
+    host.stub("curl")
+    reply = json.dumps({"result": {"payloads": [{"text": text}]}})
+    host.stub("docker", f"echo '{reply}'\n")
+    proc = host.run("scripts/tests/openclaw.sh")
+    assert (proc.returncode == 0) is ok, proc.stdout + proc.stderr
+    assert summary in proc.stdout
 
 
 # ─── scripts/tests/deerflow.sh ────────────────────────────────────
@@ -464,14 +548,17 @@ def test_the_full_suite_uses_the_same_deerflow_check():
 
 def _docker(**answers: str) -> str:
     """A docker stub: ``connector`` is its State.Running, or empty when there
-    is no such container; ``build`` is the exit status of a compose build."""
+    is no such container; ``build`` is the exit status of a compose build;
+    ``deerflow`` is the id of a running DeerFlow container."""
     connector, build = answers.get("connector", ""), answers.get("build", "0")
+    deerflow = answers.get("deerflow", "")
     seen = f"echo {connector}" if connector else "exit 1"
     return (
         'case "$*" in\n'
         f"inspect*msp-connector) {seen} ;;\n"
         "inspect*msp-workflows) echo true ;;\n"
         f"compose*build*) exit {build} ;;\n"
+        f"ps*project=deer-flow*) echo {deerflow} ;;\n"
         "esac\n"
     )
 
@@ -550,6 +637,30 @@ def test_restart_brings_the_connector_back_when_openclaw_is_slow(makefile):
     proc = make("restart")
     assert proc.returncode != 0
     assert CONNECTOR_UP in host.calls
+
+
+@pytest.mark.parametrize("running", ["", "0a1b2c"])
+def test_restart_brings_back_only_a_running_deerflow(makefile, deerflow, running):
+    host, make = makefile
+    _, (one, _), _ = deerflow
+    host.stub("docker", _docker(deerflow=running))
+    git = {"GIT_CONFIG_GLOBAL": host.env["GIT_CONFIG_GLOBAL"], "DEERFLOW_REF": one}
+    proc = make("restart", **git)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ("Starting DeerFlow" in proc.stdout) is bool(running)
+
+
+@pytest.mark.parametrize("up", [True, False])
+def test_start_prod_reports_success_only_once_openclaw_answers(makefile, up):
+    host, make = makefile
+    if not up:
+        host.stub("curl", 'case "$*" in *:3000/*) exit 7 ;; esac\necho "{}"\n')
+    proc = make("start-prod")
+    assert (proc.returncode == 0) is up, proc.stdout + proc.stderr
+    assert ("Services bound to" in proc.stdout) is up
+    # The wait must not start the dev stack over the production one.
+    ups = [c for c in host.calls.splitlines() if " up -d" in c]
+    assert len(ups) == 1 and "docker-compose.prod.yml" in ups[0]
 
 
 def test_restart_reads_env_before_it_stops_anything(makefile):

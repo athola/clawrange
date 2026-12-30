@@ -15,9 +15,11 @@ PORT="${OPENCLAW_PORT:-3000}"
 BASE="http://localhost:${PORT}"
 PASS=0
 FAIL=0
+SKIP=0
 
 pass() { PASS=$((PASS + 1)); echo "  PASS: $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
+skip() { SKIP=$((SKIP + 1)); echo "  SKIP: $1"; }
 
 echo "=== OpenClaw Tests ==="
 
@@ -61,7 +63,7 @@ if grep -qiE "$EXPECT" <<<"$AGENT_TEXT"; then
   pass "Got expected response (${EXPECT})"
   echo "  Response: $(echo "$AGENT_TEXT" | head -c 200)"
 elif grep -qi "billing\|credits\|balance\|insufficient" <<<"$AGENT_TEXT"; then
-  pass "Agent works (OpenRouter balance empty)"
+  skip "The agent answers, but no model did (OpenRouter balance empty)"
   echo "  Top up at: https://openrouter.ai/settings/credits"
 else
   fail "Response did not match: ${EXPECT}"
@@ -75,5 +77,5 @@ else
 fi
 
 echo ""
-echo "OpenClaw Tests: ${PASS} passed, ${FAIL} failed"
+echo "OpenClaw Tests: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
 if [ "$FAIL" -gt 0 ]; then exit 1; else exit 0; fi

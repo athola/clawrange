@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Remove the containers, the DeerFlow clone and its output, to rebuild them.
+# Remove the containers and the DeerFlow clone, to rebuild them.
 # Everything under data/ (the brain included) is left in place.
 # Usage: ./scripts/reset.sh [--force|-f]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "=== AI MSP Testbed Reset ==="
-echo "This will remove the DeerFlow clone and output and prune project containers."
+echo "This will remove the DeerFlow clone and its volumes and prune project containers."
 
 if [ "${1:-}" = "--force" ] || [ "${1:-}" = "-f" ]; then
   confirm="y"
@@ -37,9 +37,6 @@ if [ -d deer-flow ]; then
     rm -rf deer-flow
   fi
 fi
-
-# Remove DeerFlow output
-rm -rf /tmp/deerflow-output 2>/dev/null || true
 
 # Prune project containers
 echo "Pruning containers..."

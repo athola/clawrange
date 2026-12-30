@@ -46,15 +46,20 @@ stop: ## Stop all services
 stop-clean: ## Stop all services and remove volumes
 	@./scripts/stop.sh --all
 
-# Stopping removes the Claude connector, so bring it back if it was running.
-# It needs only workflows, so a start that gave up waiting for OpenClaw does
-# not leave Claude without its endpoint. start's own checks run before the
-# stop: a value `start` refuses must not leave the stack down.
-restart: ## Restart the dev stack, and the Claude connector if it was running
+# Stopping takes DeerFlow and the Claude connector down too, so bring back
+# whichever was running.
+# The connector needs only workflows, so a start that gave up waiting for
+# OpenClaw does not leave Claude without its endpoint. start's own checks run
+# before the stop: a value `start` refuses must not leave the stack down.
+restart: ## Restart the dev stack, with DeerFlow and the Claude connector if they ran
 	@./scripts/start.sh --ensure-soul
 	@connector=$$(docker inspect -f '{{.State.Running}}' msp-connector 2>/dev/null); \
+	start=start; \
+	if [ -n "$$(docker ps -q --filter label=com.docker.compose.project=deer-flow 2>/dev/null)" ]; then \
+		start=start-full; \
+	fi; \
 	$(MAKE) stop || exit 1; \
-	rc=0; $(MAKE) start || rc=1; \
+	rc=0; $(MAKE) $$start || rc=1; \
 	if [ "$$connector" = true ]; then \
 		echo "Starting the Claude connector again (it was running)..."; \
 		$(MAKE) connector-start || rc=1; \
@@ -68,10 +73,12 @@ PROD_COMPOSE := -f docker-compose.yml -f docker-compose.prod.yml
 .PHONY: start-prod start-prod-full stop-prod
 
 # Same soul.md render guard as make start: a missing bind source would make
-# Docker create it as a root-owned directory.
+# Docker create it as a root-owned directory. --skip-core only waits: compose
+# reports success as soon as OpenClaw's container exists, even if it then exits.
 start-prod: ## Start core stack bound to Tailscale + localhost only
 	@./scripts/start.sh --ensure-soul
 	@docker compose $(PROD_COMPOSE) up -d --build
+	@./scripts/start.sh --skip-core
 	@$(LOAD_ENV); \
 	echo "Services bound to 127.0.0.1 + $${TAILSCALE_IP:-<TAILSCALE_IP unset>} (Tailscale)"
 

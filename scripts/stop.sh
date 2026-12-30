@@ -54,13 +54,19 @@ if [ -d deer-flow ] && [ -f deer-flow/docker/docker-compose.yaml ]; then
   # interpolates; a bare `docker compose down` fails with "invalid spec".
   (cd deer-flow && ./scripts/deploy.sh down) || FAILED=true
   if [ "$REMOVE_ALL" = true ]; then
-    docker volume ls -q --filter label=com.docker.compose.project=deer-flow \
-      | xargs -r docker volume rm >/dev/null 2>&1 || true
+    if volumes=$(docker volume ls -q --filter label=com.docker.compose.project=deer-flow); then
+      if [ -n "$volumes" ]; then
+        # shellcheck disable=SC2086  # one volume name per word
+        docker volume rm $volumes >/dev/null || FAILED=true
+      fi
+    else
+      FAILED=true
+    fi
   fi
 fi
 
 if [ "$FAILED" = true ]; then
-  echo "ERROR: could not stop everything (see above); services may still be running." >&2
+  echo "ERROR: could not stop or remove everything (see above); services may still be running." >&2
   exit 1
 fi
 echo "All services stopped."
