@@ -176,7 +176,7 @@ checkout.
    were; the homelab versions sit beside them as `*.homelab-ready`. The
    prepared compose declares clawrange's `clawrange-homelab` network as
    external, so that network must exist first (it appears once clawrange
-   runs this branch's compose):
+   runs a compose file that declares it):
 
    ```sh
    docker network inspect clawrange-homelab >/dev/null && echo "network ok"

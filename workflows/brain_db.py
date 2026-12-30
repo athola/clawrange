@@ -2005,7 +2005,7 @@ class BrainDB:
     def mark_subreddit_promoted(self, subreddit: str, project_slug: str) -> None:
         """Stamp the (sub, project) row as promoted. Caller is
         responsible for also adding the sub to the project's
-        `subreddits` JSON array via upsert_project."""
+        `subreddits` JSON array via add_project_subreddit."""
         sub = subreddit.lower().strip()
         self._conn.execute(
             """UPDATE subreddit_stats

@@ -307,10 +307,6 @@ considered a negative answer.
   failure that happens once under load as a fault until shown otherwise.
   Owner: -. Due: -. Status: open.
 
-## Archive
-
-Superseded or deprecated entries sink here; nothing is deleted (git keeps history).
-
 ## LL-008: A privacy filter was tested on a guessed format
 
 - Status: open
@@ -347,6 +343,10 @@ container and could be run.
 - Action: build fixtures for another program's format by running that
   program, name its version in the file, and regenerate them on every
   upgrade. Owner: -. Due: -. Status: open.
+
+## Archive
+
+Superseded or deprecated entries sink here; nothing is deleted (git keeps history).
 
 <!-- ENTRY TEMPLATE: copy a block into the Lessons section above the Archive
 heading, assign the next LL-NNN id, and fill it in. The journal_append helper
