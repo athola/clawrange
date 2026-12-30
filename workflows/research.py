@@ -425,6 +425,100 @@ _S2_API = "https://api.semanticscholar.org/graph/v1/paper/search"
 _ACADEMIC_TIMEOUT_S = 10.0  # per request, arXiv and Semantic Scholar
 
 
+async def _search_arxiv(topic: str, limit: int) -> list[Finding]:
+    """Papers arXiv (Atom) finds for `topic`; UpstreamError when it fails."""
+    try:
+        async with httpx.AsyncClient(timeout=_ACADEMIC_TIMEOUT_S) as client:
+            resp = await client.get(
+                _ARXIV_API,
+                params={
+                    "search_query": f"all:{topic}",
+                    "start": 0,
+                    "max_results": limit,
+                    # arXiv ORs the words of a topic, so the newest
+                    # matches are papers that share any one of them.
+                    "sortBy": "relevance",
+                    "sortOrder": "descending",
+                },
+            )
+            resp.raise_for_status()
+            root = ET.fromstring(resp.text)
+    except Exception as exc:
+        logger.warning("academic.arxiv failed: %s", describe(exc))
+        raise UpstreamError(f"arxiv: {describe(exc)}") from exc
+
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+    out: list[Finding] = []
+    for entry in root.findall("atom:entry", ns):
+        title_el = entry.find("atom:title", ns)
+        summary_el = entry.find("atom:summary", ns)
+        id_el = entry.find("atom:id", ns)
+        published_el = entry.find("atom:published", ns)
+        if title_el is None or id_el is None:
+            continue
+        title = (title_el.text or "").strip()
+        url = (id_el.text or "").strip()
+        summary = (summary_el.text or "").strip() if summary_el is not None else ""
+        year: int | None = None
+        if published_el is not None and published_el.text:
+            try:
+                year = int(published_el.text[:4])
+            except ValueError:
+                year = None
+        out.append(
+            Finding(
+                source="arxiv",
+                channel="academic",
+                title=title,
+                url=url,
+                relevance=0.55,
+                summary=summary[:600],
+                metadata={"year": year} if year else {},
+            )
+        )
+    return out
+
+
+async def _search_semantic_scholar(topic: str, limit: int) -> list[Finding]:
+    """Papers Semantic Scholar (JSON) finds; UpstreamError when it fails."""
+    try:
+        async with httpx.AsyncClient(timeout=_ACADEMIC_TIMEOUT_S) as client:
+            resp = await client.get(
+                _S2_API,
+                params={
+                    "query": topic,
+                    "limit": limit,
+                    "fields": "title,abstract,url,year,citationCount,authors",
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:
+        logger.warning("academic.s2 failed: %s", describe(exc))
+        raise UpstreamError(f"semantic_scholar: {describe(exc)}") from exc
+
+    out: list[Finding] = []
+    for item in data.get("data", []):
+        title = item.get("title") or ""
+        url = item.get("url") or ""
+        if not title or not url:
+            continue
+        year = item.get("year")
+        citations = item.get("citationCount") or 0
+        out.append(
+            Finding(
+                source="semantic_scholar",
+                channel="academic",
+                title=title,
+                url=url,
+                relevance=0.55,
+                summary=(item.get("abstract") or "")[:600],
+                metadata={"year": year, "citations": citations},
+            )
+        )
+    return out
+
+
 async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
     """Query arXiv (Atom) and Semantic Scholar (JSON) in parallel.
 
@@ -436,98 +530,10 @@ async def _fetch_academic(topic: str, **kwargs: Any) -> list[Finding]:
 
     limit = int(kwargs.get("limit", 5))
 
-    async def _arxiv() -> list[Finding]:
-        try:
-            async with httpx.AsyncClient(timeout=_ACADEMIC_TIMEOUT_S) as client:
-                resp = await client.get(
-                    _ARXIV_API,
-                    params={
-                        "search_query": f"all:{topic}",
-                        "start": 0,
-                        "max_results": limit,
-                        # arXiv ORs the words of a topic, so the newest
-                        # matches are papers that share any one of them.
-                        "sortBy": "relevance",
-                        "sortOrder": "descending",
-                    },
-                )
-                resp.raise_for_status()
-                root = ET.fromstring(resp.text)
-        except Exception as exc:
-            logger.warning("academic.arxiv failed: %s", describe(exc))
-            raise UpstreamError(f"arxiv: {describe(exc)}") from exc
-
-        ns = {"atom": "http://www.w3.org/2005/Atom"}
-        out: list[Finding] = []
-        for entry in root.findall("atom:entry", ns):
-            title_el = entry.find("atom:title", ns)
-            summary_el = entry.find("atom:summary", ns)
-            id_el = entry.find("atom:id", ns)
-            published_el = entry.find("atom:published", ns)
-            if title_el is None or id_el is None:
-                continue
-            title = (title_el.text or "").strip()
-            url = (id_el.text or "").strip()
-            summary = (summary_el.text or "").strip() if summary_el is not None else ""
-            year: int | None = None
-            if published_el is not None and published_el.text:
-                try:
-                    year = int(published_el.text[:4])
-                except ValueError:
-                    year = None
-            out.append(
-                Finding(
-                    source="arxiv",
-                    channel="academic",
-                    title=title,
-                    url=url,
-                    relevance=0.55,
-                    summary=summary[:600],
-                    metadata={"year": year} if year else {},
-                )
-            )
-        return out
-
-    async def _semantic_scholar() -> list[Finding]:
-        try:
-            async with httpx.AsyncClient(timeout=_ACADEMIC_TIMEOUT_S) as client:
-                resp = await client.get(
-                    _S2_API,
-                    params={
-                        "query": topic,
-                        "limit": limit,
-                        "fields": "title,abstract,url,year,citationCount,authors",
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-        except Exception as exc:
-            logger.warning("academic.s2 failed: %s", describe(exc))
-            raise UpstreamError(f"semantic_scholar: {describe(exc)}") from exc
-
-        out: list[Finding] = []
-        for item in data.get("data", []):
-            title = item.get("title") or ""
-            url = item.get("url") or ""
-            if not title or not url:
-                continue
-            year = item.get("year")
-            citations = item.get("citationCount") or 0
-            out.append(
-                Finding(
-                    source="semantic_scholar",
-                    channel="academic",
-                    title=title,
-                    url=url,
-                    relevance=0.55,
-                    summary=(item.get("abstract") or "")[:600],
-                    metadata={"year": year, "citations": citations},
-                )
-            )
-        return out
-
     results = await asyncio.gather(
-        _arxiv(), _semantic_scholar(), return_exceptions=True
+        _search_arxiv(topic, limit),
+        _search_semantic_scholar(topic, limit),
+        return_exceptions=True,
     )
     flat: list[Finding] = []
     failures: list[str] = []
@@ -668,6 +674,48 @@ _CHANNEL_FETCHER_NAMES = {
 }
 
 
+def _default_channels() -> list[str]:
+    return [
+        c
+        for c in _DEFAULT_CHANNELS
+        # A retired Reddit with no web search is left out of the default
+        # fan-out, not reported as a failed channel on every request.
+        if not (
+            c == "discourse" and reddit_search.retired() and not reddit_web.configured()
+        )
+    ]
+
+
+def _settle_channels(
+    used_channels: list[str],
+    partials: list[list[str]],
+    raw: Sequence[list[Finding] | BaseException],
+) -> tuple[list[list[Finding]], dict[str, str]]:
+    """Sort the gathered results into findings and errors, both by channel.
+
+    Raises UpstreamError when every channel failed.
+    """
+    errors: dict[str, str] = {}
+    channel_findings: list[list[Finding]] = []
+    failed = 0
+    for ch, partial, result in zip(used_channels, partials, raw):
+        if isinstance(result, BaseException):
+            if not isinstance(result, Exception):
+                raise result  # cancellation is not a channel failure
+            errors[ch] = str(result) or type(result).__name__
+            failed += 1
+            channel_findings.append([])
+            continue
+        if partial:
+            errors[ch] = "partial: " + "; ".join(partial)
+        channel_findings.append(result)
+
+    if used_channels and failed == len(used_channels):
+        detail = "; ".join(f"{ch}: {msg}" for ch, msg in errors.items())
+        raise UpstreamError(f"every research channel failed ({detail})")
+    return channel_findings, errors
+
+
 async def orchestrate_research(
     topic: str,
     channels: Sequence[str] | None = None,
@@ -702,15 +750,7 @@ async def orchestrate_research(
     if not topic or not topic.strip():
         raise ValueError("topic is required")
 
-    selected = channels or [
-        c
-        for c in _DEFAULT_CHANNELS
-        # A retired Reddit with no web search is left out of the default
-        # fan-out, not reported as a failed channel on every request.
-        if not (
-            c == "discourse" and reddit_search.retired() and not reddit_web.configured()
-        )
-    ]
+    selected = channels or _default_channels()
     selected = ["discourse_web" if c == "web" else c for c in selected]
 
     mod = sys.modules[__name__]
@@ -731,25 +771,7 @@ async def orchestrate_research(
 
     raw = await asyncio.gather(*fetchers, return_exceptions=True)
 
-    errors: dict[str, str] = {}
-    channel_findings: list[list[Finding]] = []
-    failed = 0
-    for ch, partial, result in zip(used_channels, partials, raw):
-        if isinstance(result, BaseException):
-            if not isinstance(result, Exception):
-                raise result  # cancellation is not a channel failure
-            errors[ch] = str(result) or type(result).__name__
-            failed += 1
-            channel_findings.append([])
-            continue
-        if partial:
-            errors[ch] = "partial: " + "; ".join(partial)
-        channel_findings.append(result)
-
-    if used_channels and failed == len(used_channels):
-        detail = "; ".join(f"{ch}: {msg}" for ch, msg in errors.items())
-        raise UpstreamError(f"every research channel failed ({detail})")
-
+    channel_findings, errors = _settle_channels(used_channels, partials, raw)
     merged = merge_findings(channel_findings)
     ranked = rank_findings(merged)
     flagged = flag_confidence(ranked)
