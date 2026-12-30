@@ -79,7 +79,7 @@ class TestRedditFeeds:
         assert len(listings) == 1
         assert status.ok
         assert "429" in status.detail
-        assert "prefs/apps" in status.fix
+        assert "REDDIT_PUBLIC_FALLBACK" in status.fix
 
 
 class TestEbay:
