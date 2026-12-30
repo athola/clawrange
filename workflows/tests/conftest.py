@@ -108,6 +108,30 @@ def db(tmp_path):
     conn.close()
 
 
+@pytest.fixture
+def crm(tmp_path):
+    """An empty SQLite CRM of this test's own."""
+    from crm.sqlite_adapter import SQLiteCRM
+
+    adapter = SQLiteCRM(str(tmp_path / "crm.db"))
+    adapter.init()
+    return adapter
+
+
+@pytest.fixture
+def marketing_persona(monkeypatch):
+    """Run as the marketing tenant: its John-117 persona carries the
+    search_hygiene config, and OPERATOR_NAME names the operator. Persona
+    rules are profile data, so these tests say which profile they test."""
+    import tenant_profile
+
+    monkeypatch.setenv("CLAWRANGE_PROFILE", "marketing")
+    monkeypatch.setenv("OPERATOR_NAME", "Alex")
+    tenant_profile._ACTIVE.clear()
+    yield
+    tenant_profile._ACTIVE.clear()
+
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver", ""}
 _real_getaddrinfo = socket.getaddrinfo
 

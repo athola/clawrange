@@ -12,7 +12,6 @@ import reddit_search
 import reddit_web
 import scheduler
 import telegram
-from crm.sqlite_adapter import SQLiteCRM
 from generators import crm_jobs, morning, pulse
 from reddit_search import RedditPost
 from tests.helpers import crm_profile
@@ -175,13 +174,11 @@ async def test_a_pulse_with_an_unreadable_window_says_so(brain_db, wire):
 
 
 @pytest.fixture
-def crm(tmp_path):
-    c = SQLiteCRM(str(tmp_path / "crm.db"))
-    c.init()
-    c.upsert(
+def crm(crm):
+    crm.upsert(
         "leads", [{"name": "A_b*", "email": "a_b@x.com", "status": "in_talks"}], "email"
     )
-    return c
+    return crm
 
 
 @pytest.mark.asyncio

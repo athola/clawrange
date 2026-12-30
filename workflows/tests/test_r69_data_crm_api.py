@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 
 from crm import query
 from crm.rest_adapter import RestCRM
-from crm.sqlite_adapter import SQLiteCRM
 from crm_api import create_crm_router
 from errors import UpstreamError
 
@@ -23,13 +22,6 @@ SPEC = {
     "transform": {"kind": "leads_clean", "required": ["email"]},
     "sink": {"kind": "crm"},
 }
-
-
-@pytest.fixture
-def crm(tmp_path):
-    adapter = SQLiteCRM(str(tmp_path / "crm.db"))
-    adapter.init()
-    return adapter
 
 
 # ─── natural-language queries ───────────────────────────────────────
