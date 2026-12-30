@@ -32,7 +32,7 @@ import reddit_search
 import research_router
 import telegram
 import tenant_profile
-from brain_db import TaskStatus, project_list
+from brain_db import NameTaken, TaskStatus, project_list
 from commands import REGISTRY, leading_command
 from errors import UpstreamError
 from homelab import HOMELAB_NOT_CONFIGURED, HOMELAB_REPLY_MARKER
@@ -189,20 +189,38 @@ def _first_token(text: str) -> tuple[str, str]:
     return parts[0].lower(), parts[1].strip() if len(parts) > 1 else ""
 
 
+_LIST_FLAGS = ("--subs", "--topics")
+
+
+def _csv(value: str | None) -> list[str]:
+    """The items of a comma-separated list, without blanks."""
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
+
+
 def _parse_flags(
     parts: list[str], flags: tuple[str, ...]
 ) -> tuple[list[str], dict[str, str]]:
     """Pull `--flag value` pairs out of a token list.
 
     Returns the remaining positional tokens and {flag: value}. A flag with
-    no value after it is kept as a positional token."""
+    no value after it is kept as a positional token. A list flag's value goes
+    on over spaces beside its commas: "--subs a, b" is one list."""
     positional: list[str] = []
     values: dict[str, str] = {}
     i = 0
     while i < len(parts):
         if parts[i] in flags and i + 1 < len(parts):
-            values[parts[i]] = parts[i + 1]
+            flag, value = parts[i], parts[i + 1]
             i += 2
+            while (
+                flag in _LIST_FLAGS
+                and i < len(parts)
+                and parts[i] not in flags
+                and (value.endswith(",") or parts[i].startswith(","))
+            ):
+                value += parts[i]
+                i += 1
+            values[flag] = value
         else:
             positional.append(parts[i])
             i += 1
@@ -345,8 +363,13 @@ async def _sched_add(args: str, *, brain_db, scheduler) -> str:
 
     sched_id = hashlib.md5(name.encode()).hexdigest()[:8]
 
-    await add_schedule(scheduler, brain_db, sched_id, name, kind, cron_expr, kwargs)
-    return f"Schedule added: {name} ({sched_id})\n  cron: {cron_expr}\n  kind: {kind}"
+    # The id comes from the name, so adding a name again replaces it.
+    done = "replaced" if brain_db.get_schedule(sched_id) else "added"
+    try:
+        await add_schedule(scheduler, brain_db, sched_id, name, kind, cron_expr, kwargs)
+    except NameTaken as exc:
+        return f"Schedule not added: {exc}"
+    return f"Schedule {done}: {name} ({sched_id})\n  cron: {cron_expr}\n  kind: {kind}"
 
 
 async def _sched_change(subcmd: str, args: str, *, brain_db, scheduler) -> str:
@@ -565,10 +588,9 @@ async def _github_traffic(slug: str, brain_db) -> str:
 def _parse_scan_args(args: str) -> tuple[str, list[str], str | None, str]:
     """Parse scan arguments, extracting topic, subreddits, project, since."""
     positional, flags = _parse_flags(args.split(), ("--subs", "--project", "--since"))
-    subs = flags.get("--subs")
     return (
         " ".join(positional),
-        subs.split(",") if subs else [],
+        _csv(flags.get("--subs")),
         flags.get("--project"),
         flags.get("--since", "7d"),
     )
@@ -616,10 +638,12 @@ def _projects_add(args: str, brain_db) -> str:
             "[--topics ...] [--subs ...]"
         )
 
-    if len(parts) < 2:
+    # A word left over is a misspelled flag or a value that needs quotes.
+    left, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
+    if len(parts) < 2 or left:
         return (
             "Usage: /projects add <slug> <owner>/<repo> "
-            '[--topics ...] [--subs ...] [--posture "..."]'
+            '[--topics a,b] [--subs a,b] [--posture "..."]'
         )
 
     slug = parts[0]
@@ -628,24 +652,26 @@ def _projects_add(args: str, brain_db) -> str:
         return "Format: owner/repo"
     owner, repo = owner_repo.split("/", 1)
 
-    _, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
     # On a project already tracked, a setting not typed here is kept.
     current = brain_db.get_project(slug) or {}
 
     def listed(flag: str, key: str) -> list[str]:
         if flag not in flags:
             return project_list(current, key)
-        return [item for item in flags[flag].split(",") if item]
+        return _csv(flags[flag])
 
-    brain_db.upsert_project(
-        slug,
-        owner,
-        repo,
-        listed("--topics", "topics"),
-        listed("--subs", "subreddits"),
-        project_list(current, "search_terms"),
-        flags.get("--posture", current.get("posture") or ""),
-    )
+    try:
+        brain_db.upsert_project(
+            slug,
+            owner,
+            repo,
+            listed("--topics", "topics"),
+            listed("--subs", "subreddits"),
+            project_list(current, "search_terms"),
+            flags.get("--posture", current.get("posture") or ""),
+        )
+    except (NameTaken, ValueError) as exc:
+        return f"Project not added: {exc}"
     return f"Project added: {slug} ({owner}/{repo})"
 
 

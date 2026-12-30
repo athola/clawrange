@@ -568,6 +568,13 @@ class TestScanCommand:
         assert args == ("agents", ["a", "b"])
         assert kwargs["since"] == "3d"
 
+    def test_a_space_after_a_comma_keeps_the_list_together(self, chat, monkeypatch):
+        search = AsyncMock(return_value=[_post(1)])
+        monkeypatch.setattr(reddit_search, "search_subreddits", search)
+        for subs in ("aa, bb", "aa ,bb", "aa , bb", "aa,bb,"):
+            chat(f"/scan reddit --subs {subs} --since 3d mcp servers")
+            assert search.await_args.args == ("mcp servers", ["aa", "bb"])
+
     def test_reddit_no_results_and_upstream_error(self, chat, monkeypatch):
         monkeypatch.setattr(
             reddit_search, "search_subreddits", AsyncMock(return_value=[])
@@ -681,11 +688,29 @@ class TestProjectsCommand:
         assert chat("/projects rm tool") == "Removed project: tool"
         assert brain_db.get_project("tool") is None
 
+    def test_lists_with_spaces_are_stored_whole(self, chat, brain_db):
+        chat("/projects add tool acme/tool --topics a, b --subs xx, r/yy")
+        project = brain_db.get_project("tool")
+        assert project["topics"] == '["a", "b"]'
+        assert project["subreddits"] == '["xx", "yy"]'
+        chat('/projects add tool acme/tool --topics "home lab, nas"')
+        assert brain_db.get_project("tool")["topics"] == '["home lab", "nas"]'
+
+    def test_a_repo_tracked_under_another_slug_is_named(self, chat, brain_db):
+        brain_db.upsert_project("first", "acme", "tool")
+        assert chat("/projects add second acme/tool") == (
+            "Project not added: another project already tracks acme/tool"
+        )
+
     @pytest.mark.parametrize(
         ("msg", "reply"),
         [
             ('/projects add tool "acme/tool', "Parse error"),
             ("/projects add tool", "Usage: /projects add"),
+            ("/projects add tool acme/tool mcp", "Usage: /projects add"),
+            ("/projects add tool acme/tool --topcs mcp", "Usage: /projects add"),
+            ("/projects add tool acme/tool --subs", "Usage: /projects add"),
+            ('/projects add tool acme/tool --subs "a b"', "Project not added: "),
             ("/projects add tool acme-tool", "Format: owner/repo"),
             ("/projects show ghost", "Project not found: ghost"),
             ("/projects rm ghost", "Project not found: ghost"),
