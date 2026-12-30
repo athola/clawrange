@@ -22,8 +22,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
-from .findings import SOURCE_LABELS, STALE_PARTS
-from .models import SOURCES, Observation, WatchConfig, WatchState
+from .findings import SOURCE_LABELS, STALE_PARTS, is_ignored
+from .models import SOURCES, Census, Observation, WatchConfig, WatchState
 from .parse import aware, parse_time, plain_label, safe_label
 
 DEVICE_CAP = 25
@@ -301,6 +301,8 @@ def plan_change(
             raise ValueError("there is no earlier change to roll back")
         last = history[-1]
         after = clean_settings(last.get("settings"))
+        # Which change it undoes: two summaries can read the same once cut.
+        plan["undoes"] = last.get("at")
         plan["summary"] = f"Roll back: {safe_label(str(last.get('summary', '')), 160)}"
         if "baseline_ports" in last:
             restored = last["baseline_ports"]
@@ -412,6 +414,46 @@ def _port_findings(ports: list[int]) -> list[dict[str, str]]:
     return out
 
 
+def _part_findings(
+    cen: Census, unreadable: list[str], now: datetime, limit_h: int
+) -> list[dict[str, str]]:
+    """One finding per optional census part that is unreadable, missing or old."""
+    values = {"ports": cen.mgmt_ports, "router": cen.router_version, "kev": cen.kev}
+    out = []
+    for part in unreadable:
+        out.append(
+            _finding(
+                "warn",
+                f"census:part:{part}",
+                f"{STALE_PARTS.get(part, part)} could not be read, so that part "
+                "of the router check is unknown.",
+            )
+        )
+    for part, label in STALE_PARTS.items():
+        when = getattr(cen, f"{part}_when")
+        if values[part] is None:
+            if part not in unreadable:
+                out.append(
+                    _finding(
+                        "info",
+                        f"census:missing:{part}",
+                        f"{label} is not published, so that part of the router "
+                        "check is unknown.",
+                    )
+                )
+        elif when is not None and now - aware(when) > timedelta(hours=limit_h):
+            age_h = (now - aware(when)).total_seconds() / 3600
+            out.append(
+                _finding(
+                    "warn",
+                    f"census:stale:{part}",
+                    f"{label} is {age_h:.0f}h old (limit {limit_h}h): is the "
+                    "scanner running?",
+                )
+            )
+    return out
+
+
 def security_summary(
     obs: Observation,
     state: WatchState,
@@ -422,8 +464,9 @@ def security_summary(
     """Security health from one observation and the watch's learned state.
 
     ``overall`` is ``ok`` only when the router census was read whole and
-    nothing warns; ``partial`` when there is no router data to judge;
-    ``unknown`` when nothing is configured.
+    nothing warns; ``partial`` when there is no router data to judge, or a
+    part of it (ports, version, KEV) was never published; ``unknown`` when
+    nothing is configured.
     """
     now = aware(obs.now)
     findings: list[dict[str, str]] = []
@@ -536,23 +579,20 @@ def security_summary(
         parts = sorted(
             k.removeprefix("census.") for k in obs.errors if k.startswith("census.")
         )
-        for part in parts:
-            label = STALE_PARTS.get(part, part)
-            findings.append(
-                _finding(
-                    "warn",
-                    f"census:part:{part}",
-                    f"{label} could not be read, so that part of the router "
-                    "check is unknown.",
-                )
-            )
+        findings.extend(_part_findings(cen, parts, now, watch.census_max_age_hours))
         if parts:
             network["unreadable_parts"] = parts
         out["network"] = network
 
     if obs.ha is not None:
         pending = sorted(
-            (e for e in obs.ha if e.domain == "update" and e.state == "on"),
+            (
+                e
+                for e in obs.ha
+                if e.domain == "update"
+                and e.state == "on"
+                and not is_ignored(e.entity_id, watch.ignore_entities)
+            ),
             key=lambda e: e.entity_id,
         )
         out["updates"] = {
@@ -595,7 +635,9 @@ def security_summary(
         overall = "unknown"
     elif any(f["level"] == "warn" for f in findings):
         overall = "attention"
-    elif "census" not in obs.configured:
+    elif "census" not in obs.configured or any(
+        f["key"].startswith("census:missing:") for f in findings
+    ):
         overall = "partial"
     else:
         overall = "ok"

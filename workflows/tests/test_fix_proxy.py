@@ -611,6 +611,7 @@ class TestStartProdSoulGuard:
         shutil.copy(REPO / "scripts" / "start.sh", root / "scripts" / "start.sh")
         (root / ".env").write_text(
             "OPENROUTER_API_KEY=sk-test\nPROXY_AUTH_TOKEN=a-real-token\n"
+            "OPENCLAW_GATEWAY_TOKEN=a-real-gateway-token\n"
         )
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()

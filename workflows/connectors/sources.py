@@ -11,6 +11,7 @@ unaffected.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import logging
@@ -27,9 +28,17 @@ logger = logging.getLogger("clawrange.connectors.sources")
 FETCH_TIMEOUT_S = 30.0  # portal exports can be slow to generate
 
 
-def _looks_like_html(resp: httpx.Response) -> bool:
+def _text(resp: httpx.Response) -> str:
+    """The body without a byte-order mark, which would otherwise become part
+    of the first column's name."""
+    if resp.content.startswith(codecs.BOM_UTF8):
+        return resp.content.decode("utf-8-sig", errors="replace")
+    return resp.text
+
+
+def _looks_like_html(resp: httpx.Response, text: str) -> bool:
     ctype = resp.headers.get("content-type", "").lower()
-    return "html" in ctype or resp.text.lstrip()[:1] == "<"
+    return "html" in ctype or text.lstrip()[:1] == "<"
 
 
 def _parse_csv(text: str) -> list[Record]:
@@ -44,13 +53,14 @@ def _ensure_client(client: httpx.Client | None) -> tuple[httpx.Client, bool]:
 
 
 def _csv_or_raise(resp: httpx.Response, source: str) -> list[Record]:
-    if _looks_like_html(resp):
+    text = _text(resp)
+    if _looks_like_html(resp, text):
         # A rejected login or expired token often serves a login page with
         # a 200; parsing that as CSV would write junk leads.
         raise ValueError(
             f"{source}: export returned HTML, not CSV (auth likely failed)"
         )
-    return _parse_csv(resp.text)
+    return _parse_csv(text)
 
 
 def http_csv(spec: dict, *, client: httpx.Client | None = None) -> list[Record]:

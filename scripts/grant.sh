@@ -61,20 +61,31 @@ secret_reason() {  # $1 = resolved path relative to $HOME
     */.ssh/* | */.gnupg/* | */.aws/* | */.azure/* | */.kube/* | */.docker/* \
       | */.claude/* | */.config/gh/* | */.password-store/* | */.local/share/keyrings/* \
       | */.config/gcloud/* | */.config/rclone/* | */.config/op/* | */.terraform.d/* \
-      | */.mozilla/* | */.config/google-chrome/* | */.config/chromium/* \
+      | */.codex/* | */.gemini/* | */.mozilla/* | */.config/google-chrome/* | */.config/chromium/* \
       | /clawrange/data/* | /clawrange/config/*)
       echo "it is under a credential or bot-state directory"; return ;;
   esac
   case "$base" in
-    .env | .env.* | *.env | *.pem | *.key | *.p8 | *.p12 | *.pfx | *.jks | *.keystore \
+    .env | .env.* | *.env | .envrc | *.pem | *.key | *.p8 | *.p12 | *.pfx | *.jks | *.keystore \
       | *.kdbx | *.ppk | *.ovpn | *.gpg | *.asc | id_rsa* | id_dsa* | id_ecdsa* \
       | id_ed25519* | .netrc | _netrc | .pgpass | .my.cnf | .npmrc | .pypirc \
-      | .git-credentials | known_hosts | rclone.conf | *_history)
+      | .git-credentials | known_hosts | rclone.conf | *_history \
+      | .claude.json* | auth.json | .s3cfg | .boto | .dockercfg | *kubeconfig* \
+      | .authinfo | *.tfstate | *.tfstate.* | *.tfvars)
       echo "its name marks it as a secret"; return ;;
   esac
   case "$lower" in
     *token* | *secret* | *password* | *passwd* | *credential* | *apikey* | *api_key*)
       echo "its path mentions a secret"; return ;;
+  esac
+}
+
+# $1 = grant name. Refuses the names reindex writes, in any case: macOS file
+# systems ignore case, so a file granted as index.md would become the index.
+valid_name() {
+  [[ $1 =~ $NAME_RE ]] || return 1
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    index.md | index.md.tmp) return 1 ;;
   esac
 }
 
@@ -121,7 +132,7 @@ cmd_grant() {
   [ "$(wc -c <"$real")" -le "$MAX_BYTES" ] || die "$label is over 2 MB"
 
   name="${NAME:-${real##*/}}"
-  [[ $name =~ $NAME_RE ]] && [ "$name" != INDEX.md ] || die "bad name '$name' (use NAME=)"
+  valid_name "$name" || die "bad name '$name' (use NAME=)"
   mkdir -p "$META"
   if [ -f "$META/$name" ] && [ "$(sed -n 1p "$META/$name")" != "$label" ]; then
     die "$name is already granted from $(sed -n 1p "$META/$name"); pick another with NAME="
@@ -140,7 +151,7 @@ cmd_revoke() {
     echo "revoked every grant"
     return
   fi
-  [[ $name =~ $NAME_RE ]] && [ "$name" != INDEX.md ] || die "bad name '$name'"
+  valid_name "$name" || die "bad name '$name'"
   [ -f "$META/$name" ] || die "$name is not granted (see: make grants)"
   rm -f -- "$GRANTS_DIR/$name" "$META/$name"
   reindex

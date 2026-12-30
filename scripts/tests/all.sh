@@ -148,20 +148,9 @@ fi
 echo ""
 
 # ─── Test 6: DeerFlow Research ──────────────────────────────────────
-# DeerFlow's gateway rejects anonymous /api calls. Upstream deploy.sh writes an
-# internal service token into the clone; send it via curl -K on stdin so the
-# token never appears in argv (ps). POSTs also need the CSRF double-submit
-# pair: the same random value as cookie and header.
-DF_TOKEN_FILE="deer-flow/backend/.deer-flow/.internal-auth-token"
-df_curl() {
-  if [ -r "$DF_TOKEN_FILE" ]; then
-    df_csrf=$(openssl rand -hex 16)
-    printf 'header = "X-DeerFlow-Internal-Token: %s"\nheader = "X-CSRF-Token: %s"\ncookie = "csrf_token=%s"\n' \
-      "$(cat "$DF_TOKEN_FILE")" "$df_csrf" "$df_csrf" | curl -K - "$@"
-  else
-    curl "$@"
-  fi
-}
+# df_curl (authenticated calls) and df_answer (the reply's last AI message).
+# shellcheck source=scripts/deerflow_api.sh
+. ./scripts/deerflow_api.sh
 echo "Test 6 — DeerFlow Research (optional)"
 if ! curl -sf --connect-timeout 5 --max-time 10 "http://localhost:${DEERFLOW_PORT}/health" >/dev/null 2>&1; then
   echo "  DeerFlow is not running. Skipping."
@@ -174,10 +163,11 @@ else
         "messages": [{"role": "user", "content": "What are three common causes of slow PostgreSQL queries?"}]
       },
       "config": {}
-    }' 2>&1) || RESPONSE=""
+    }' 2>/dev/null) || RESPONSE=""
 
-  echo "  Response: $(echo "$RESPONSE" | head -c 200)"
-  if grep -qiE "postgres|index|query|vacuum|planner" <<<"$RESPONSE"; then
+  ANSWER=$(df_answer <<<"$RESPONSE")
+  echo "  Answer: $(echo "$ANSWER" | head -c 200)"
+  if grep -qiE "postgres|index|query|vacuum|planner" <<<"$ANSWER"; then
     pass
   else
     fail

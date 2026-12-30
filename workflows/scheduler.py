@@ -33,24 +33,26 @@ import tenant_profile
 import watchdog
 from clock import utcnow
 from errors import describe
-from generators import GENERATORS, _redact_urls
+from generators import GENERATORS, _record_status, _redact_urls
 from watchdog import register as register_watchdog
 
 logger = logging.getLogger("clawrange.scheduler")
 
 StatusKind = Literal["ok", "delivery_failed", "error"]
+# "<source> outage, ..." at the start only: a queued title may say "outage".
+_ERROR_STATUS_RE = re.compile(r"error|[\w ]+ outage,", re.IGNORECASE)
 
 
 def status_kind(text: str | None) -> StatusKind:
     """Classify a stored schedule last_status.
 
     One reader for the /sched dashboard and the catch-up check. Errors are
-    written as ``error: ...`` / ``error (...)`` and a Reddit outage as
-    ``reddit outage, ...``; a Telegram delivery shortfall contains
+    written as ``error: ...`` / ``error (...)`` and a source outage as
+    ``<source> outage, ...``; a Telegram delivery shortfall contains
     ``FAILED`` (``FAILED telegram 1/3`` or ``ok (...; telegram FAILED ...)``).
     """
     s = (text or "").strip()
-    if s.lower().startswith(("error", "reddit outage")):
+    if _ERROR_STATUS_RE.match(s):
         return "error"
     if "FAILED" in s:
         return "delivery_failed"
@@ -153,14 +155,45 @@ def _job_kwargs(sched: dict, brain_db) -> dict:
     return kwargs
 
 
+def _schedule_row(brain_db, schedule_id: str | None) -> dict:
+    """The schedule's row, or {}: status bookkeeping never fails a run."""
+    if not schedule_id or brain_db is None:
+        return {}
+    try:
+        return brain_db.get_schedule(schedule_id) or {}
+    except Exception as exc:
+        logger.warning("%s: could not read schedule: %s", schedule_id, exc)
+        return {}
+
+
+def _record_silent_success(kind: str, brain_db, before: dict) -> None:
+    """Record "ok" for a run that finished without writing its own status.
+
+    Kinds that take no ``schedule_id`` never write one, so an earlier error
+    would show in /sched forever. A kind that does take it may stay silent
+    on purpose (hot_pulse in quiet hours): then only an error is replaced.
+    """
+    after = _schedule_row(brain_db, before.get("id"))
+    if not after or after.get("last_run") != before.get("last_run"):
+        return
+    never_records = "schedule_id" not in inspect.signature(GENERATORS[kind]).parameters
+    if never_records or status_kind(after.get("last_status")) == "error":
+        _record_status(brain_db, after["id"], "ok")
+
+
 async def run_generator(kind: str, **kwargs: Any) -> Any:
     """Run one generator, naming its schedule as the sender of its alerts.
 
     Every scheduled, caught-up and manual run goes through here, so the
-    alert log (TR-030) says which schedule sent each Telegram message.
+    alert log (TR-030) says which schedule sent each Telegram message and
+    every successful run leaves a status.
     """
+    brain_db = kwargs.get("brain_db")
+    before = _schedule_row(brain_db, kwargs.get("schedule_id"))
     with telegram.alert_source(kwargs.get("schedule_id") or kind):
-        return await GENERATORS[kind](**kwargs)
+        result = await GENERATORS[kind](**kwargs)
+    _record_silent_success(kind, brain_db, before)
+    return result
 
 
 def _add_generator_job(scheduler: AsyncIOScheduler, kind: str, *a, **kw) -> None:
@@ -532,22 +565,30 @@ _EVEN_STEPS = {
     "h": {1, 2, 3, 4, 6, 8, 12, 24},
     "d": {1},
 }
+_UNITS = {
+    **dict.fromkeys(("m", "min", "mins", "minute", "minutes"), "m"),
+    **dict.fromkeys(("h", "hr", "hrs", "hour", "hours"), "h"),
+    **dict.fromkeys(("d", "day", "days"), "d"),
+}
 _STEP_FIELD = {"m": ("minute", "hour"), "h": ("hour", "day"), "d": ("day", "month")}
 
 
 def _parse_duration(duration_str: str) -> dict:
-    """Convert 'every Nm|Nh|Nd' to cron-like interval kwargs.
+    """Convert 'every Nm|Nh|Nd' (or '30 minutes', '6 hours', '1 day') to
+    cron-like interval kwargs.
 
     Steps that would fire at uneven gaps are rejected; write a cron
     expression for those.
     """
 
-    match = re.match(r"every\s+(\d+)\s*([mhd])", duration_str.lower())
-    if not match:
-        raise ValueError(f"Invalid duration: {duration_str}")
+    match = re.fullmatch(r"every\s+(\d+)\s*([a-z]+)", duration_str.strip().lower())
+    unit = _UNITS.get(match.group(2)) if match else None
+    if match is None or unit is None:
+        raise ValueError(
+            f"Invalid duration: {duration_str} (use minutes, hours or days)"
+        )
 
     amount = int(match.group(1))
-    unit = match.group(2)
 
     if unit == "m" and amount < 5:
         amount = 5
@@ -558,6 +599,8 @@ def _parse_duration(duration_str: str) -> dict:
             f"'{duration_str}' does not divide evenly into a {cycle}, so its "
             f"gaps would be uneven; use one of {steps} or a cron expression"
         )
+    if (amount, unit) == (24, "h"):  # an hour field has no step of 24
+        field, amount = "day", 1
     return {field: f"*/{amount}"}
 
 
@@ -613,13 +656,21 @@ async def pause_schedule(
 async def resume_schedule(
     scheduler: AsyncIOScheduler | None, brain_db, schedule_id: str
 ) -> dict | None:
-    """Resume a paused schedule."""
-    sched = brain_db.set_schedule_paused(schedule_id, False)
-    if scheduler and sched:
-        # Paused schedules are not registered at boot, so resume_job alone
-        # would find nothing after a restart: register from the DB row.
-        _register_job(scheduler, sched, brain_db)
-    return sched
+    """Resume a paused schedule.
+
+    Raises ValueError, changing nothing, when its job cannot be registered:
+    a schedule shown as active would then never fire.
+    """
+    sched = brain_db.get_schedule(schedule_id)
+    # Paused schedules are not registered at boot, so resume_job alone
+    # would find nothing after a restart: register from the DB row.
+    if scheduler and sched and not _register_job(scheduler, sched, brain_db):
+        state = "still paused" if sched.get("paused") else "will not fire"
+        raise ValueError(
+            f"schedule {sched['name']} could not be registered (kind "
+            f"{sched['kind']}, cron '{sched['cron']}'); {state}"
+        )
+    return brain_db.set_schedule_paused(schedule_id, False)
 
 
 async def run_schedule_now(brain_db, schedule_id: str) -> dict:

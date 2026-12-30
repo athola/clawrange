@@ -12,7 +12,7 @@ import pytest
 
 import deal_sources
 from deals import WatchTarget
-from tests.test_deal_sources import ATOM, _client, _ebay_env
+from tests.helpers import DEAL_ATOM, ebay_env, mock_client
 
 T1 = WatchTarget(name="A", query="rtx 3090", category="gpu", great_price=750.0)
 T2 = WatchTarget(name="B", query="r740", category="server", great_price=500.0)
@@ -40,9 +40,9 @@ class TestSlickdeals:
         def handler(request):
             if "r740" in str(request.url):
                 return httpx.Response(503)
-            return httpx.Response(200, text=ATOM)
+            return httpx.Response(200, text=DEAL_ATOM)
 
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             out = await deal_sources.fetch_slickdeals(client, [T1, T2], pace=0)
         assert [x.source for x in out] == ["Slickdeals"]
 
@@ -53,14 +53,14 @@ class TestSlickdeals:
         def handler(request):
             raise httpx.ConnectError("down")
 
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             with pytest.raises(RuntimeError, match="all 2 Slickdeals queries"):
                 await deal_sources.fetch_slickdeals(client, [T1, T2], pace=0)
 
     @pytest.mark.asyncio
     async def test_no_targets_is_not_a_failure(self):
         """GIVEN no targets WHEN fetched THEN empty result, no error."""
-        async with _client(lambda r: httpx.Response(500)) as client:
+        async with mock_client(lambda r: httpx.Response(500)) as client:
             assert await deal_sources.fetch_slickdeals(client, [], pace=0) == []
 
     @pytest.mark.asyncio
@@ -71,7 +71,7 @@ class TestSlickdeals:
         async def sleep(s):
             slept.append(s)
 
-        async with _client(lambda r: httpx.Response(200, text=ATOM)) as client:
+        async with mock_client(lambda r: httpx.Response(200, text=DEAL_ATOM)) as client:
             await deal_sources.fetch_slickdeals(
                 client, [T1, T2, T1], pace=1.5, _sleep=sleep
             )
@@ -82,7 +82,7 @@ class TestServeTheHome:
     @pytest.mark.asyncio
     async def test_parses_the_great_deals_feed(self):
         """GIVEN a feed WHEN fetched THEN listings carry the STH source."""
-        async with _client(lambda r: httpx.Response(200, text=ATOM)) as client:
+        async with mock_client(lambda r: httpx.Response(200, text=DEAL_ATOM)) as client:
             [listing] = await deal_sources.fetch_servethehome(client, [T1], pace=0)
         assert listing.source == "ServeTheHome"
         assert listing.price == 680.0
@@ -90,7 +90,7 @@ class TestServeTheHome:
     @pytest.mark.asyncio
     async def test_http_error_propagates(self):
         """GIVEN STH is down WHEN fetched THEN the error reaches gather."""
-        async with _client(lambda r: httpx.Response(502)) as client:
+        async with mock_client(lambda r: httpx.Response(502)) as client:
             with pytest.raises(httpx.HTTPStatusError):
                 await deal_sources.fetch_servethehome(client, [T1])
 
@@ -152,7 +152,7 @@ class TestRedditOAuth:
             monkeypatch,
             {"homelabsales": [_Post("p1", "[FS] RTX 3090", "asking $650")]},
         )
-        async with _client(lambda r: httpx.Response(500)) as client:
+        async with mock_client(lambda r: httpx.Response(500)) as client:
             listings, status = await deal_sources.fetch_reddit(
                 client, ["homelabsales"], pace=0
             )
@@ -174,7 +174,7 @@ class TestRedditOAuth:
                 "homelabsales": [_Post("p1", "[FS] R740 $400")],
             },
         )
-        async with _client(lambda r: httpx.Response(500)) as client:
+        async with mock_client(lambda r: httpx.Response(500)) as client:
             listings, status = await deal_sources.fetch_reddit(
                 client, ["badsub", "homelabsales"], pace=0
             )
@@ -195,7 +195,7 @@ class TestEbayCredentials:
             calls.append(request)
             return httpx.Response(200)
 
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             with pytest.raises(deal_sources.NotConfigured):
                 await deal_sources.fetch_ebay(client, [T1], pace=0)
         assert calls == []
@@ -204,16 +204,16 @@ class TestEbayCredentials:
     @pytest.mark.asyncio
     async def test_rejected_token_is_not_configured(self, monkeypatch, code):
         """GIVEN eBay rejects the keyset THEN NotConfigured names the code."""
-        _ebay_env(monkeypatch)
-        async with _client(lambda r: httpx.Response(code)) as client:
+        ebay_env(monkeypatch)
+        async with mock_client(lambda r: httpx.Response(code)) as client:
             with pytest.raises(deal_sources.NotConfigured, match=str(code)):
                 await deal_sources.fetch_ebay(client, [T1], pace=0)
 
     @pytest.mark.asyncio
     async def test_token_server_error_is_a_plain_failure(self, monkeypatch):
         """GIVEN the token endpoint 500s THEN it is an outage, not bad keys."""
-        _ebay_env(monkeypatch)
-        async with _client(lambda r: httpx.Response(500)) as client:
+        ebay_env(monkeypatch)
+        async with mock_client(lambda r: httpx.Response(500)) as client:
             with pytest.raises(httpx.HTTPStatusError):
                 await deal_sources.fetch_ebay(client, [T1], pace=0)
 
@@ -223,7 +223,7 @@ class TestEbaySearch:
     @pytest.mark.asyncio
     async def test_search_auth_rejection_aborts_the_source(self, monkeypatch, code):
         """GIVEN search returns 401/403 THEN the whole source aborts."""
-        _ebay_env(monkeypatch)
+        ebay_env(monkeypatch)
 
         def handler(request):
             if _is_token(request):
@@ -231,7 +231,7 @@ class TestEbaySearch:
             return httpx.Response(code)
 
         failed: list[str] = []
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             with pytest.raises(deal_sources.NotConfigured):
                 await deal_sources.fetch_ebay(client, [T1, T2], pace=0, failed=failed)
         assert failed == []  # an auth failure is not a per-target failure
@@ -239,7 +239,7 @@ class TestEbaySearch:
     @pytest.mark.asyncio
     async def test_non_200_target_is_recorded_and_skipped(self, monkeypatch):
         """GIVEN one target 500s THEN it is listed in failed, the other kept."""
-        _ebay_env(monkeypatch)
+        ebay_env(monkeypatch)
 
         def handler(request):
             if _is_token(request):
@@ -249,14 +249,14 @@ class TestEbaySearch:
             return httpx.Response(200, json={"itemSummaries": [_item()]})
 
         failed: list[str] = []
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             out = await deal_sources.fetch_ebay(client, [T1, T2], pace=0, failed=failed)
         assert len(out) == 1 and failed == ["rtx 3090"]
 
     @pytest.mark.asyncio
     async def test_malformed_and_variation_items_are_dropped(self, monkeypatch):
         """GIVEN odd items WHEN parsed THEN only the sane one survives."""
-        _ebay_env(monkeypatch)
+        ebay_env(monkeypatch)
         items = [
             _item("bad-ship", shippingOptions=[None]),  # raises inside parsing
             _item("group", itemGroupType="SELLER_DEFINED_VARIATIONS"),
@@ -269,14 +269,14 @@ class TestEbaySearch:
                 return httpx.Response(200, json={"access_token": "t"})
             return httpx.Response(200, json={"itemSummaries": items})
 
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             out = await deal_sources.fetch_ebay(client, [T1], pace=0)
         assert [x.listing_id for x in out] == ["good"]
 
     @pytest.mark.asyncio
     async def test_marketplace_and_category_reach_the_request(self, monkeypatch):
         """GIVEN profile config WHEN searching THEN headers and params carry it."""
-        _ebay_env(monkeypatch)
+        ebay_env(monkeypatch)
         seen: list[httpx.Request] = []
         target = WatchTarget(
             name="A",
@@ -292,7 +292,7 @@ class TestEbaySearch:
             seen.append(request)
             return httpx.Response(200, json={"itemSummaries": []})
 
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             await deal_sources.fetch_ebay(
                 client,
                 [target],

@@ -90,8 +90,12 @@ function main(templatePath, targetPath, env) {
     );
   }
   const tmp = `${targetPath}.tmp`;
+  // Root writes into a directory the agents' user owns, so never write through
+  // a link left at this name: drop it, then insist on creating the file.
+  fs.rmSync(tmp, { force: true });
   fs.writeFileSync(tmp, JSON.stringify(merged, null, 2) + "\n", {
     mode: 0o600,
+    flag: "wx",
   });
   fs.renameSync(tmp, targetPath);
 }

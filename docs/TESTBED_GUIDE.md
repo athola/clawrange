@@ -107,7 +107,8 @@ routing, marketing scanners, and Telegram formatting.
 | DeerFlow using ByteDance endpoints | Research calls go to Doubao/Volcengine | Check `deer-flow/config.yaml`. All models must have `base_url: https://openrouter.ai/api/v1` |
 | Ollama out of memory | `out of memory` or killed process | Use a smaller model: `ollama run llama3.2:1b`. Or close other apps to free RAM. |
 | Schedules not firing | `/sched` shows next_fire_time but no tasks created | Workflows must run with a single uvicorn worker. Check container memory and `make logs-workflows`. |
-| Reddit/GitHub scans fail | `/scan/reddit` or `/scan/github` returns 502 | The upstream call failed and `detail` says why. Confirm credentials in `.env` (REDDIT_*, GITHUB_PAT). Without Reddit creds the scan uses the public JSON and feed fallback, which Reddit often refuses; no GitHub PAT means lower rate limits, not an error. An empty 200 means the search ran and found nothing. |
+| Reddit/GitHub scans fail | `/scan/reddit` or `/scan/github` returns 502 | The upstream call failed and `detail` says why. Confirm credentials in `.env` (REDDIT_*, GITHUB_PAT). No GitHub PAT means lower rate limits, not an error. An empty 200 means the search ran and found nothing. |
+| `/scan/reddit` returns 503 | `detail` says the Reddit source is retired | Expected without all four `REDDIT_*` credentials: no request is made. `REDDIT_PUBLIC_FALLBACK=1` turns the keyless path back on, which Reddit often refuses. |
 | Every workflows call returns 401 | `{"detail": "Unauthorized"}` | Set `PROXY_AUTH_TOKEN` in `.env`, recreate the stack, and send `Authorization: Bearer $PROXY_AUTH_TOKEN`. |
 
 ## Cost Estimation

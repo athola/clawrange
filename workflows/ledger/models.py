@@ -142,13 +142,30 @@ def chain_hash(row: Mapping[str, Any], *, prev_hash: str) -> str:
 
 
 def aggregate(entries: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Per-book totals with reversals subtracted. Hours are decimal text."""
+    """Totals with reversals subtracted, never adding two currencies.
+
+    Keyed by book, or by ``"<book> <currency>"`` for a book whose entries
+    use more than one. Hours are decimal text.
+    """
+    rows = list(entries)
+    used: dict[str, set[str]] = {}
+    for e in rows:
+        used.setdefault(e["book"], set()).add(e["currency"])
     out: dict[str, dict[str, Any]] = {}
     hours: dict[str, Decimal] = {}
-    for e in entries:
+    for e in rows:
+        name, currency = e["book"], e["currency"]
+        if len(used[name]) > 1:
+            name = f"{name} {currency}"
         book = out.setdefault(
-            e["book"],
-            {"income_minor": 0, "expense_minor": 0, "net_minor": 0, "entries": 0},
+            name,
+            {
+                "currency": currency,
+                "income_minor": 0,
+                "expense_minor": 0,
+                "net_minor": 0,
+                "entries": 0,
+            },
         )
         sign = -1 if e.get("reverses_id") is not None else 1
         book["entries"] += 1
@@ -157,9 +174,7 @@ def aggregate(entries: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]
         elif e["kind"] == "expense":
             book["expense_minor"] += sign * int(e["amount_minor"])
         elif e["kind"] == "hours" and e.get("qty"):
-            hours[e["book"]] = hours.get(e["book"], Decimal(0)) + sign * Decimal(
-                e["qty"]
-            )
+            hours[name] = hours.get(name, Decimal(0)) + sign * Decimal(e["qty"])
     for name, book in out.items():
         book["net_minor"] = book["income_minor"] - book["expense_minor"]
         book["hours"] = _qty_text(hours.get(name, Decimal(0)))

@@ -12,6 +12,20 @@
 # bearer-protected API source it first (values are never echoed).
 LOAD_ENV = if [ -f .env ]; then set -a; . ./.env; set +a; fi
 
+# Free text goes to recipes as shell variables, never pasted into a command
+# line: "$(P)" would let the shell run $(...) or `...` found in a file name.
+# $(value) keeps make from expanding it, and unexport keeps make from
+# expanding the original on its way into the recipe's environment.
+unexport P TOPIC PROFILE
+export GRANT_PATH := $(value P)
+export TOPIC_ARG := $(value TOPIC)
+export PROFILE_ARG := $(value PROFILE)
+
+# PROFILE also lands in a sed script and in .env, so it must be a plain name.
+NEED_PROFILE = case "$$PROFILE_ARG" in \
+	''|*[!A-Za-z0-9._-]*) echo "usage: make $@ PROFILE=<name> (letters, digits, dot, dash, underscore)" >&2; exit 1 ;; \
+	esac
+
 # ─── Stack Lifecycle ──────────────────────────────────────────────
 
 .PHONY: start start-full stop stop-clean restart reset
@@ -96,7 +110,7 @@ test-ollama: ## Test local Ollama inference
 	@./scripts/tests/ollama.sh
 
 test-research: ## Smoke test the /research endpoint with a live topic
-	@./scripts/tests/research.sh "$(TOPIC)"
+	@./scripts/tests/research.sh "$$TOPIC_ARG"
 
 # Needs the live proxy and HA, so it stays out of `make test`. Touches only
 # sentinel items and removes them on exit. DRY=1 shows the plan, sends nothing.
@@ -143,33 +157,38 @@ tome-bridge-watch: ## Watch task queue for research:tome tasks
 	@$(TOME_BRIDGE_ENV); uv run python scripts/tome_bridge.py --watch --interval 60
 
 persona-export: ## Export approved persona learnings to learned.yaml (PROFILE=<name>)
-	@test -n "$(PROFILE)" || { echo "usage: make persona-export PROFILE=<name>"; exit 1; }
-	@$(LOAD_ENV); uv run python workflows/scripts/persona_export.py "$(PROFILE)"
+	@$(NEED_PROFILE)
+	@$(LOAD_ENV); uv run python workflows/scripts/persona_export.py "$$PROFILE_ARG"
 
 # NAME, FORCE and ALL count only when typed on the make command line. Make
 # also imports shell variables, WSL exports NAME=<hostname>, and a stray
 # FORCE or ALL would skip the secret check or revoke everything.
-cli = $(if $(filter command,$(origin $(1))),$($(1)))
+# They travel as shell variables too, like P above.
+cli = $(if $(filter command,$(origin $(1))),$(value $(1)))
+unexport NAME FORCE ALL
+export GRANT_NAME := $(call cli,NAME)
+export GRANT_FORCE := $(call cli,FORCE)
+export GRANT_ALL := $(call cli,ALL)
 
 grant: ## Let OpenClaw read one file, read-only (P=<path> [NAME=<name>] [FORCE=1])
-	@test -n "$(P)" || { echo "usage: make grant P=<path>"; exit 1; }
-	@NAME="$(call cli,NAME)" FORCE="$(call cli,FORCE)" ./scripts/grant.sh grant "$(P)"
+	@test -n "$$GRANT_PATH" || { echo "usage: make grant P=<path>"; exit 1; }
+	@NAME="$$GRANT_NAME" FORCE="$$GRANT_FORCE" ./scripts/grant.sh grant "$$GRANT_PATH"
 
 grants: ## List the files OpenClaw may read
 	@./scripts/grant.sh list
 
 revoke: ## Remove a granted file (NAME=<name>, or ALL=1)
-	@ALL="$(call cli,ALL)" ./scripts/grant.sh revoke "$(call cli,NAME)"
+	@ALL="$$GRANT_ALL" ./scripts/grant.sh revoke "$$GRANT_NAME"
 
 # PROFILE is passed as argv, never interpolated into the Python source.
 # Renders brain approvals plus learned.yaml (overlay only, with a warning,
 # when data/brain/brain.db is missing).
 persona: ## Render soul.md + identity.md from a profile, brain approvals and learned overlay (PROFILE=<name>)
-	@test -n "$(PROFILE)" || { echo "usage: make persona PROFILE=<name>"; exit 1; }
-	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$(PROFILE)"
+	@$(NEED_PROFILE)
+	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$$PROFILE_ARG"
 
 persona-demo: ## Offline walkthrough of the persona meta-learning loop (PROFILE=<name>)
-	@uv run python workflows/scripts/persona_demo.py "$${PROFILE:-chief-of-staff}"
+	@uv run python workflows/scripts/persona_demo.py "$${PROFILE_ARG:-chief-of-staff}"
 
 # Parallel by default (pytest-xdist): every test gets its own brain and app,
 # so workers share nothing. PYTEST_WORKERS=0 runs serially, e.g. to debug
@@ -210,13 +229,13 @@ validate: ## Validate config files and project structure
 .PHONY: profile persona grant grants revoke persona-demo seed-demo persona-export
 
 profile: ## Render a profile's persona files (as make persona) + set it in .env (PROFILE=<name>)
-	@test -n "$(PROFILE)" || { echo "usage: make profile PROFILE=<name>"; exit 1; }
-	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$(PROFILE)"
+	@$(NEED_PROFILE)
+	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$$PROFILE_ARG"
 	@if [ -f .env ]; then \
 		if grep -q '^CLAWRANGE_PROFILE=' .env; then \
-			sed -i.bak 's/^CLAWRANGE_PROFILE=.*/CLAWRANGE_PROFILE=$(PROFILE)/' .env && rm -f .env.bak; \
-		else echo "CLAWRANGE_PROFILE=$(PROFILE)" >> .env; fi; \
-		echo "set CLAWRANGE_PROFILE=$(PROFILE) in .env"; \
+			sed -i.bak "s/^CLAWRANGE_PROFILE=.*/CLAWRANGE_PROFILE=$$PROFILE_ARG/" .env && rm -f .env.bak; \
+		else echo "CLAWRANGE_PROFILE=$$PROFILE_ARG" >> .env; fi; \
+		echo "set CLAWRANGE_PROFILE=$$PROFILE_ARG in .env"; \
 	else echo "no .env yet — run 'make setup' first (CLAWRANGE_PROFILE not set)"; fi
 
 seed-demo: ## Load the lead-crm demo leads into the CRM (CRM_DB_PATH: command line, then .env, then data/crm/crm.db)
@@ -252,7 +271,7 @@ health: ## Quick health check (no test logic, just curl)
 
 # ─── Linting ─────────────────────────────────────────────────────
 
-.PHONY: lint format format-fix typecheck py-lint
+.PHONY: lint format format-fix typecheck py-lint compose-check
 
 # Python tooling (ruff + mypy + pytest) is managed by uv via pyproject.toml +
 # uv.lock. `uv run` resolves the synced .venv automatically, so no manual
@@ -287,6 +306,18 @@ format: ## Check formatting: YAML/JSON + ruff format (does not modify files)
 	done; exit $$rc
 	@uv run ruff format --check .
 
+# Placeholder values, never the real .env: this only checks that the files parse.
+# The base file alone, then each overlay on top of it as it is really used.
+COMPOSE_CHECK = PROXY_AUTH_TOKEN=x TAILSCALE_IP=100.64.0.1 \
+	CONNECTOR_PUBLIC_URL=https://example.invalid CONNECTOR_ALLOWED_GITHUB_LOGINS=x \
+	CONNECTOR_JWT_SIGNING_KEY=x GITHUB_OAUTH_CLIENT_ID=x GITHUB_OAUTH_CLIENT_SECRET=x \
+	docker compose --env-file .env.example -f docker-compose.yml
+
+compose-check: ## Validate every compose file (reads files only, starts nothing)
+	@$(COMPOSE_CHECK) config --quiet
+	@$(COMPOSE_CHECK) -f docker-compose.prod.yml config --quiet
+	@$(COMPOSE_CHECK) -f docker-compose.connector.yml config --quiet
+
 format-fix: ## Apply ruff formatting + safe auto-fixes
 	@uv run ruff format .
 	@uv run ruff check --fix .
@@ -304,12 +335,13 @@ setup: .env hooks ## One-time setup: .env + gateway token + git hooks
 
 # Single recipe line on purpose: an existing .env (even one older than
 # .env.example) is never overwritten, and setup continues on to `hooks`.
+# umask 077: the file holds every key, so only its owner may read it.
 .env: .env.example
 	@if [ -f .env ]; then \
 		echo "NOTE: .env already exists (older than .env.example?) — leaving it untouched."; \
 		echo "      Diff it against .env.example for new keys; remove it to regenerate."; \
 	else \
-		cp .env.example .env && \
+		umask 077 && cp .env.example .env && \
 		TOKEN=$$(openssl rand -base64 32 | tr -d '/+=' | head -c 40) && \
 		sed "s/^OPENCLAW_GATEWAY_TOKEN=.*/OPENCLAW_GATEWAY_TOKEN=$${TOKEN}/" .env > .env.tmp && \
 		mv .env.tmp .env && \
@@ -324,8 +356,8 @@ env-check: ## Validate .env has required values
 	else \
 		echo "OK: OPENROUTER_API_KEY is set"; \
 	fi
-	@if grep -q 'testbed-token-change-me' .env; then \
-		echo "WARN: OPENCLAW_GATEWAY_TOKEN still has default value — change it"; \
+	@if ! grep -q '^OPENCLAW_GATEWAY_TOKEN=.' .env || grep -q 'testbed-token-change-me' .env; then \
+		echo "WARN: OPENCLAW_GATEWAY_TOKEN is empty or still has the default value: set one (openssl rand -hex 32)"; \
 	else \
 		echo "OK: OPENCLAW_GATEWAY_TOKEN is set"; \
 	fi

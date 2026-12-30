@@ -84,7 +84,9 @@ def test_notify_long_records_the_whole_report_once(sent, log):
     assert log == [("other", report, True)]
 
 
-def test_notify_long_records_undelivered_when_a_chunk_failed(monkeypatch, log):
+def test_notify_long_records_the_parts_that_failed_on_their_own(monkeypatch, log):
+    """The owner has the other parts, so the catch-up must quote the missing
+    one, not the start of a report that arrived."""
     calls = {"n": 0}
 
     async def flaky(text):
@@ -97,7 +99,14 @@ def test_notify_long_records_undelivered_when_a_chunk_failed(monkeypatch, log):
         telegram.notify_long("abc", attempts=1, _sleep=AsyncMock())
     )
     assert (sent_n, total) == (2, 3)
-    assert log == [("other", "abc", False)]
+    assert log == [("other", "a\nc", True), ("other", "(part 2 of 3) b", False)]
+
+
+def test_notify_long_records_a_report_that_never_left_once(monkeypatch, log):
+    monkeypatch.setattr(telegram, "_send", AsyncMock(return_value=False))
+    monkeypatch.setattr(telegram, "split_text", lambda t: ["a", "b"])
+    asyncio.run(telegram.notify_long("ab", attempts=1, _sleep=AsyncMock()))
+    assert log == [("other", "ab", False)]
 
 
 def test_notify_long_inside_a_private_block_is_not_recorded(sent, log):

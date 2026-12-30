@@ -61,6 +61,7 @@ DEFAULT_TIMEOUT = int(os.environ.get("TOME_BRIDGE_TIMEOUT", "1800"))
 # pre-approves it, and dontAsk denies anything else instead of prompting.
 ALLOWED_TOOLS = ("WebSearch", "WebFetch", "Skill", "Agent")
 MAX_TOPIC_CHARS = 300
+MAX_RESULT_CHARS = 8000
 
 # Workflows API failures that must not escape a pass: HTTPError and URLError
 # (connection refused, DNS), TimeoutError/ConnectionResetError (OSError), and
@@ -177,7 +178,13 @@ def run_tome_research(claude_bin: str, topic: str, timeout: int) -> tuple[int, s
         return 124, f"tome bridge: claude timed out after {timeout}s"
     except FileNotFoundError:
         return 127, f"tome bridge: claude binary not found: {claude_bin}"
+    except OSError as exc:  # not executable, wrong architecture
+        return 126, f"tome bridge: could not run {claude_bin}: {exc}"
 
+    if result.returncode == 0 and not (result.stdout or "").strip():
+        # Exit 0 with nothing to show is not a finished piece of research.
+        detail = (result.stderr or "").strip()
+        return 1, f"tome bridge: claude gave no output\n{detail}".strip()
     out = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
     return result.returncode, out.strip()
 
@@ -215,7 +222,10 @@ def process_one_task(
 
     rc, output = run_tome_research(claude_bin, topic, timeout)
     status = "completed" if rc == 0 else "failed"
-    body = output[:8000] if output else f"tome /research returned exit code {rc}"
+    body = output or f"tome /research returned exit code {rc}"
+    if len(body) > MAX_RESULT_CHARS:
+        marker = f"\n\n[cut, {len(body)} characters in all]"
+        body = body[: MAX_RESULT_CHARS - len(marker)] + marker
 
     if complete_with_retry(base, task_id, body, status):
         logger.info("tome bridge: task %s -> %s", task_id, status)

@@ -1,6 +1,6 @@
 """The watcher: ``evaluate`` turns an observation into alerts. Pure.
 
-Rules (see docs/homelab-integration-plan.md, "Watch"): the first successful
+Rules (see docs/homelab-guide.md, "What It Does"): the first successful
 observation of a source only learns a baseline; a failed source never
 changes what was learned; alerts fire on transitions, once.
 """
@@ -13,6 +13,8 @@ import re
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import NamedTuple
+
+from errors import NO_ANSWER
 
 from .models import (
     SOURCES,
@@ -75,7 +77,6 @@ def _ports_text(ports: list[int] | tuple[int, ...] | set[int]) -> str:
 # Sources reached over this machine's own network. The census is served on an
 # internal Docker network, so being offline never explains its failure.
 NETWORK_SOURCES = frozenset({"ha", "kuma"})
-_NO_ANSWER = ("timed out", "connection failed", "request failed")
 
 
 def unanswered(obs: Observation) -> bool:
@@ -88,7 +89,7 @@ def _unanswered(obs: Observation, source: str) -> bool:
         source in NETWORK_SOURCES
         and source in obs.configured
         and getattr(obs, source) is None
-        and obs.errors.get(source, "").startswith(_NO_ANSWER)
+        and obs.errors.get(source, "").startswith(NO_ANSWER)
     )
 
 
@@ -148,7 +149,8 @@ def evaluate(
 
     With ``offline`` (this machine has no internet) a network source that
     did not answer is not counted as failing: nothing was learned about it.
-    Network sources that all go silent, or all return, share one alert.
+    Network sources that all go silent share one alert, and so do ones that
+    all return in the same pass; one that returns alone gets its own line.
     """
     new = copy.deepcopy(state)
     alerts: list[Alert] = []
@@ -300,7 +302,9 @@ def _ha(
     st.ha_alerted = [k for k in st.ha_alerted if k in bad]
     now_iso = obs.now.isoformat()
     for entity_id in bad:
-        st.ha_unavailable_since.setdefault(entity_id, now_iso)
+        # A stored time that does not parse starts over, or it never alerts.
+        if parse_time(st.ha_unavailable_since.get(entity_id)) is None:
+            st.ha_unavailable_since[entity_id] = now_iso
     if first:
         # Already down when the baseline was learned: known-down. It alerts
         # only after it recovers and fails again (recovery clears the mark).
@@ -400,7 +404,9 @@ def _census(st: WatchState, obs: Observation, cfg: WatchConfig, alerts: list[Ale
         new_devices.append(device)
     _new_devices(new_devices, cfg, alerts)
 
-    _ports(st, cen.mgmt_ports, alerts)
+    # Some entries unreadable: good enough to compare, never to learn from.
+    if st.baseline_ports is not None or "ports" not in cen.part_errors:
+        _ports(st, cen.mgmt_ports, alerts)
 
     if cen.router_version is not None:
         if st.router_version is not None and st.router_version != cen.router_version:

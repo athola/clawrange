@@ -90,6 +90,17 @@ def test_regrant_of_the_same_source_refreshes_the_copy(env):
         ".config/rclone/x",
         ".config/gcloud/x.json",
         ".SSH/config",
+        ".claude.json",
+        ".claude.json.backup",
+        ".codex/auth.json",
+        ".gemini/oauth.json",
+        "work/.envrc",
+        "infra/terraform.tfstate",
+        "infra/terraform.tfstate.backup",
+        "infra/prod.tfvars",
+        "src/app/auth.json",
+        ".s3cfg",
+        ".kubeconfig",
     ],
 )
 def test_secrets_are_refused_without_force(env, rel):
@@ -206,6 +217,18 @@ def test_name_clash_with_another_source_is_refused_unless_renamed(env):
     assert clash.returncode != 0 and "NAME=" in clash.stderr
     assert run(env, "grant", str(other), NAME="garden-2.md").returncode == 0
     assert (env["grants"] / "garden-2.md").read_text() == "other garden"
+
+
+@pytest.mark.parametrize("name", ["index.md", "Index.MD", "INDEX.md.tmp"])
+def test_the_index_cannot_be_granted_over(env, name):
+    """macOS file systems ignore case, so index.md there is INDEX.md."""
+    run(env, "grant", str(env["home"] / "notes" / "garden.md"))
+    src = env["home"] / "notes" / name
+    src.write_text("mine")
+    proc = run(env, "grant", str(src))
+    assert proc.returncode != 0 and "NAME=" in proc.stderr
+    assert granted(env) == ["INDEX.md", "garden.md"]
+    assert run(env, "grant", str(src), NAME="other.md").returncode == 0
 
 
 def test_revoke_removes_the_copy_and_its_index_line(env):

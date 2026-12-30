@@ -1,12 +1,34 @@
 """Small helpers shared by several test modules."""
 
 import asyncio
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
 import heartbeat
 import llm_proxy
+from ledger import store as ledger_store
+from tenant_profile import Profile
+
+
+def ticking(read: Callable[[], datetime]) -> Callable[[], datetime]:
+    """``read``, but each reading is later than the one before.
+
+    Real clocks repeat a microsecond and step backwards (WSL does), which
+    made tests that compare two writes fail at random."""
+    last: datetime | None = None
+
+    def now() -> datetime:
+        nonlocal last
+        value = read()
+        if last is not None and value <= last:
+            value = last + timedelta(microseconds=1)
+        last = value
+        return value
+
+    return now
 
 
 def patch_balance(value):
@@ -30,3 +52,129 @@ def beat(*, brain_db) -> None:
 
 def pending_descs(*, brain_db) -> list[str]:
     return [t["description"] for t in brain_db.list_tasks(status="pending")]
+
+
+LEADS_CSV = (
+    "Full Name,Email Address,Lead Source,Created\n"
+    "Ada Lovelace,ada@x.com,portal,2026-01-01\n"
+    "Grace Hopper,grace@x.com,referral,2026-01-03\n"
+)
+
+
+def crm_profile() -> Profile:
+    raw = {
+        "profile": "t",
+        "connectors": [
+            {
+                "id": "portal-leads",
+                "source": {
+                    "kind": "http_csv",
+                    "url": "https://p/e",
+                    "auth": {"kind": "none"},
+                },
+                "transform": {
+                    "kind": "leads_clean",
+                    "mapping": {
+                        "Full Name": "name",
+                        "Email Address": "email",
+                        "Lead Source": "source",
+                        "Created": "created_at",
+                    },
+                    "required": ["email"],
+                    "dedup_key": "email",
+                },
+                "sink": {"kind": "crm", "object": "leads", "upsert_key": "email"},
+            }
+        ],
+        "crm": {
+            "adapter": "sqlite",
+            "query_templates": [
+                {
+                    "name": "new_leads_count",
+                    "description": "recent count",
+                    "params": {"window": {"type": "duration", "default": "7d"}},
+                    "sql": "SELECT COUNT(*) AS n FROM leads WHERE created_at >= :since",
+                },
+                {
+                    "name": "leads_by_status",
+                    "description": "by status",
+                    "params": {},
+                    "sql": "SELECT status, COUNT(*) AS n FROM leads "
+                    "GROUP BY status ORDER BY n DESC",
+                },
+            ],
+        },
+    }
+    return Profile(name="t", raw=raw)
+
+
+DEAL_ATOM = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry>
+  <id>t3_abc123</id>
+  <title>[FS][US-TX] RTX 3090 Founders Edition</title>
+  <link href="https://www.reddit.com/r/homelabsales/comments/abc123/fs/"/>
+  <content type="html">&lt;p&gt;Price: $680 shipped&lt;/p&gt;</content>
+</entry>
+</feed>"""
+
+
+def mock_client(handler) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def ebay_env(monkeypatch):
+    monkeypatch.setenv("EBAY_CLIENT_ID", "id")
+    monkeypatch.setenv("EBAY_CLIENT_SECRET", "secret")
+
+
+LEDGER_BLOCK = {"books": ["business"], "currency": "USD", "max_amount": 100000}
+
+
+def log_ledger_entry(brain_db, **over):
+    fields = {
+        "effective_date": "2026-11-20",
+        "book": "business",
+        "kind": "income",
+        "amount_minor": 45000,
+        "counterparty": "secretclient",
+        "note": "private note",
+    }
+    fields.update(over)
+    ledger_store.insert(brain_db, **fields)
+
+
+CRYPTO_SLEEVE = {
+    "name": "crypto-trend",
+    "rule": "sma_trend",
+    "source": "kraken",
+    "bar": "weekly",
+    "signal_asset": "BTC",
+    "sma_bars": 20,
+    "risk_on": {"BTC": "2/3", "ETH": "1/3"},
+    "risk_off": {"USDC": "1"},
+    "benchmark": {"BTC": "2/3", "ETH": "1/3"},
+}
+
+
+ETF_SLEEVE = {
+    "name": "etf-dual-momentum",
+    "rule": "dual_momentum",
+    "source": "tiingo",
+    "bar": "weekly",
+    "trigger": "first_weekly_bar_of_month",
+    "lookback_months": 12,
+    "risky": "SPY",
+    "safe": "AGG",
+    "cash": "BIL",
+    "benchmark": {"SPY": "1"},
+}
+
+
+PAPER_BLOCK = {
+    "start_cash": 50,
+    "fee_bps": 10,
+    "slippage_bps": 5,
+    "stable_assets": ["USDC"],
+    "sleeves": [CRYPTO_SLEEVE, ETF_SLEEVE],
+}

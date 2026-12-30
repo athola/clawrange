@@ -48,10 +48,12 @@ RED_FLAG_PHRASES = (
     "empty box",
     "no returns",
     "locked",
+    "has issues",
 )
 # Category-specific red flags (e.g. barebone servers) are profile data:
-# `red_flags: {<flag label>: [phrases]}`, matched case-insensitively at a
-# word start, so "0 bay" does not fire on "10 bay".
+# `red_flags: {<flag label>: [phrases]}`. Both kinds match case-insensitively
+# at a word start, so "0 bay" does not fire on "10 bay", nor "locked" on
+# "unlocked".
 
 # "<accessory> for <target>": the target's name appears only after "for"
 # (cases, adapters, SSD kits, coolers). "R740 for AI" keeps its match
@@ -216,9 +218,45 @@ def _offered_text(title: str) -> str | None:
     return m.group(1) if m else title
 
 
+_RUN_RE = re.compile(r"[a-z]+|[0-9]+")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+# Exclusions this short are model numbers and initials ("m1", "ada") that
+# turn up inside ordinary words. Longer ones also catch "brackets".
+SHORT_EXCLUDE = 3
+
+
+def _has_word(text: str, word: str) -> bool:
+    """Whether squashed `word` is made of whole runs of letters or digits.
+
+    Runs may be joined ("ms-01" and "MS01", "3090Ti") but never cut, so
+    "ada" is not in "adapter" or "Canada", nor "m1" in "RAM 1TB".
+    """
+    runs = _RUN_RE.findall(text.lower())
+    for i in range(len(runs)):
+        joined = ""
+        for run in runs[i:]:
+            joined += run
+            if joined == word:
+                return True
+            if len(joined) >= len(word):
+                break
+    return False
+
+
 def _has_words(text: str, words: list[str]) -> bool:
-    squashed = _squash(text)
-    return bool(words) and all(w in squashed for w in words)
+    if not words:
+        return False
+    # Query words run together ("RTXA6000" for "rtx a6000") count too.
+    glued = re.compile(f"(?:{'|'.join(map(re.escape, words))})+")
+    tokens = [t for t in _TOKEN_RE.findall(text.lower()) if glued.fullmatch(t)]
+    return all(_has_word(text, w) or any(w in t for t in tokens) for w in words)
+
+
+def _excluded(text: str, phrase: str) -> bool:
+    phrase = _squash(phrase)
+    if len(phrase) <= SHORT_EXCLUDE:
+        return _has_word(text, phrase)
+    return phrase in _squash(text)
 
 
 def _vram_contradicts(text: str, target: WatchTarget) -> bool:
@@ -236,7 +274,8 @@ def _vram_contradicts(text: str, target: WatchTarget) -> bool:
 def match_target(listing: Listing, targets: list[WatchTarget]) -> WatchTarget | None:
     """First target whose query words all appear in the offered title.
 
-    Matching ignores case and punctuation ("MS01" matches "ms-01");
+    Matching ignores case and punctuation ("MS01" matches "ms-01") and
+    never finds a word inside another ("ada" in "adapter");
     any exclusion phrase vetoes the target, as does an accessory title
     ("Case for RTX 3090") or a GPU title whose stated memory is smaller
     than the target's.
@@ -244,13 +283,12 @@ def match_target(listing: Listing, targets: list[WatchTarget]) -> WatchTarget | 
     offered = _offered_text(listing.title)
     if offered is None:
         return None
-    title = _squash(offered)
     before_for = _FOR_RE.split(offered, maxsplit=1)[0]
     for t in targets:
         words = [_squash(w) for w in t.query.split() if _squash(w)]
         if not _has_words(offered, words):
             continue
-        if any(_squash(x) and _squash(x) in title for x in t.exclude):
+        if any(_excluded(offered, x) for x in t.exclude):
             continue
         if before_for != offered and not _has_words(before_for, words):
             continue
@@ -262,9 +300,13 @@ def match_target(listing: Listing, targets: list[WatchTarget]) -> WatchTarget | 
 
 def red_flags(listing: Listing, target: WatchTarget) -> list[str]:
     haystack = f"{listing.title} {listing.condition}".lower()
-    flags = [p for p in RED_FLAG_PHRASES if p in haystack]
+
+    def said(phrase: str) -> bool:
+        return bool(re.search(rf"(?<!\w){re.escape(phrase.lower())}", haystack))
+
+    flags = [p for p in RED_FLAG_PHRASES if said(p)]
     for label, phrases in target.red_flags.items():
-        if any(re.search(rf"(?<!\w){re.escape(p.lower())}", haystack) for p in phrases):
+        if any(said(p) for p in phrases):
             flags.append(label)
     total = listing.total
     if total is not None and total < target.too_good_floor:
@@ -563,6 +605,8 @@ def render_report(
         by_ref = {d.ref: d.listing.url for d in clean + flagged}
         body = re.sub(r"^\s*BUY READ:?\s*\n+", "", synthesis, flags=re.IGNORECASE)
         lines += ["*Buy read*", link_refs(one_verdict_per_deal(body), by_ref), ""]
+    elif clean or flagged:
+        lines += ["*Buy read* unavailable: the LLM gave no answer", ""]
 
     insane = [d for d in clean if d.tier == "insane"]
     great = [d for d in clean if d.tier == "great"]

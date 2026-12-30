@@ -16,8 +16,9 @@ Tailscale and Caddy gateway.
 - `openclaw/`: assistant config: `soul.md` (persona) and `soul-ops.md`
   (ops agent), both rendered and gitignored (`make persona PROFILE=<name>`;
   ops comes from `soul-ops.template.md` plus the profile's `assistant.ops`
-  block; the templates live in `workflows/persona_templates/`, the only
-  place the container can read them, with org and location in `.env`), `HEARTBEAT.md` (the ops
+  block, with org and location in `.env`; the templates live in
+  `workflows/persona_templates/`, the only place the container can read
+  them), `HEARTBEAT.md` (the ops
   agent's heartbeat checklist), `sync-heartbeat.sh` (on every container
   start, ensures the heartbeat automation job exists, creating it on a fresh
   state dir with the message the proxy intercepts, caps its tools to the
@@ -252,6 +253,7 @@ make arb-test         # all flasharb tests (fork tests skip without MAINNET_RPC_
 
 # Python quality — uv-managed (ruff + mypy + pytest via pyproject.toml/uv.lock)
 make lint             # ShellCheck + ruff + mypy (mirrors the pre-commit gate)
+make compose-check    # validate every compose file (pre-commit and CI run it)
 make format           # check YAML/JSON + ruff format (no writes)
 make format-fix       # apply ruff formatting + safe auto-fixes
 make typecheck        # uv run mypy workflows scripts tests
@@ -293,13 +295,15 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   (`status` is `completed`, `failed` or `blocked`), `DELETE /task/{id}`
 
 **Brain (persistent knowledge)**
-- `GET /brain/search`, `GET /brain/tags`, `GET/POST /brain/pages`
+- `GET /brain/search` (500 when the index is broken, never an empty
+  result), `GET /brain/tags`, `GET/POST /brain/pages`
 - `GET/DELETE /brain/pages/{slug}`; per page `GET/POST .../timeline`,
   `GET/POST .../links`, `DELETE .../links/{link_id}`, `GET/POST .../tags`,
   `DELETE .../tags/{tag_name}`, `GET .../versions`, `GET .../chunks`,
   `GET .../graph`. See `workflows/brain.py`. Slugs may contain `/`
   (`client/acme`); search `mode` is `hybrid` (default), `keyword` or
-  `vector`; graph `depth` defaults to 2, capped at 5. No embeddings route lives
+  `vector`; graph `depth` defaults to 2, capped at 5, and
+  at most 500 pages come back (`truncated` says when more were left out). No embeddings route lives
   here: the backfill job writes page vectors, and `POST /v1/embeddings`
   is the only embeddings endpoint.
 
@@ -307,9 +311,13 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `GET/POST/DELETE /projects` and `/projects/{slug}`
 - `GET/POST/PATCH/DELETE /sched` and `/sched/{id}`, `POST /sched/{id}/run`
   (returns `{status: ok|delivery_failed|error, schedule_id, last_status}`)
+- `/sched/{id}` accepts a schedule's id or its name (an id wins). A name
+  already in use, a repo already tracked or a resume that cannot register
+  its job is 409
 - `PATCH /sched/{id}` takes `cron`, `kwargs` (an object) and `paused`, alone
   or together: the edit is applied first, the pause or resume last. A bad
-  edit is 400 and changes nothing; an unknown id is 404
+  edit is 400 and changes nothing, an unknown field is 422, an unknown id is
+  404. A cron with both day-of-month and day-of-week needs both to match
 - `POST /scan/reddit`, `POST /scan/github`, `POST /scan/web`: a scan whose
   upstream failed returns 502 with the reason, never an empty 200; a
   retired Reddit returns 503 with the reason
@@ -324,7 +332,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   request names `subreddits`) and is left out only when
   `OPENROUTER_API_KEY` is unset. Dedup, ranking, triangulation, and confidence
   flags. Persists a session and returns `session_id`. Partial channel
-  failures land in `errors`; when every channel fails it returns 502.
+  failures land in `errors` (`partial: <source>: ...` when a channel lost one
+  of its sources); when every channel fails it returns 502.
 - `GET /research/sessions`: list recent sessions, newest first
 - `GET /research/sessions/{id}`: full session with all findings
 - `GET /healthz/research`: per-channel configured/source/reason
@@ -374,9 +383,11 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 **CRM (lead-crm profile, mounted only when the profile defines `crm`)**
 - `POST /crm/query` `{prompt}`: NL question → `{answer, template, params, rows}`
 - `POST /crm/query/run` `{template, params}`: run a query template directly
+  (both query routes are 501 on the REST adapter)
 - `GET  /crm/templates`: list available query templates
 - `GET  /crm/leads?status=&limit=`: list leads
-- `POST /crm/sync/{connector_id}`: run a connector now → counts
+- `POST /crm/sync/{connector_id}`: run a connector now → counts; 502 when rows
+  were fetched and none could be kept
 - `GET  /healthz/crm`: CRM adapter health (`status`, `adapter`, `leads`
   only; never the DB path or REST base URL), connectors and templates;
   503 when the adapter reports an error
@@ -389,7 +400,8 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
 - `POST /persona/proposals/{id}/approve`: approve → append and atomic re-render
 - `POST /persona/proposals/{id}/reject`: reject (idempotent)
 - `POST /persona/render`: re-render current profile to its targets
-- `POST /persona/reflect`: on-demand reflection (source=`reflect`)
+- `POST /persona/reflect`: on-demand reflection (source=`reflect`); 502 when
+  no LLM tier answered. The prompt never holds conversations
 - `GET  /persona/identity`, `GET /persona/soul`: current rendered text
 - `GET  /healthz/persona`: profile, pending count, target names and
   `writable` (per target group, whether a render could replace every
@@ -464,7 +476,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   pruned 30 days after their last attempt; homelab confirmation codes are
   never recorded. `caught_up_at` is set on a row that reached the owner
   through a catch-up summary or its sender's later message (TR-033); it
-  counts as delivered.
+  counts as delivered. A report of which only some parts arrived is two
+  rows: the parts that arrived, and the missing ones marked
+  `(part N of M)`.
 
 **Canary**
 - `POST /webhook/test`: echo payload back

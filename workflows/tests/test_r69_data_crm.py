@@ -1,0 +1,194 @@
+"""Connector and CRM fixes from the PR #69 review."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import UTC, datetime
+
+import httpx
+import pytest
+
+from connectors import run_connector
+from connectors.sources import http_csv
+from connectors.transforms import leads_clean
+from crm import query
+from crm.sqlite_adapter import SQLiteCRM
+
+MAPPING = {
+    "Email": "email",
+    "Name": "name",
+    "Phone": "phone",
+    "Status": "status",
+    "Created": "created_at",
+}
+SPEC = {
+    "id": "portal",
+    "source": {"kind": "http_csv", "url": "https://p.test/x"},
+    "transform": {
+        "kind": "leads_clean",
+        "mapping": MAPPING,
+        "required": ["email"],
+        "dedup_key": "email",
+    },
+    "sink": {"kind": "crm"},
+}
+
+
+@pytest.fixture
+def crm(tmp_path):
+    adapter = SQLiteCRM(str(tmp_path / "crm.db"))
+    adapter.init()
+    return adapter
+
+
+def _csv_client(body: str) -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, content=body.encode(), headers={"content-type": "text/csv"}
+            )
+        )
+    )
+
+
+def _sync(crm, body: str) -> dict:
+    return run_connector(SPEC, crm, http_client=_csv_client(body))
+
+
+# ─── byte-order mark, and a sync that keeps nothing ─────────────────
+
+
+def test_byte_order_mark_does_not_hide_the_first_column(crm):
+    counts = _sync(crm, "\ufeffEmail,Name\na@x.test,A\nb@x.test,B\n")
+    assert counts == {"fetched": 2, "kept": 2, "written": 2}
+
+
+def test_html_after_a_byte_order_mark_is_still_not_csv():
+    client = _csv_client("\ufeff<html><body>Login</body></html>")
+    with pytest.raises(ValueError, match="CSV"):
+        http_csv({"url": "https://p.test/x"}, client=client)
+
+
+def test_sync_that_keeps_no_fetched_row_is_an_error(crm):
+    with pytest.raises(ValueError, match="kept none of 2"):
+        _sync(crm, "E-mail,Name\na@x.test,A\nb@x.test,B\n")
+    assert _sync(crm, "Email,Name\n") == {"fetched": 0, "kept": 0, "written": 0}
+
+
+# ─── blank cells ────────────────────────────────────────────────────
+
+
+def test_blank_cells_do_not_erase_stored_details(crm):
+    _sync(crm, "Email,Name,Phone,Status\na@x.test,A,555,qualified\n")
+    _sync(crm, "Email,Name,Phone,Status\na@x.test,A2,, \n")
+    (lead,) = crm.list("leads")
+    assert (lead["name"], lead["phone"], lead["status"]) == ("A2", "555", "qualified")
+
+
+def test_short_row_does_not_cancel_the_batch(crm):
+    counts = _sync(crm, "Email,Name,Phone,Status\ngood@x.test,G,1,new\na@x.test,A\n")
+    assert counts["written"] == 2
+    assert {r["status"] for r in crm.list("leads")} == {"new"}
+
+
+def test_upsert_itself_ignores_blank_values(crm):
+    """The passthrough transform hands rows over as they are."""
+    crm.upsert("leads", [{"email": "a@x.test", "phone": "555"}], "email")
+    blank = {"email": "a@x.test", "phone": "", "status": None, "created_at": None}
+    crm.upsert("leads", [blank], "email")
+    (lead,) = crm.list("leads")
+    assert (lead["phone"], lead["status"]) == ("555", "new")
+
+
+# ─── created_at ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "iso"),
+    [
+        ("05/02/2026", "2026-05-02T00:00:00+00:00"),
+        ("5/2/2026 9:14 PM", "2026-05-02T21:14:00+00:00"),
+        ("05/02/2026 21:14:30", "2026-05-02T21:14:30+00:00"),
+        ("2026-05-02", "2026-05-02T00:00:00+00:00"),
+        ("2026-05-02 09:14:00", "2026-05-02T09:14:00+00:00"),
+        ("2026-05-02T09:14:00Z", "2026-05-02T09:14:00+00:00"),
+        ("2026-05-02T09:14:00-05:00", "2026-05-02T14:14:00+00:00"),
+    ],
+)
+def test_created_at_is_stored_as_iso(raw, iso):
+    (rec,) = leads_clean([{"email": "a@x.test", "created_at": raw}], {})
+    assert rec["created_at"] == iso
+
+
+def test_unreadable_created_at_rejects_the_row_and_is_logged(caplog):
+    rows = [
+        {"email": "a@x.test", "created_at": "25/12/2026"},
+        {"email": "b@x.test", "created_at": "soon"},
+        {"email": "c@x.test", "created_at": "05/02/2026"},
+    ]
+    assert [r["email"] for r in leads_clean(rows, {})] == ["c@x.test"]
+    assert "2 rows" in caplog.text and "a@x.test" not in caplog.text
+
+
+def test_us_dates_show_up_in_date_range_reports(crm):
+    today = datetime.now(UTC).strftime("%m/%d/%Y")
+    _sync(crm, f"Email,Created\na@x.test,{today}\n")
+    template = {
+        "params": {"window": {"type": "duration", "default": "7d"}},
+        "sql": "SELECT COUNT(*) AS n FROM leads WHERE created_at >= :since",
+    }
+    assert query.run_query(crm, template, {}) == [{"n": 1}]
+
+
+# ─── one lead per address, whatever the case ────────────────────────
+
+
+def test_same_address_in_another_case_updates_the_lead(crm):
+    _sync(crm, "Email,Name\nAnn@X.test,Ann\n")
+    _sync(crm, "Email,Name\nann@x.test,Ann B\n")
+    (lead,) = crm.list("leads")
+    assert (lead["email"], lead["name"]) == ("Ann@X.test", "Ann B")
+
+
+def test_stored_duplicates_are_left_alone_and_the_exact_one_is_updated(crm):
+    conn = crm._rw()
+    for email in ("Ann@X.test", "ann@x.test"):
+        conn.execute(
+            "INSERT INTO leads (name, email, created_at, updated_at)"
+            " VALUES ('old', ?, '2026-01-01', '2026-01-01')",
+            (email,),
+        )
+    conn.commit()
+    crm.upsert("leads", [{"email": "ann@x.test", "name": "new"}], "email")
+    assert {r["email"]: r["name"] for r in crm.list("leads")} == {
+        "Ann@X.test": "old",
+        "ann@x.test": "new",
+    }
+    crm.upsert("leads", [{"email": "ANN@x.test", "name": "third"}], "email")
+    assert len(crm.list("leads")) == 2
+
+
+# ─── read-only templates ────────────────────────────────────────────
+
+
+def test_template_connection_itself_refuses_writes(crm):
+    """mode=ro holds without the text guard and the authorizer in front."""
+    conn = crm._ro()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM leads")
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("sql", ["SELECT nope FROM leads", "SELECT 1 AS n"])
+def test_template_connection_is_always_closed(crm, monkeypatch, sql):
+    opened = []
+    real = crm._ro
+    monkeypatch.setattr(crm, "_ro", lambda: opened.append(real()) or opened[-1])
+    try:
+        crm.run_template({"sql": sql}, {})
+    except ValueError:
+        pass
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")

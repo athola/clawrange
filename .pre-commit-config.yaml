@@ -89,12 +89,15 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
-  # Docker compose validation
-  - repo: https://github.com/IamTheFij/docker-pre-commit
-    rev: v3.0.1
+  # Docker compose validation: the base file and each overlay (needs docker).
+  - repo: local
     hooks:
-      - id: docker-compose-check
-        files: ^docker-compose\.yml$
+      - id: compose-check
+        name: compose files parse and combine
+        entry: make compose-check
+        language: system
+        files: ^docker-compose.*\.yml$
+        pass_filenames: false
 
   # Local guards — block operator identity/secrets the scanners miss.
   # gitleaks catches the Telegram *bot token* (it has a distinctive shape) but
@@ -105,9 +108,11 @@ repos:
         name: forbid hardcoded Telegram chat ID (use ${TELEGRAM_CHAT_ID})
         language: pygrep
         entry: '"(to|allowFrom)"\s*:\s*\[?\s*"[0-9]{6,}"'
+        # A formatted allowFrom list puts the ID on its own line.
+        args: [--multiline]
         files: ^openclaw/config/.*\.json$
       - id: forbid-operator-private
         name: operator-private files must stay local (not committed)
         language: fail
         entry: "Operator-private file staged — keep it local-only, do not commit."
-        files: ^(openclaw/soul(-ops)?\.md$|config/profiles/local-|config/homelab/(?!README\.md$)|\.env\.(?!example$))
+        files: ^(openclaw/(soul(-ops)?|identity)\.md$|config/profiles/local-|config/homelab/(?!README\.md$)|(.*/)?\.env(\.(?!example$)|$))

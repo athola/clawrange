@@ -90,7 +90,12 @@ is not built.
     own passes crash (`watchdog-error`).
   - A maintenance job that crashes, this one included, makes `/healthz`
     `degraded` until it next succeeds, and adds one digest line a day.
-  - The summary is recorded under the source `catch-up`.
+  - The summary is recorded under the source `catch-up`. It never exceeds
+    one Telegram message, points to the alert log for the full text, and
+    counts messages older than 7 days without listing them.
+  - A report of which only some parts arrived is logged as two rows: what
+    arrived, and the missing parts marked `(part N of M)`. Only the
+    missing parts are summed up.
   - Home Assistant and Kuma both going silent while the internet works is
     one alert, not two, once both have missed `source_down_after` checks.
     From inside a container, another network and a dead
@@ -101,8 +106,11 @@ is not built.
     connection returns, one line gives the stretch, if it lasted
     `source_down_after` checks. Quiet mode holds those lines, one per
     stretch, until it ends. A source still down then alerts after the
-    usual count. An answer (HTTP error, TLS failure) is never excused, nor
-    is the census, which is on an internal Docker network.
+    usual count. No answer means a timeout, no connection, or one
+    that broke before a full reply (`errors.NO_ANSWER`). An HTTP error, a
+    TLS failure, a reply that cannot be decoded or a redirect loop is an
+    answer and is never excused, nor is the census, which is on an internal
+    Docker network.
 - **Options weighed**: resending each message in full (a burst of old
   reports; rejected), retrying inside `notify` (holds the caller, and lost
   on restart; rejected), inferring offline from Telegram failures (Telegram
@@ -591,6 +599,9 @@ is not built.
     only.
   - `/ledger` is checked before the registry, so a money line is never
     stored as a to-do item.
+- **Changed since**: the older `/task` had the gap the registry closed: a
+  write on the last line of other text ran. It is now refused with
+  `TASK_OWN_MESSAGE`. Reads still answer there.
 - **Negative consequences**: two systems until the old commands move.
   `LEGACY_WORDS` names the old ones so the registry can recognise them,
   and has to be kept up to date. The Telegram menu stays hand-written in
@@ -731,6 +742,13 @@ is not built.
   Signals use Tiingo's adjusted close, and the `-bh` suffix is reserved for
   benchmark tracks. A bad config, stale prices or a chain that no longer
   verifies stops the run and alerts once a day instead of writing.
+- **Late and missing data**: a week whose Friday price is missing for every
+  ticker waits until a later bar shows that the week is over, so a holiday
+  week is recorded after the next Monday's prices. A hash chain alone cannot
+  show that its newest rows were deleted, so the paper and ledger checks also
+  compare the last id with SQLite's own counter. Someone who can edit the
+  database file can reset that counter too: it catches a mistake, not a
+  determined editor.
 - **Evidence**: `workflows/paper/`, `paper_events` DDL and triggers in
   `workflows/brain_db.py`, `paper_sleeves_generator` and `_paper_lines`
   in `workflows/generators.py`; tests in

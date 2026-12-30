@@ -7,9 +7,7 @@ import pytest
 import generators
 from paper import service
 from tenant_profile import Profile
-from tests.helpers import pending_descs
-from tests.test_income_review import LEDGER, _log
-from tests.test_paper_models import BLOCK
+from tests.helpers import LEDGER_BLOCK, PAPER_BLOCK, log_ledger_entry, pending_descs
 
 
 @pytest.fixture()
@@ -30,7 +28,9 @@ def paper_env(monkeypatch, brain_db):
     monkeypatch.setattr(service, "run_sleeves", fake_run)
     monkeypatch.setattr(
         "tenant_profile.load_profile",
-        lambda *a, **k: Profile(name="t", raw={"paper": BLOCK, "ledger": LEDGER}),
+        lambda *a, **k: Profile(
+            name="t", raw={"paper": PAPER_BLOCK, "ledger": LEDGER_BLOCK}
+        ),
     )
     monkeypatch.setenv("TIINGO_API_KEY", "k")
     brain_db.upsert_schedule("paper_sleeves", "Paper", "paper_sleeves", "30 6 * * *")
@@ -87,7 +87,7 @@ async def test_queued_review_carries_paper_lines(paper_env, brain_db, monkeypatc
     monkeypatch.setattr(
         service, "summary_lines", lambda db, cfg: ["crypto-trend active since x: ok"]
     )
-    _log(brain_db)
+    log_ledger_entry(brain_db)
     await generators.income_review_generator(brain_db)
     [desc] = pending_descs(brain_db=brain_db)
     assert "Paper (simulated, never traded): crypto-trend active since x: ok." in desc
@@ -109,7 +109,7 @@ async def test_broken_config_is_an_error_not_a_skip(
     def load(*a, **k):
         if how == "unloadable profile":
             raise ValueError("bad yaml")
-        return Profile(name="t", raw={"paper": {**BLOCK, "fee_bps": -1}})
+        return Profile(name="t", raw={"paper": {**PAPER_BLOCK, "fee_bps": -1}})
 
     monkeypatch.setattr("tenant_profile.load_profile", load)
     await generators.paper_sleeves_generator(brain_db)

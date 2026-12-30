@@ -17,7 +17,7 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 |------|-------|------|
 | `brain_search` | `GET /brain/search` | read |
 | `brain_get_page`, `brain_list_pages` | `GET /brain/pages[/{slug}]` | read |
-| `brain_save_page` | `POST /brain/pages` (versions kept) | write |
+| `brain_save_page` | `POST /brain/pages` (replaces the page, so the full body is required; versions kept) | write |
 | `brain_add_timeline` | `POST /brain/pages/{slug}/timeline` | write |
 | `task_list`, `task_get` | `GET /task[/{id}]` | read |
 | `task_create` | `POST /task` (source `user`) | write |
@@ -79,10 +79,15 @@ go out. Neither changes Home Assistant or Uptime Kuma: Kuma's own
 maintenance mode needs its admin login over Socket.IO, which ClawRange
 does not hold.
 
-After an upgrade, update workflows before the connector, or
-`/commands/run` answers 404. Then remove and re-add the connector in
-Claude (a plain reconnect kept the old tool list, TR-030) and check that
-`command_help` is listed.
+To pick up new or changed tools:
+
+1. Update workflows first (rebuild it if it runs the prod image), or
+   `/commands/run` answers 404.
+2. Run `make connector-start`.
+3. Remove and re-add the connector in Claude. A plain reconnect kept the
+   old tool list (TR-030), and Anthropic does not document when a client
+   refreshes it.
+4. Check that the new tool is listed, or `command_help` after an upgrade.
 
 `homelab_status` and `crm_query` are offered only when the active profile
 turns them on. At startup the connector asks workflows for `/healthz/homelab`
@@ -145,6 +150,13 @@ used. Signing in works like this:
    checked again on every request, so removing a login and restarting ends
    its sessions. An empty list refuses to start.
 
+A GitHub login can be renamed and then taken by someone else; the numeric
+account id cannot. `CONNECTOR_ALLOWED_GITHUB_IDS` is an optional second
+check: when set, both the login and the id must be listed. Look yours up
+with `curl -s https://api.github.com/users/<login>` (`id`). Unset, only the
+login is checked. A wrong id locks you out until you correct `.env` and run
+`make connector-start`.
+
 The workflows token never leaves the Docker network.
 
 Anyone can reach the sign-in routes, so the connector bounds what they cost:
@@ -202,11 +214,8 @@ Every call also checks that its path survives unchanged.
   (TR-030). `alerts_recent` is how Duet sees what went to Telegram, when
   you ask or when it checks in. `stack_status` also carries the last
   day's alerts. On 2026-12-16 Duet did not see `alerts_recent` after a
-  reconnect, but its check-in called `stack_status`; Anthropic does not
-  document when a client refreshes its tool list. To ship a new tool, rebuild workflows if
-  it runs the prod image, then run `make connector-start`, then
-  reconnect the connector in Claude's settings if the tool does not
-  appear.
+  reconnect, but its check-in called `stack_status`. To ship a new tool,
+  follow the steps under [Control tools](#control-tools-tr-031).
 - `make connector-test` runs the offline tests, against the same locked
   versions the image installs. Pre-push runs them too.
 - Dependencies: edit the pins in `connector/requirements.in`, then run

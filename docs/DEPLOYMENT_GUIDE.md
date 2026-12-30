@@ -165,6 +165,10 @@ The script will:
 4. Configure UFW (SSH, HTTP, HTTPS, and Tailscale only)
 5. Create a Caddyfile with your node IP baked in
 
+Running it again leaves a Caddyfile you have already configured alone. A
+package default or an unfilled template is replaced, after a timestamped
+backup next to it (`/etc/caddy/Caddyfile.bak.*`).
+
 ### 2.4 Get a Tailscale auth key (for headless droplet)
 
 1. Go to https://login.tailscale.com/admin/settings/keys
@@ -381,13 +385,18 @@ docker compose run --rm --no-deps -T --entrypoint sh openclaw -c \
    node /opt/render-config.js /opt/openclaw.json.template /home/node/.openclaw/openclaw.json &&
    chown 1000:1000 /home/node/.openclaw/openclaw.json &&
    runuser -u node -- node dist/index.js secrets apply --from /opt/secrets-plan.json'
-docker compose up -d openclaw
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d openclaw
 OC="docker exec msp-openclaw runuser -u node -- openclaw"
 $OC automations list --all            # note the old heartbeat job's id
 $OC automations rm <old-heartbeat-id>
 docker compose restart openclaw       # sync-heartbeat.sh creates a new job
 $OC secrets audit                     # expect: clean, plaintext=0, shadowed=0
 ```
+
+If you run the dev stack (`make start`), leave out
+`-f docker-compose.prod.yml` here and in the next section. On a production
+stack, a plain `docker compose up` recreates the container without its
+Tailscale binding.
 
 Never add this plan to the container start: on an existing install, every
 start would delete the profile the heartbeat job depends on.
@@ -398,11 +407,13 @@ Nothing inside OpenClaw stores the value, so a rotation is env only:
 
 1. Put the new value (`openssl rand -hex 32`) in `.env` and in the tome
    bridge's token file (`~/.config/clawrange/tome-bridge.env`).
-2. `docker compose up -d --force-recreate workflows openclaw`.
-3. `systemctl --user restart clawrange-tome-bridge`, once it has no
+2. `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate workflows openclaw`.
+3. If you run the Claude connector, `make connector-start`. It keeps the
+   old token until it is recreated, and every tool call gets 401.
+4. `systemctl --user restart clawrange-tome-bridge`, once it has no
    `claude` child running; otherwise that task stays `active` until the
    6-hour reaper fails it.
-4. Check that the old token gets 401 on `GET /task`, and watch the
+5. Check that the old token gets 401 on `GET /task`, and watch the
    workflows log for 401s from anything still holding it.
 
 ## Troubleshooting

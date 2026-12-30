@@ -233,6 +233,11 @@ def _parse_stable(value: Any) -> frozenset[str]:
         isinstance(a, str) and _TICKER_RE.fullmatch(a) for a in value
     ):
         raise PaperError("paper.stable_assets must be a list of upper-case tickers")
+    if traded := sorted(KRAKEN_PAIRS.keys() & set(value)):
+        raise PaperError(
+            f"paper.stable_assets: {', '.join(traded)} has a market price and "
+            "cannot be fixed at 1.00"
+        )
     return frozenset(value)
 
 

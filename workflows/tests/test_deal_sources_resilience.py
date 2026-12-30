@@ -5,7 +5,7 @@ import pytest
 
 import deal_sources
 from deals import WatchTarget
-from tests.test_deal_sources import ATOM, _client, _ebay_env
+from tests.helpers import DEAL_ATOM, ebay_env, mock_client
 
 T1 = WatchTarget(name="A", query="rtx 3090", category="gpu", great_price=750.0)
 T2 = WatchTarget(name="B", query="r740", category="server", great_price=500.0)
@@ -18,9 +18,9 @@ async def test_reddit_rss_one_sub_raising_keeps_the_others(monkeypatch):
     def handler(request):
         if "badsub" in str(request.url):
             raise httpx.ConnectTimeout("slow")
-        return httpx.Response(200, text=ATOM)
+        return httpx.Response(200, text=DEAL_ATOM)
 
-    async with _client(handler) as client:
+    async with mock_client(handler) as client:
         listings, status = await deal_sources.fetch_reddit(
             client, ["badsub", "homelabsales"], pace=0
         )
@@ -40,7 +40,7 @@ def _item(ship="5.00"):
 
 @pytest.mark.asyncio
 async def test_ebay_failing_target_is_counted_and_skipped(monkeypatch):
-    _ebay_env(monkeypatch)
+    ebay_env(monkeypatch)
 
     def handler(request):
         if request.url.path.endswith("/oauth2/token"):
@@ -50,21 +50,21 @@ async def test_ebay_failing_target_is_counted_and_skipped(monkeypatch):
         return httpx.Response(200, json={"itemSummaries": [_item()]})
 
     failed: list[str] = []
-    async with _client(handler) as client:
+    async with mock_client(handler) as client:
         out = await deal_sources.fetch_ebay(client, [T1, T2], pace=0, failed=failed)
     assert len(out) == 1 and failed == ["rtx 3090"]
 
 
 @pytest.mark.asyncio
 async def test_ebay_bad_shipping_value_keeps_listing(monkeypatch):
-    _ebay_env(monkeypatch)
+    ebay_env(monkeypatch)
 
     def handler(request):
         if request.url.path.endswith("/oauth2/token"):
             return httpx.Response(200, json={"access_token": "t"})
         return httpx.Response(200, json={"itemSummaries": [_item("n/a")]})
 
-    async with _client(handler) as client:
+    async with mock_client(handler) as client:
         [item] = await deal_sources.fetch_ebay(client, [T1], pace=0)
     assert item.shipping is None and item.price == 600.0
 

@@ -43,6 +43,9 @@ _alert_source: ContextVar[str] = ContextVar("alert_source", default="")
 # True while a send must not be recorded: inside notify_long (it records
 # the whole report once) and inside a private() block.
 _unrecorded: ContextVar[bool] = ContextVar("alert_unrecorded", default=False)
+# What the alert log stores instead of the text sent, when that text carries
+# something that changes between tries (the digest header's item count).
+_recorded_as: ContextVar[str | None] = ContextVar("alert_recorded_as", default=None)
 
 
 def set_alert_sink(sink: AlertSink | None) -> None:
@@ -59,6 +62,19 @@ def alert_source(name: str) -> Iterator[None]:
         yield
     finally:
         _alert_source.reset(token)
+
+
+@contextmanager
+def recorded_as(text: str) -> Iterator[None]:
+    """Log messages sent inside this block as ``text``.
+
+    The log takes a second try as the same alert only when its text is the
+    same, so the part that changes between tries stays out of it."""
+    token = _recorded_as.set(text)
+    try:
+        yield
+    finally:
+        _recorded_as.reset(token)
 
 
 async def _record(text: str, delivered: bool) -> None:
@@ -103,7 +119,7 @@ async def notify(text: str) -> bool:
     """
     delivered = await _send(text)
     if not _unrecorded.get():
-        await _record(text, delivered)
+        await _record(_recorded_as.get() or text, delivered)
     return delivered
 
 
@@ -166,6 +182,11 @@ async def _send(text: str) -> bool:
         return False
     logger.error("Telegram API error: %s %s", r.status_code, r.text)
     return False
+
+
+def text_units(text: str) -> int:
+    """Length as Telegram counts it: UTF-16 units, so most emoji are two."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def split_text(text: str, limit: int = MAX_CHARS) -> list[str]:
@@ -247,24 +268,31 @@ async def notify_long(
     Each chunk is retried with exponential backoff. Returns
     `(chunks_sent, chunks_total)` so callers can record partial delivery
     instead of treating it as success. The alert log gets the whole report
-    once, delivered only when every chunk was, unless this runs inside a
-    private() block.
+    once; when only some chunks got through, it gets those as one delivered
+    row and the missing ones as one undelivered row. Inside a private()
+    block nothing is recorded.
     """
     sleep = _sleep or asyncio.sleep
     chunks = split_text(text)
-    sent = 0
+    arrived: list[str] = []
+    missing: list[str] = []
     record = not _unrecorded.get()
     with private():
-        for chunk in chunks:
+        for number, chunk in enumerate(chunks, 1):
             for attempt in range(attempts):
                 if await notify(chunk):
-                    sent += 1
+                    arrived.append(chunk)
                     break
                 if attempt < attempts - 1:
                     await sleep(backoff * (2**attempt))
-    if record:
-        await _record(text, sent == len(chunks))
-    return sent, len(chunks)
+            else:
+                missing.append(f"(part {number} of {len(chunks)}) {chunk}")
+    if record and arrived and missing:
+        await _record("\n".join(arrived), True)
+        await _record("\n".join(missing), False)
+    elif record:
+        await _record(text, not missing)
+    return len(arrived), len(chunks)
 
 
 async def send_typing() -> bool:

@@ -10,20 +10,9 @@ if [ -f .env ]; then
   set +a
 fi
 
-# DeerFlow's gateway rejects anonymous /api calls. Upstream deploy.sh writes an
-# internal service token into the clone; send it via curl -K on stdin so the
-# token never appears in argv (ps). POSTs also need the CSRF double-submit
-# pair: the same random value as cookie and header.
-DF_TOKEN_FILE="deer-flow/backend/.deer-flow/.internal-auth-token"
-df_curl() {
-  if [ -r "$DF_TOKEN_FILE" ]; then
-    df_csrf=$(openssl rand -hex 16)
-    printf 'header = "X-DeerFlow-Internal-Token: %s"\nheader = "X-CSRF-Token: %s"\ncookie = "csrf_token=%s"\n' \
-      "$(cat "$DF_TOKEN_FILE")" "$df_csrf" "$df_csrf" | curl -K - "$@"
-  else
-    curl "$@"
-  fi
-}
+# df_curl (authenticated calls) and df_answer (the reply's last AI message).
+# shellcheck source=scripts/deerflow_api.sh
+. ./scripts/deerflow_api.sh
 
 PORT="${DEERFLOW_PORT:-2026}"
 BASE="http://localhost:${PORT}"
@@ -69,9 +58,10 @@ RESPONSE=$(df_curl -sf --connect-timeout 5 --max-time 120 -X POST "${BASE}/api/l
     "config": {}
   }' 2>/dev/null) || RESPONSE=""
 
-if grep -qiE "postgres|index|query|vacuum|planner" <<<"$RESPONSE"; then
+ANSWER=$(df_answer <<<"$RESPONSE")
+if grep -qiE "postgres|index|query|vacuum|planner" <<<"$ANSWER"; then
   pass "Research request returned relevant results"
-  echo "  Response preview: $(echo "$RESPONSE" | head -c 300)"
+  echo "  Answer preview: $(echo "$ANSWER" | head -c 300)"
 else
   fail "Research request did not return expected content"
   echo "  Response: $(echo "$RESPONSE" | head -c 300)"

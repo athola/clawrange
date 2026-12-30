@@ -32,10 +32,14 @@ COLLAPSED = ("watchdog",)
 CUMULATIVE = ("homelab_watch", "watchdog")
 
 WINDOW = timedelta(days=7)
+# How far back the log goes (scheduler.prune_alerts_job): older messages in it
+# are counted, not listed.
+LOG_KEPT = timedelta(days=30)
 # Longer than two 5-minute passes, so a sender still retrying goes first.
 MIN_AGE = timedelta(minutes=11)
 MAX_ITEMS = 10
 ITEM_CHARS = 300
+SOURCE_CHARS = 60
 # Written for Markdown, shown here as plain text.
 _ESCAPE = re.compile(r"\\([_*`\[])")
 
@@ -69,14 +73,19 @@ def _line(row: dict[str, Any], tz_name: str) -> str:
     if len(text) > ITEM_CHARS:
         text = text[: ITEM_CHARS - 1].rstrip() + "…"
     when = local_label(datetime.fromisoformat(row["created_at"]), tz_name)
-    return f"- {when}, {row['source']}: {text}"
+    return f"- {when}, {row['source'][:SOURCE_CHARS]}: {text}"
 
 
-def render(rows: list[dict[str, Any]], more: int, tz_name: str) -> str:
+def render(rows: list[dict[str, Any]], more: int, older: int, tz_name: str) -> str:
     head = f"Catch-up: {len(rows)} message(s) that did not reach you when first sent"
     lines = [head, *(_line(r, tz_name) for r in rows)]
+    if any(line.endswith("…") for line in lines):
+        lines.append("Full text in the alert log")
     if more:
         lines.append(f"({more} more follow)")
+    if older:
+        days = WINDOW.days
+        lines.append(f"({older} older than {days} days not listed; see the alert log)")
     return "\n".join(lines)
 
 
@@ -84,17 +93,24 @@ async def catch_up(brain_db, now: datetime | None = None) -> int:
     """Send one summary of missed messages; returns how many it settled."""
     now = now or utcnow()
     brain_db.settle_superseded_alerts(CUMULATIVE)
-    missed = brain_db.missed_alerts(since=now - WINDOW, exclude=SELF_RETRYING)
+    logged = brain_db.missed_alerts(since=now - LOG_KEPT, exclude=SELF_RETRYING)
+    start = (now - WINDOW).isoformat()
+    missed = [r for r in logged if r["updated_at"] >= start]
     rows = _settled_down(missed, now - MIN_AGE)
     if not rows:
         return 0
     items = _collapse(rows)
-    batch = items[:MAX_ITEMS]
-    text = render(
-        [row for row, _ in batch],
-        len(items) - len(batch),
-        tenant_profile.operator_timezone(fallback="UTC"),
-    )
+    older = len(logged) - len(missed)
+    tz_name = tenant_profile.operator_timezone(fallback="UTC")
+    size = MAX_ITEMS
+    while True:
+        batch = items[:size]
+        text = render(
+            [row for row, _ in batch], len(items) - len(batch), older, tz_name
+        )
+        if size == 1 or telegram.text_units(text) <= telegram.MAX_CHARS:
+            break
+        size -= 1
     with telegram.alert_source(SOURCE):
         if not await telegram.notify_if_up(text):
             return 0

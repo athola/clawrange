@@ -339,3 +339,42 @@ def test_the_homelab_watch_signs_its_alerts_whatever_its_schedule_is_called(
         )
     )
     assert brain_db.list_alerts()[0]["source"] == "homelab_watch"
+
+
+def test_a_summary_never_exceeds_what_telegram_takes(brain_db, wire):
+    """Telegram counts an emoji as two; ten full lines of them would be
+    refused on every pass, forever."""
+    for i in range(10):
+        add(brain_db, f"s{i}", "\N{ROCKET}" * 300)
+    assert 0 < run(brain_db) < 10
+    text = wire.payloads[0]["text"]
+    assert len(text.encode("utf-16-le")) // 2 <= telegram.MAX_CHARS
+    assert "more follow" in text
+    while run(brain_db):
+        pass
+    assert undelivered(brain_db) == []
+
+
+def test_one_huge_source_name_cannot_block_the_queue(brain_db, wire):
+    add(brain_db, "s" * 5000, "text")
+    assert run(brain_db) == 1
+    assert len(wire.payloads[0]["text"]) <= telegram.MAX_CHARS
+
+
+def test_messages_too_old_to_sum_up_are_counted(brain_db, wire):
+    add(brain_db, "tier", "ancient", ago=timedelta(days=8))
+    assert run(brain_db) == 0 and wire.payloads == []
+    add(brain_db, "tier", "recent")
+    assert run(brain_db) == 1
+    text = wire.payloads[0]["text"]
+    assert "ancient" not in text
+    assert "1 older than 7 days not listed; see the alert log" in text
+
+
+def test_a_shortened_message_points_to_the_alert_log(brain_db, wire):
+    add(brain_db, "tier", "short")
+    run(brain_db)
+    assert "alert log" not in wire.payloads[0]["text"]
+    add(brain_db, "tier", "long " * 100)
+    run(brain_db)
+    assert "Full text in the alert log" in wire.payloads[1]["text"]

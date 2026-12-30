@@ -5,6 +5,7 @@ import pytest
 
 import deal_sources
 from deals import WatchTarget
+from tests.helpers import DEAL_ATOM, mock_client
 
 RTX3090 = WatchTarget(
     name="RTX 3090 24GB", query="rtx 3090", category="gpu", great_price=750.0
@@ -36,16 +37,6 @@ RSS = """<?xml version="1.0"?>
 </channel>
 </rss>"""
 
-ATOM = """<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom">
-<entry>
-  <id>t3_abc123</id>
-  <title>[FS][US-TX] RTX 3090 Founders Edition</title>
-  <link href="https://www.reddit.com/r/homelabsales/comments/abc123/fs/"/>
-  <content type="html">&lt;p&gt;Price: $680 shipped&lt;/p&gt;</content>
-</entry>
-</feed>"""
-
 
 class TestParseFeed:
     def test_rss_title_price_and_ids(self):
@@ -63,19 +54,10 @@ class TestParseFeed:
         assert items[2].price is None
 
     def test_atom_entries(self):
-        [item] = deal_sources.parse_feed(ATOM, "r/homelabsales")
+        [item] = deal_sources.parse_feed(DEAL_ATOM, "r/homelabsales")
         assert item.price == 680.0
         assert item.listing_id == "t3_abc123"
         assert item.url.startswith("https://www.reddit.com/r/homelabsales/")
-
-
-def _client(handler) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-
-def _ebay_env(monkeypatch):
-    monkeypatch.setenv("EBAY_CLIENT_ID", "id")
-    monkeypatch.setenv("EBAY_CLIENT_SECRET", "secret")
 
 
 class TestRedditFeeds:
@@ -88,9 +70,9 @@ class TestRedditFeeds:
             calls["n"] += 1
             if calls["n"] == 1:
                 return httpx.Response(429)
-            return httpx.Response(200, text=ATOM)
+            return httpx.Response(200, text=DEAL_ATOM)
 
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             listings, status = await deal_sources.fetch_reddit(
                 client, ["homelabsales"], pace=0
             )
@@ -105,7 +87,7 @@ class TestEbay:
     async def test_not_configured_raises_with_signup_fix(self, monkeypatch):
         monkeypatch.delenv("EBAY_CLIENT_ID", raising=False)
         monkeypatch.delenv("EBAY_CLIENT_SECRET", raising=False)
-        async with _client(lambda r: httpx.Response(500)) as client:
+        async with mock_client(lambda r: httpx.Response(500)) as client:
             with pytest.raises(deal_sources.NotConfigured):
                 await deal_sources.fetch_ebay(client, [RTX3090], pace=0)
 
@@ -140,7 +122,7 @@ class TestEbay:
                 },
             )
 
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             [item] = await deal_sources.fetch_ebay(client, [RTX3090], pace=0)
 
         assert seen["auth"] == "Bearer tok"
@@ -188,7 +170,7 @@ class TestEbay:
                 ],
             }
         )
-        async with _client(handler) as client:
+        async with mock_client(handler) as client:
             await deal_sources.fetch_ebay(client, targets, pace=0)
 
         assert seen[0]["category_ids"] == "27386"

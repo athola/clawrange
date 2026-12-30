@@ -173,6 +173,8 @@ services:
       - /tmp:size=32M
     environment:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      # Paid tiers stop at this balance (USD). Parsed at import: never empty.
+      - OPENROUTER_BALANCE_FLOOR=${OPENROUTER_BALANCE_FLOOR:-10.0}
       # Bearer token for the host claude-sub bridge (scripts/claude_bridge.py,
       # `make claude-bridge`). Unset disables the claude-sub tier.
       - CLAUDE_BRIDGE_TOKEN=${CLAUDE_BRIDGE_TOKEN:-}
@@ -212,7 +214,7 @@ services:
       # host path and only changes the mount source above.
       - OPENCLAW_STATE_DIR=/openclaw-state
       # Telegram digest window for heartbeat reporting (seconds). Independent
-      # of the heartbeat cadence (every 10m, set in openclaw.json).
+      # of the heartbeat cadence (every 10m, set in openclaw/sync-heartbeat.sh).
       - HEARTBEAT_DIGEST_INTERVAL=${HEARTBEAT_DIGEST_INTERVAL:-3600}
       # 0 stops the heartbeat inventing its own research tasks.
       - HEARTBEAT_LLM_SUGGEST=${HEARTBEAT_LLM_SUGGEST:-1}
@@ -261,7 +263,7 @@ services:
       - CRM_TOKEN=${CRM_TOKEN:-}
       # uvicorn --reload against the mounted source (dev). Prod sets 0.
       - UVICORN_RELOAD=${UVICORN_RELOAD:-1}
-      # Bundled persona template (outside /app, which is a read-only mount).
+      # The rendered persona (make persona), mounted read-only above.
       - SOUL_MD_PATH=/opt/soul.md
     security_opt:
       - no-new-privileges:true

@@ -222,6 +222,31 @@ class TestParse:
             cb.parse_reply("   ", set())
         assert e.value.status == 502
 
+    def test_calls_in_a_second_block_are_kept_not_leaked(self):
+        """GIVEN a reply that puts each call in a block of its own
+        THEN both calls go out and no markup reaches the reply text."""
+        text = (
+            'First.\n<tool_calls>[{"name": "web_search", "arguments": {"q": 1}}]'
+            '</tool_calls>\n<tool_calls>[{"name": "web_fetch", "arguments": {}}]'
+            "</tool_calls>"
+        )
+        msg, finish = cb.parse_reply(text, {"web_search", "web_fetch"})
+        assert finish == "tool_calls" and msg["content"] == "First."
+        names = [c["function"]["name"] for c in msg["tool_calls"]]
+        assert names == ["web_search", "web_fetch"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '<tool_calls>[{"name": ["web_search"], "arguments": {}}]</tool_calls>',
+            '<tool_calls>[{"name": "web_search"}]</tool_calls>\n<tool_calls>[{',
+        ],
+    )
+    def test_a_bad_name_or_an_open_second_block_is_a_bad_reply(self, text):
+        with pytest.raises(cb.BridgeError) as err:
+            cb.parse_reply(text, {"web_search"})
+        assert err.value.code == "bad_reply"
+
 
 # ─── transcript ───────────────────────────────────────────────────
 

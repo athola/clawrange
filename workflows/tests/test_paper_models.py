@@ -8,41 +8,11 @@ import pytest
 
 from paper import models
 from paper.models import PaperError
-
-CRYPTO = {
-    "name": "crypto-trend",
-    "rule": "sma_trend",
-    "source": "kraken",
-    "bar": "weekly",
-    "signal_asset": "BTC",
-    "sma_bars": 20,
-    "risk_on": {"BTC": "2/3", "ETH": "1/3"},
-    "risk_off": {"USDC": "1"},
-    "benchmark": {"BTC": "2/3", "ETH": "1/3"},
-}
-ETF = {
-    "name": "etf-dual-momentum",
-    "rule": "dual_momentum",
-    "source": "tiingo",
-    "bar": "weekly",
-    "trigger": "first_weekly_bar_of_month",
-    "lookback_months": 12,
-    "risky": "SPY",
-    "safe": "AGG",
-    "cash": "BIL",
-    "benchmark": {"SPY": "1"},
-}
-BLOCK = {
-    "start_cash": 50,
-    "fee_bps": 10,
-    "slippage_bps": 5,
-    "stable_assets": ["USDC"],
-    "sleeves": [CRYPTO, ETF],
-}
+from tests.helpers import CRYPTO_SLEEVE, ETF_SLEEVE, PAPER_BLOCK
 
 
 def _block(**over):
-    b = copy.deepcopy(BLOCK)
+    b = copy.deepcopy(PAPER_BLOCK)
     b.update(over)
     return b
 
@@ -85,7 +55,7 @@ def test_none_block_is_none():
         (lambda b: b["sleeves"][1].update(trigger="weekly"), "trigger"),
         (lambda b: b["sleeves"][1].update(risky="spy"), "ticker"),
         (lambda b: b["sleeves"][1].update(extra=1), "unknown"),
-        (lambda b: b["sleeves"].append(copy.deepcopy(CRYPTO)), "unique"),
+        (lambda b: b["sleeves"].append(copy.deepcopy(CRYPTO_SLEEVE)), "unique"),
     ],
 )
 def test_invalid_blocks_fail(mutate, needle):
@@ -143,7 +113,7 @@ def test_stable_assets_must_be_tickers():
 @pytest.mark.parametrize("junk", [["x"], {"a": 1}, None, -5, 1.5, True, "", "1/0"])
 @pytest.mark.parametrize("sleeve", [0, 1])
 def test_any_bad_sleeve_value_is_a_paper_error(sleeve, junk):
-    for key in (CRYPTO, ETF)[sleeve]:
+    for key in (CRYPTO_SLEEVE, ETF_SLEEVE)[sleeve]:
         block = _block()
         block["sleeves"][sleeve][key] = junk
         with pytest.raises(PaperError):

@@ -9,6 +9,7 @@ so callers never mistake "could not look" for "nothing found".
 import base64
 import logging
 import os
+import re
 from datetime import UTC, datetime
 
 from pydantic import BaseModel
@@ -183,6 +184,15 @@ async def get_self_traffic(owner: str, repo: str) -> GitHubTrafficSnapshot | Non
         return None
 
 
+def _lists_repo(readme: str, url: str) -> bool:
+    """Whether `readme` links to exactly this repo.
+
+    GitHub names ignore case, and `Foo` is not `Foo-Extra` or `Foo.js`.
+    """
+    pattern = rf"(?<![\w-]){re.escape(url)}(?:\.git)?(?![\w-]|\.\w)"
+    return re.search(pattern, readme, re.IGNORECASE) is not None
+
+
 async def check_awesome_list(
     list_owner: str, list_repo: str, target_urls: list[str]
 ) -> dict[str, bool] | None:
@@ -202,7 +212,7 @@ async def check_awesome_list(
         )
 
         content = base64.b64decode(resp.parsed_data.content).decode()
-        return {url: url in content for url in target_urls}
+        return {url: _lists_repo(content, url) for url in target_urls}
     except Exception as exc:
         logger.warning(
             "Failed to fetch %s/%s README: %s", list_owner, list_repo, describe(exc)

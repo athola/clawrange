@@ -15,60 +15,7 @@ from fastapi.testclient import TestClient
 
 from crm.sqlite_adapter import SQLiteCRM
 from crm_api import create_crm_router
-from tenant_profile import Profile
-
-CSV = (
-    "Full Name,Email Address,Lead Source,Created\n"
-    "Ada Lovelace,ada@x.com,portal,2026-01-01\n"
-    "Grace Hopper,grace@x.com,referral,2026-01-03\n"
-)
-
-
-def _profile() -> Profile:
-    raw = {
-        "profile": "t",
-        "connectors": [
-            {
-                "id": "portal-leads",
-                "source": {
-                    "kind": "http_csv",
-                    "url": "https://p/e",
-                    "auth": {"kind": "none"},
-                },
-                "transform": {
-                    "kind": "leads_clean",
-                    "mapping": {
-                        "Full Name": "name",
-                        "Email Address": "email",
-                        "Lead Source": "source",
-                        "Created": "created_at",
-                    },
-                    "required": ["email"],
-                    "dedup_key": "email",
-                },
-                "sink": {"kind": "crm", "object": "leads", "upsert_key": "email"},
-            }
-        ],
-        "crm": {
-            "adapter": "sqlite",
-            "query_templates": [
-                {
-                    "name": "new_leads_count",
-                    "description": "recent count",
-                    "params": {"window": {"type": "duration", "default": "7d"}},
-                    "sql": "SELECT COUNT(*) AS n FROM leads WHERE created_at >= :since",
-                },
-                {
-                    "name": "leads_by_status",
-                    "description": "by status",
-                    "params": {},
-                    "sql": "SELECT status, COUNT(*) AS n FROM leads "
-                    "GROUP BY status ORDER BY n DESC",
-                },
-            ],
-        },
-    }
-    return Profile(name="t", raw=raw)
+from tests.helpers import LEADS_CSV, crm_profile
 
 
 @pytest.fixture()
@@ -88,12 +35,12 @@ def client(tmp_path):
         return '{"template": "new_leads_count", "params": {"window": "7d"}}'
 
     http = httpx.Client(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=CSV))
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=LEADS_CSV))
     )
 
     app = FastAPI()
     app.include_router(
-        create_crm_router(_profile(), crm, llm=stub_llm, http_client=http)
+        create_crm_router(crm_profile(), crm, llm=stub_llm, http_client=http)
     )
     return TestClient(app)
 
@@ -188,7 +135,7 @@ def test_sync_failure_hides_upstream_detail(tmp_path):
 
     http = httpx.Client(transport=httpx.MockTransport(boom))
     app = FastAPI()
-    app.include_router(create_crm_router(_profile(), crm, http_client=http))
+    app.include_router(create_crm_router(crm_profile(), crm, http_client=http))
     r = TestClient(app).post("/crm/sync/portal-leads")
     assert r.status_code == 502
     assert "SECRET" not in r.text
@@ -200,7 +147,7 @@ def test_concurrent_sync_of_same_connector_is_rejected(tmp_path, monkeypatch):
     crm = SQLiteCRM(str(tmp_path / "crm.db"))
     crm.init()
     app = FastAPI()
-    app.include_router(create_crm_router(_profile(), crm, http_client=None))
+    app.include_router(create_crm_router(crm_profile(), crm, http_client=None))
     lock = crm_api._connector_lock("portal-leads")
     lock.acquire()
     try:

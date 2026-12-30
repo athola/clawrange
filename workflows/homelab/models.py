@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 SOURCES = ("ha", "kuma", "census")
 
@@ -142,14 +142,19 @@ def _opt_str(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _is_int(value: Any) -> bool:
+def is_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _ports(value: Any) -> list[int] | None:
     if not isinstance(value, list | tuple):
         return None
-    return [p for p in value if _is_int(p)]
+    return [p for p in value if is_int(p)]
+
+
+def ports_damaged(value: Any) -> bool:
+    """True when a stored port list would not load as it was written."""
+    return _ports(value) != value
 
 
 @dataclass
@@ -220,14 +225,14 @@ class WatchState:
                 str(k): str(v) for k, v in _dict(d.get("stale_parts")).items()
             },
             kuma_status={
-                str(k): v for k, v in _dict(d.get("kuma_status")).items() if _is_int(v)
+                str(k): v for k, v in _dict(d.get("kuma_status")).items() if is_int(v)
             },
             ha_unavailable_since={
                 str(k): str(v) for k, v in _dict(d.get("ha_unavailable_since")).items()
             },
             ha_alerted=[str(x) for x in _list(d.get("ha_alerted"))],
             failures={
-                str(k): v for k, v in _dict(d.get("failures")).items() if _is_int(v)
+                str(k): v for k, v in _dict(d.get("failures")).items() if is_int(v)
             },
             down_alerted=[str(x) for x in _list(d.get("down_alerted"))],
         )

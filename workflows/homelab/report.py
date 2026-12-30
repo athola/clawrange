@@ -8,11 +8,9 @@ an empty result.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from .findings import KEV_NOTE, SOURCE_LABELS, UNAVAILABLE_STATES, split_watched
 from .models import SOURCES, EntityState, Observation, WatchConfig, WatchState
-from .parse import safe_label
+from .parse import aware, parse_time, safe_label
 
 LIST_CAP = 5
 KEV_CAP = 10
@@ -160,17 +158,11 @@ def render_entity_search(obs: Observation, query: str, limit: int = 15) -> str:
 
 
 def _new_since_baseline(state: WatchState) -> int | None:
-    if not state.census_baseline_at:
+    base = parse_time(state.census_baseline_at)
+    seen = [parse_time(value) for value in state.known_macs.values()]
+    if base is None or None in seen:
         return None
-    try:
-        base = datetime.fromisoformat(state.census_baseline_at)
-        return sum(
-            1
-            for seen in state.known_macs.values()
-            if datetime.fromisoformat(seen) > base
-        )
-    except ValueError:
-        return None
+    return sum(1 for when in seen if when and when > base)
 
 
 def _ports(ports: list[int] | tuple[int, ...] | None) -> str:
@@ -187,8 +179,7 @@ def render_net(
         return line
     cen = obs.census
     assert cen is not None
-    when = cen.when if cen.when.tzinfo else cen.when.replace(tzinfo=UTC)
-    age_h = (obs.now - when).total_seconds() / 3600
+    age_h = (obs.now - aware(cen.when)).total_seconds() / 3600
     random_n = sum(1 for d in cen.devices if d.randomized)
     lines = [
         f"Census: {age_h:.1f}h old",

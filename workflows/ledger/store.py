@@ -5,7 +5,7 @@ for the whole call, the same lock every BrainDB method takes. The
 connection is shared by request handlers and the scheduler, so a commit
 or rollback here must never land in the middle of another writer's
 transaction. The table and its append-only triggers are created by
-``brain_db._init_schema``. Every insert reads the previous row's hash and
+``brain_db._create_ledger_tables``. Every insert reads the previous row's hash and
 writes its own in one transaction.
 """
 
@@ -159,9 +159,14 @@ def _list_recent(conn: sqlite3.Connection, *, limit: int) -> list[dict[str, Any]
 
 
 def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Recompute every hash in id order; report the first broken row."""
+    """Recompute every hash in id order; report the first broken row.
+
+    The chain alone cannot show that the newest rows were removed, so the
+    last id is also checked against SQLite's own counter. That catches a
+    deletion, not a restored older database or an edited counter.
+    """
     prev = ""
-    checked = 0
+    checked = newest = 0
     for raw in conn.execute(f"{_SELECT} ORDER BY id"):
         row = _as_dict(raw)
         assert row is not None
@@ -169,8 +174,13 @@ def _verify_chain(conn: sqlite3.Connection) -> dict[str, Any]:
             row, prev_hash=prev
         ):
             return {"ok": False, "checked": checked, "first_bad_id": row["id"]}
-        prev = row["hash"]
+        prev, newest = row["hash"], row["id"]
         checked += 1
+    issued = conn.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'ledger_entries'"
+    ).fetchone()
+    if issued and issued[0] > newest:
+        return {"ok": False, "checked": checked, "first_bad_id": newest + 1}
     return {"ok": True, "checked": checked}
 
 
@@ -200,7 +210,7 @@ def _month_totals(conn: sqlite3.Connection, month: str) -> dict[str, dict]:
 
 
 def _import_row(
-    raw: Mapping[str, Any], *, source: str, book: str, max_amount: int
+    raw: Mapping[str, Any], *, source: str, book: str, max_amount: int, currency: str
 ) -> dict[str, Any]:
     """Validate one importer row into a complete store row."""
     source_id = raw.get("source_id")
@@ -224,6 +234,7 @@ def _import_row(
         book=book,
         kind=kind,
         amount_minor=amount_minor,
+        currency=currency,
         qty=qty,
         counterparty=models.check_alias(str(raw.get("counterparty", ""))),
         category=models.check_category(raw.get("category")),
@@ -240,18 +251,28 @@ def _import_rows(
     source: str,
     book: str,
     max_amount: int,
+    currency: str = "USD",
 ) -> dict[str, Any]:
     """The importer seam for bank adapters (slice 2). Invalid rows are
-    reported and skipped; valid rows land in one transaction, all or none."""
+    reported and skipped; valid rows land in one transaction, all or none.
+    ``currency`` is the whole batch's: a statement has one."""
     rejected: list[dict[str, Any]] = []
     valid: list[dict[str, Any]] = []
     for index, raw in enumerate(rows):
         try:
             valid.append(
-                _import_row(raw, source=source, book=book, max_amount=max_amount)
+                _import_row(
+                    raw,
+                    source=source,
+                    book=book,
+                    max_amount=max_amount,
+                    currency=currency,
+                )
             )
         except LedgerError as exc:
             rejected.append({"index": index, "reason": str(exc)})
+        except (AttributeError, TypeError):  # a value of the wrong type
+            rejected.append({"index": index, "reason": "malformed row"})
     inserted = duplicates = 0
     try:
         for row in valid:
