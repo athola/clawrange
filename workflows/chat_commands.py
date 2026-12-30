@@ -534,7 +534,10 @@ async def _scan_web(args: str) -> str:
     except UpstreamError as exc:
         return f"Web search unavailable: {exc}"
     # None means every search tier failed, not "nothing found".
-    return result or "Web search unavailable: no search tier answered."
+    if not result:
+        reason = llm.describe_last_failure() or "no search tier answered."
+        return f"Web search unavailable: {reason}"
+    return result
 
 
 async def _handle_scan_command(subcmd: str, args: str, *, brain_db) -> str:

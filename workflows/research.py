@@ -249,7 +249,8 @@ def channel_health() -> dict[str, dict[str, Any]]:
     The /research endpoint returns empty findings when a channel
     isn't configured; this report tells operators *why* (e.g.
     GITHUB_PAT not set) so they can fix the actual gap rather than
-    chase phantom logic bugs.
+    chase phantom logic bugs. ``configured`` says its keys are set,
+    ``usable`` that it can answer: Reddit and GitHub also do without keys.
     """
 
     report: dict[str, dict[str, Any]] = {}
@@ -282,7 +283,9 @@ def channel_health() -> dict[str, dict[str, Any]]:
         "configured": github_configured,
     }
     if not github_configured:
-        report["code"]["reason"] = "GITHUB_PAT not set"
+        report["code"]["reason"] = (
+            "GITHUB_PAT not set; GitHub search runs without it at a lower rate limit"
+        )
 
     # discourse_web: the proxy's search tier (OpenRouter `:online`). The
     # claude-sub bridge has no tools, so it cannot stand in for search.
@@ -303,6 +306,11 @@ def channel_health() -> dict[str, dict[str, Any]]:
     if not web_configured:
         report["triz"]["reason"] = web_reason
 
+    for entry in report.values():
+        entry["usable"] = entry["configured"]
+    report["code"]["usable"] = True
+    if not reddit_search.retired():
+        report["discourse"]["usable"] = True
     return report
 
 
@@ -608,7 +616,8 @@ async def _fetch_triz(topic: str, **kwargs: Any) -> list[Finding]:
     )
     text = await llm._llm_call(prompt, max_tokens=600, web_search=True)
     if not text:
-        raise UpstreamError("triz: web search tier returned nothing")
+        reason = llm.describe_last_failure() or "web search tier returned nothing"
+        raise UpstreamError(f"triz: {reason}")
     return [
         Finding(
             source="triz",
@@ -638,7 +647,8 @@ async def _fetch_web(topic: str, **kwargs: Any) -> list[Finding]:
     )
     text = await llm._llm_call(prompt, max_tokens=800, web_search=True)
     if not text:
-        raise UpstreamError("web: web search tier returned nothing")
+        reason = llm.describe_last_failure() or "web search tier returned nothing"
+        raise UpstreamError(f"web: {reason}")
     return [
         Finding(
             source="web",
@@ -655,7 +665,7 @@ async def _fetch_web(topic: str, **kwargs: Any) -> list[Finding]:
 # ─── Orchestration ───────────────────────────────────────────────
 
 
-_DEFAULT_CHANNELS = ("discourse", "code", "discourse_web")
+DEFAULT_CHANNELS = ("discourse", "code", "discourse_web")
 
 # Channels a request may name ('web' is shorthand for 'discourse_web').
 # Typed so FastAPI rejects a typo with 422 instead of silently dropping it.
@@ -677,7 +687,7 @@ _CHANNEL_FETCHER_NAMES = {
 def _default_channels() -> list[str]:
     return [
         c
-        for c in _DEFAULT_CHANNELS
+        for c in DEFAULT_CHANNELS
         # A retired Reddit with no web search is left out of the default
         # fan-out, not reported as a failed channel on every request.
         if not (
@@ -751,7 +761,10 @@ async def orchestrate_research(
         raise ValueError("topic is required")
 
     selected = channels or _default_channels()
-    selected = ["discourse_web" if c == "web" else c for c in selected]
+    # Each once: a channel named twice would be searched, and paid for, twice.
+    selected = list(
+        dict.fromkeys("discourse_web" if c == "web" else c for c in selected)
+    )
 
     mod = sys.modules[__name__]
 

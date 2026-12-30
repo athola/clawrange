@@ -884,14 +884,19 @@ async def run_research(body: ResearchRequest, brain_db: Brain):
 
 @router.get("/healthz/research")
 def healthz_research():
-    """Per-channel research orchestrator readiness report."""
+    """Per-channel research orchestrator readiness report.
+
+    Degraded when a channel that a plain request searches cannot run.
+    """
     report = research.channel_health()
     healthy = sum(1 for v in report.values() if v["configured"])
     return {
         "channels": report,
         "configured_count": healthy,
         "total_channels": len(report),
-        "status": "ok" if healthy >= 1 else "degraded",
+        "status": "ok"
+        if all(report[ch]["usable"] for ch in research.DEFAULT_CHANNELS)
+        else "degraded",
     }
 
 

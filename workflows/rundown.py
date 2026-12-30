@@ -256,7 +256,8 @@ async def fetch_web(project: dict, policy: dict | None = None) -> list[Evidence]
         timeout=WEB_TIMEOUT_S,
     )
     if not text:
-        raise UpstreamError("web search tier returned nothing")
+        reason = llm.describe_last_failure() or "web search tier returned nothing"
+        raise UpstreamError(reason)
     return parse_web_lines(text, project)
 
 

@@ -353,6 +353,18 @@ class TestResearchEndpoint:
             "discourse_web",
         }
 
+    def test_healthz_research_is_degraded_without_web_search(self, client, monkeypatch):
+        """No keys at all: Reddit is retired and only keyless GitHub answers."""
+        for name in ("OPENROUTER_API_KEY", "GITHUB_PAT", "REDDIT_PUBLIC_FALLBACK"):
+            monkeypatch.delenv(name, raising=False)
+        body = client.get("/healthz/research").json()
+        assert body["status"] == "degraded"
+        assert body["channels"]["code"]["usable"] is True
+        assert body["channels"]["code"]["configured"] is False
+        assert body["channels"]["discourse"]["usable"] is False
+        monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+        assert client.get("/healthz/research").json()["status"] == "ok"
+
 
 class TestCurrentProfileGuard:
     """B1 regression: a broken profile.yaml must never resolve to the

@@ -655,6 +655,12 @@ class TestScanCommand:
         assert chat("/scan web x") == (
             "Web search unavailable: no search tier answered."
         )
+        monkeypatch.setattr(
+            llm, "describe_last_failure", lambda: "search: OPENROUTER_API_KEY not set"
+        )
+        assert chat("/scan web x") == (
+            "Web search unavailable: search: OPENROUTER_API_KEY not set"
+        )
         model.side_effect = UpstreamError("all tiers down")
         assert chat("/scan web x") == "Web search unavailable: all tiers down"
 
