@@ -249,7 +249,6 @@ def test_overrides_reach_the_watch(brain_db):
 @pytest.fixture()
 def api(brain_db, monkeypatch, tmp_path):
     monkeypatch.setattr(auth, "PROXY_AUTH_TOKEN", TOKEN)
-    security_service.reset()
 
     async def fake_observe(cfg, now, **kw):
         return _obs()
@@ -266,8 +265,7 @@ def api(brain_db, monkeypatch, tmp_path):
     # Most tests issue several codes in a row; the send limit has its own test.
     security_service._codes.min_interval = timedelta(0)
     security_service._codes.per_hour = 1000
-    yield TestClient(app)
-    security_service.reset()
+    return TestClient(app)
 
 
 @pytest.fixture()
@@ -593,7 +591,6 @@ def test_propose_is_a_dry_run_by_default():
 async def test_code_stays_off_the_alert_log(brain_db, monkeypatch):
     import telegram
 
-    security_service.reset()
     sent = []
 
     async def fake_send(text):
@@ -615,13 +612,10 @@ async def test_code_stays_off_the_alert_log(brain_db, monkeypatch):
     )
     assert out["code_sent"] is True and len(sent) == 2
     assert len(recorded) == 1  # the code went out unrecorded
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_failed_send_leaves_no_code(brain_db):
-    security_service.reset()
-
     async def down(text):
         return False
 
@@ -633,12 +627,10 @@ async def test_failed_send_leaves_no_code(brain_db):
         notify=down,
     )
     assert out["code_sent"] is False and len(security_service._codes) == 0
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_confirm_holds_the_watch_lock(brain_db, monkeypatch):
-    security_service.reset()
     sent = []
 
     async def sink(text):
@@ -663,12 +655,10 @@ async def test_confirm_holds_the_watch_lock(brain_db, monkeypatch):
     monkeypatch.setattr(security, "plan_change", spy)
     await security_service.confirm(brain_db, cfg, _code(sent[0]))
     assert held == [True]
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_history_keeps_the_last_ten(brain_db):
-    security_service.reset()
     security_service._codes.min_interval = timedelta(0)
     security_service._codes.per_hour = 1000
     sent = []
@@ -688,7 +678,6 @@ async def test_history_keeps_the_last_ten(brain_db):
         )
         await security_service.confirm(brain_db, cfg, _code(sent[-1]))
     assert len(security_service.load_history(brain_db)) == security.HISTORY_CAP
-    security_service.reset()
 
 
 def test_accept_ports_clears_the_alerted_mark(
@@ -723,8 +712,9 @@ def test_route_refuses_a_json_true_value(api):
     assert r.status_code == 422
 
 
-def test_route_throttles_codes(api, telegram_sink):
-    security_service.reset()  # the real send limit
+def test_route_throttles_codes(api, telegram_sink, monkeypatch):
+    # the real send limit, which the api fixture lifts
+    monkeypatch.setattr(security_service, "_codes", security_service._new_codes())
     body = {"kind": "threshold", "name": "battery_low", "value": 30, "dry_run": False}
     assert (
         api.post("/homelab/settings/propose", headers=AUTH, json=body).status_code
@@ -1105,7 +1095,6 @@ async def test_report_uses_the_override(brain_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_status_then_plan_reuse_one_observation(monkeypatch, brain_db):
-    security_service.reset()
     calls = []
 
     async def observe(c, now, **kw):
@@ -1124,7 +1113,6 @@ async def test_status_then_plan_reuse_one_observation(monkeypatch, brain_db):
         brain_db, cfg, new_days=7, now=NOW + security_service.OBS_REUSE
     )
     assert len(calls) == 2
-    security_service.reset()
 
 
 def test_summary_text_for_claude_is_not_markdown_escaped():
@@ -1163,7 +1151,6 @@ async def _real_proposal(brain_db, cfg, at=NOW):
 
 @pytest.mark.asyncio
 async def test_cancelled_settings_change_is_announced(brain_db):
-    security_service.reset()
     brain_db.homelab_put("watch", _state().to_dict())
     cfg = HomelabConfig.from_block(BLOCK)
     code = await _real_proposal(brain_db, cfg)
@@ -1182,12 +1169,10 @@ async def test_cancelled_settings_change_is_announced(brain_db):
     with pytest.raises(security_service.InvalidCode):
         await security_service.confirm(brain_db, cfg, code, now=NOW, notify=notes)
     assert security_service.load_settings(brain_db)["thresholds"] == {}
-    security_service.reset()
 
 
 @pytest.mark.asyncio
 async def test_failed_settings_cancellation_notice_is_logged(brain_db, caplog):
-    security_service.reset()
     brain_db.homelab_put("watch", _state().to_dict())
     cfg = HomelabConfig.from_block(BLOCK)
     await _real_proposal(brain_db, cfg)
@@ -1198,7 +1183,6 @@ async def test_failed_settings_cancellation_notice_is_logged(brain_db, caplog):
                     brain_db, cfg, f"99999{i}", now=NOW, notify=_Notes(ok=False)
                 )
     assert "cancellation notice" in caplog.text
-    security_service.reset()
 
 
 def test_the_cancellation_notice_is_logged_as_homelab(api, telegram_sink, monkeypatch):
@@ -1230,7 +1214,6 @@ def test_the_cancellation_notice_is_logged_as_homelab(api, telegram_sink, monkey
 async def test_the_notice_counts_every_cancelled_change(brain_db):
     """A wrong code counts against every pending change, so three can cancel
     several at once; the notice used to say one."""
-    security_service.reset()
     brain_db.homelab_put("watch", _state().to_dict())
     cfg = HomelabConfig.from_block(BLOCK)
     codes = [
@@ -1246,7 +1229,6 @@ async def test_the_notice_counts_every_cancelled_change(brain_db):
             )
     [notice] = notes.sent
     assert "2 pending monitoring changes" in notice and "were cancelled" in notice
-    security_service.reset()
 
 
 @pytest.mark.parametrize(
@@ -1299,7 +1281,6 @@ def test_a_partly_read_port_scan_is_not_called_a_closed_port():
 @pytest.mark.asyncio
 async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
     """Unescaped, Telegram reads the underscores as italics and drops them."""
-    security_service.reset()
     sent = []
 
     async def sink(text):
@@ -1326,4 +1307,3 @@ async def test_the_approval_message_shows_the_id_it_applies_to(brain_db):
     )
     assert f"Roll back: Ignore {escaped}:" in sent[1]
     assert f"Roll back: Ignore {entity}:" in out["plan"]["summary"]
-    security_service.reset()
