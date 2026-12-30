@@ -524,6 +524,34 @@ class TestChannelHealth:
         assert code["configured"] is False
         assert "reason" in code
         assert "GITHUB_PAT" in code["reason"]
+        assert "lower rate limit" in code["reason"]  # it still answers
+
+
+@pytest.mark.asyncio
+async def test_a_channel_named_twice_is_searched_once(monkeypatch):
+    import research
+
+    calls = []
+
+    async def web(topic, **kw):
+        calls.append(topic)
+        return [Finding("web", "discourse", "Summary", "", 0.4, "text")]
+
+    monkeypatch.setattr(research, "_fetch_web", web)
+    named = ["web", "discourse_web", "discourse_web"]
+    result = await research.orchestrate_research("nas", channels=named)
+    assert calls == ["nas"]
+    assert result["channels"] == ["discourse_web"] and result["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_web_channel_says_what_stopped_it(monkeypatch):
+    import research
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    for fetch in (research._fetch_web, research._fetch_triz):
+        with pytest.raises(research.UpstreamError, match="OPENROUTER_API_KEY not set"):
+            await fetch("nas")
 
 
 class TestConfidenceFlags:

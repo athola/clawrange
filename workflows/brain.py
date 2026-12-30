@@ -12,7 +12,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, field_validator
+from pydantic import AfterValidator, BaseModel, StringConstraints, field_validator
 
 import brain_db
 import embeddings
@@ -23,6 +23,21 @@ from brain_db import BrainDB, LinkType, PageType, clamp_limit
 
 # What may follow a slug in a page's URL (the routes below).
 SUB_RESOURCES = frozenset({"timeline", "links", "tags", "versions", "chunks", "graph"})
+
+
+def _one_segment(v: str) -> str:
+    if "/" in v or v in (".", ".."):
+        raise ValueError('must not hold "/" or be "." or ".."')
+    return v
+
+
+# A name that ends a URL. One with "/", or one a client folds away, could be
+# created and then never read or deleted.
+PathSegment = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1),
+    AfterValidator(_one_segment),
+]
 
 
 class PageCreate(BaseModel):
@@ -57,7 +72,7 @@ class LinkCreate(BaseModel):
 
 
 class TagsUpdate(BaseModel):
-    tags: list[str]
+    tags: list[PathSegment]
 
 
 # SQLite reads a negative LIMIT as "no limit", and a number past 64 bits is an

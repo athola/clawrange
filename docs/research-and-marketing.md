@@ -61,10 +61,12 @@ curl -s http://localhost:5678/healthz/research | jq .
 ```
 
 Returns `{configured_count, total_channels, status, channels: {...}}`
-where each channel reports `configured`, `source`, and (when not
-configured) a `reason` like `GITHUB_PAT not set`. `discourse_web` and
-`triz` report source `openrouter-online` and are configured only when
-`OPENROUTER_API_KEY` is set. This route is public. Use it to
+where each channel reports `source`, `configured` (its keys are set),
+`usable` (it can answer) and, when not configured, a `reason`. `code` is
+usable without `GITHUB_PAT`, at a lower rate limit, so a missing token does
+not explain empty results. `discourse_web` and `triz` report source
+`openrouter-online` and need `OPENROUTER_API_KEY`. `status` is `degraded`
+when a default channel cannot run. This route is public. Use it to
 diagnose empty `/research` responses before chasing logic bugs.
 
 The shell wrapper `scripts/tests/research.sh` (also exposed as
@@ -156,7 +158,8 @@ curl -s http://localhost:5678/research/sessions/<id> \
 
 The `session_id` is short (12 chars) and is included in every
 `/research` response. The assistant uses this to recall earlier work
-without re-running the fanout.
+without re-running the fanout. `errors` names the channels that failed;
+it is `null` for sessions stored before they were kept.
 
 ### Heavy research via tome
 

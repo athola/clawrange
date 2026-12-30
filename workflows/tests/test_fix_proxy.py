@@ -143,7 +143,7 @@ class TestPersonaInProcess:
         before = len(db.list_learnings())
         with (
             patch.object(
-                chat_commands, "_handle_persona_command", AsyncMock()
+                chat_commands, "_dispatch_persona_command", AsyncMock()
             ) as handler,
             patch_balance(50.0),
         ):

@@ -92,8 +92,8 @@ def seed_from_profile(brain_db, profile) -> list[dict]:
     Safe to call on every boot; upsert_project uses ON CONFLICT to preserve
     hand-edits to topics/subreddits/posture. Also registers the profile's
     baseline schedules so a fresh deploy gets its standing jobs without
-    manual /sched setup. A repo already tracked under another slug skips
-    that project and seeds the rest.
+    manual /sched setup. A repo already tracked under another slug, or a
+    subreddit name that cannot exist, skips that project and seeds the rest.
     """
     out: list[dict] = []
     for spec in profile.projects:
@@ -111,14 +111,9 @@ def seed_from_profile(brain_db, profile) -> list[dict]:
                     search_terms=spec.get("search_terms", []),
                     posture=spec.get("posture", ""),
                 )
-            except sqlite3.IntegrityError as exc:
+            except (sqlite3.IntegrityError, ValueError) as exc:
                 logger.warning(
-                    "seed_from_profile: project %s not created, %s/%s is "
-                    "already tracked: %s",
-                    spec["slug"],
-                    spec["owner"],
-                    spec["repo"],
-                    exc,
+                    "seed_from_profile: project %s not created: %s", spec["slug"], exc
                 )
                 continue
             out.append(row)

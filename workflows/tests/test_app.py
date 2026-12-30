@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import llm
 from brain_db import BrainDB
 from chat_commands import _extract_task_command
+from errors import UpstreamError
 from persona_api import create_persona_router
 from research import Finding
 from tenant_profile import Profile
@@ -314,6 +315,22 @@ class TestResearchEndpoint:
         assert detail["findings"][0]["title"] == "Hit 1"
         assert detail["findings"][0]["metadata"]["score"] == 80
 
+    def test_a_stored_session_keeps_the_channel_errors(self, client, monkeypatch):
+        import research
+
+        async def down(topic, **kw):
+            raise UpstreamError("HTTP 503")
+
+        async def nothing(topic, **kw):
+            return []
+
+        monkeypatch.setattr(research, "_fetch_github", down)
+        monkeypatch.setattr(research, "_fetch_web", nothing)
+        body = {"topic": "nas", "channels": ["code", "discourse_web"]}
+        live = client.post("/research", json=body).json()
+        stored = client.get(f"/research/sessions/{live['session_id']}").json()
+        assert stored["errors"] == live["errors"] == {"code": "HTTP 503"}
+
     def test_empty_topic_returns_400(self, client):
         r = client.post("/research", json={"topic": "   "})
         assert r.status_code == 400
@@ -335,6 +352,18 @@ class TestResearchEndpoint:
             "code",
             "discourse_web",
         }
+
+    def test_healthz_research_is_degraded_without_web_search(self, client, monkeypatch):
+        """No keys at all: Reddit is retired and only keyless GitHub answers."""
+        for name in ("OPENROUTER_API_KEY", "GITHUB_PAT", "REDDIT_PUBLIC_FALLBACK"):
+            monkeypatch.delenv(name, raising=False)
+        body = client.get("/healthz/research").json()
+        assert body["status"] == "degraded"
+        assert body["channels"]["code"]["usable"] is True
+        assert body["channels"]["code"]["configured"] is False
+        assert body["channels"]["discourse"]["usable"] is False
+        monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+        assert client.get("/healthz/research").json()["status"] == "ok"
 
 
 class TestCurrentProfileGuard:

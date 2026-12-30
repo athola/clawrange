@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import rundown
+from errors import UpstreamError
 from reddit_search import SearchHealth
 from rundown import Evidence, SourceStatus
 
@@ -183,6 +184,12 @@ class TestLooserMatching:
         line = "- [Nice post](https://dev.to/a) | https://dev.to/a | fits\n"
         out = rundown.parse_web_lines(line, PROJECT)
         assert out[0].title == "Nice post"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_web_search_says_what_stopped_it(self, monkeypatch):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        with pytest.raises(UpstreamError, match="OPENROUTER_API_KEY not set"):
+            await rundown.fetch_web(PROJECT)
 
 
 class TestMarkdownSafety:

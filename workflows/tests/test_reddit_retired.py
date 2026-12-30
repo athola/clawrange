@@ -104,7 +104,7 @@ class TestGenerators:
     @pytest.mark.asyncio
     async def test_morning_scan_queues_github_only(self, retired, brain_db):
         brain_db.upsert_project(
-            "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
+            "p", "o", "r", topics=["x"], subreddits=["aa"], search_terms=["x"]
         )
         await scans.morning_scan_generator(brain_db)
         descs = [t["description"] for t in brain_db.list_tasks(status="pending")]
@@ -116,7 +116,7 @@ class TestGenerators:
         self, retired, monkeypatch, brain_db
     ):
         brain_db.upsert_project(
-            "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
+            "p", "o", "r", topics=["x"], subreddits=["aa"], search_terms=["x"]
         )
         brain_db.upsert_schedule("hot_pulse", "Hot pulse", "hot_pulse", "*/5 * * * *")
         monkeypatch.setattr(pulse, "_is_quiet_hours", lambda *a: False)
@@ -148,7 +148,7 @@ class TestCallers:
     @pytest.mark.asyncio
     async def test_queued_scan_task_is_skipped_not_empty(self, retired, brain_db):
         brain_db.upsert_project(
-            "p", "o", "r", topics=["x"], subreddits=["a"], search_terms=["x"]
+            "p", "o", "r", topics=["x"], subreddits=["aa"], search_terms=["x"]
         )
         reply = await research_router._try_marketing_scan(
             "Scan reddit for p: search 'x' across a.", brain_db

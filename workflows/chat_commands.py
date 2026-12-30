@@ -10,7 +10,7 @@ The dispatchers llm_proxy calls (`_dispatch_task_command`,
 `_dispatch_home_command`, `_dispatch_ledger_command`) return a synthetic
 response, which llm_proxy wraps as SSE for a streaming client. It calls the
 /tier and !help handlers directly. The handlers below the dispatchers return
-plain text, except the persona one.
+plain text.
 """
 
 import asyncio
@@ -32,7 +32,7 @@ import reddit_search
 import research_router
 import telegram
 import tenant_profile
-from brain_db import TaskStatus, project_list
+from brain_db import NameTaken, TaskStatus, project_list
 from commands import REGISTRY, leading_command
 from errors import UpstreamError
 from homelab import HOMELAB_NOT_CONFIGURED, HOMELAB_REPLY_MARKER
@@ -53,25 +53,7 @@ def _reply(text: str) -> JSONResponse:
 
 async def _handle_tier_command() -> JSONResponse:
     """Return current tier status, balance, and circuit breaker state."""
-    lines = ["Tier Status\n"]
-    for t in llm.tier_snapshot():
-        lines.append(f"  [{t['status']}] {t['name']} — {t['description']}")
-
-    # Refresh the cache (rate-limited inside), then display what is known.
-    await llm._check_openrouter_balance()
-    lines.append("")
-    lines.append(
-        f"OpenRouter balance: {llm.describe_balance()} "
-        f"(floor: ${llm.OPENROUTER_BALANCE_FLOOR:.2f})"
-    )
-
-    if llm._last_tier_used:
-        lines.append(f"Last used: {llm._last_tier_used}")
-    else:
-        lines.append("Last used: none yet")
-
-    lines.append("Paid tier: only when you add !paid at the end of a message")
-    return _reply("\n".join(lines))
+    return _reply(await llm.tier_status_text())
 
 
 # ─── !help Command ─────────────────────────────────────────────
@@ -189,20 +171,38 @@ def _first_token(text: str) -> tuple[str, str]:
     return parts[0].lower(), parts[1].strip() if len(parts) > 1 else ""
 
 
+_LIST_FLAGS = ("--subs", "--topics")
+
+
+def _csv(value: str | None) -> list[str]:
+    """The items of a comma-separated list, without blanks."""
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
+
+
 def _parse_flags(
     parts: list[str], flags: tuple[str, ...]
 ) -> tuple[list[str], dict[str, str]]:
     """Pull `--flag value` pairs out of a token list.
 
     Returns the remaining positional tokens and {flag: value}. A flag with
-    no value after it is kept as a positional token."""
+    no value after it is kept as a positional token. A list flag's value goes
+    on over spaces beside its commas: "--subs a, b" is one list."""
     positional: list[str] = []
     values: dict[str, str] = {}
     i = 0
     while i < len(parts):
         if parts[i] in flags and i + 1 < len(parts):
-            values[parts[i]] = parts[i + 1]
+            flag, value = parts[i], parts[i + 1]
             i += 2
+            while (
+                flag in _LIST_FLAGS
+                and i < len(parts)
+                and parts[i] not in flags
+                and (value.endswith(",") or parts[i].startswith(","))
+            ):
+                value += parts[i]
+                i += 1
+            values[flag] = value
         else:
             positional.append(parts[i])
             i += 1
@@ -287,11 +287,11 @@ def _sched_list(args: str, *, brain_db) -> str:
     lines = ["Scheduled Jobs:\n"]
     for s in scheds:
         status = "PAUSED" if s.get("paused") else "ACTIVE"
-        last = s.get("last_status", "never")
+        last = s.get("last_status") or "never"
         lines.append(
             f"  [{status}] {s['name']} ({s['id']})\n"
             f"    cron: {s['cron']} | kind: {s['kind']}\n"
-            f"    last: {last or 'never'}"
+            f"    last: {last}"
         )
     lines.append("\n/sched show|pause|resume|rm|run <id|name>")
     return "\n".join(lines)
@@ -307,8 +307,8 @@ def _sched_show(args: str, *, brain_db) -> str:
         f"  Cron: {sched['cron']}\n"
         f"  Kwargs: {sched.get('kwargs', '{}')}\n"
         f"  Paused: {bool(sched.get('paused'))}\n"
-        f"  Last run: {sched.get('last_run', 'never')}\n"
-        f"  Last status: {sched.get('last_status', 'never')}"
+        f"  Last run: {sched.get('last_run') or 'never'}\n"
+        f"  Last status: {sched.get('last_status') or 'never'}"
     )
 
 
@@ -345,8 +345,13 @@ async def _sched_add(args: str, *, brain_db, scheduler) -> str:
 
     sched_id = hashlib.md5(name.encode()).hexdigest()[:8]
 
-    await add_schedule(scheduler, brain_db, sched_id, name, kind, cron_expr, kwargs)
-    return f"Schedule added: {name} ({sched_id})\n  cron: {cron_expr}\n  kind: {kind}"
+    # The id comes from the name, so adding a name again replaces it.
+    done = "replaced" if brain_db.get_schedule(sched_id) else "added"
+    try:
+        await add_schedule(scheduler, brain_db, sched_id, name, kind, cron_expr, kwargs)
+    except NameTaken as exc:
+        return f"Schedule not added: {exc}"
+    return f"Schedule {done}: {name} ({sched_id})\n  cron: {cron_expr}\n  kind: {kind}"
 
 
 async def _sched_change(subcmd: str, args: str, *, brain_db, scheduler) -> str:
@@ -443,11 +448,7 @@ async def _scan_reddit(args: str, *, brain_db) -> str:
 
     lines = [f"Reddit scan: {topic} ({len(results)} results)\n"]
     for i, r in enumerate(results[:10], 1):
-        lines.append(
-            f"{i}. {r.title}\n"
-            f"   r/{r.subreddit} | {r.score}pts | {r.comments} comments\n"
-            f"   {r.url}"
-        )
+        lines.append(research_router.reddit_item(i, r))
         if r.snippet:
             lines.append(f"   {r.snippet[:120]}")
 
@@ -498,7 +499,9 @@ async def _scan_github(args: str, *, brain_db) -> str:
                 f"   {item.url}"
             )
         else:
-            lines.append(f"{i}. {item.title}\n   {item.url}")
+            lines.append(
+                f"{i}. {item.title} — {item.repository}#{item.number}\n   {item.url}"
+            )
 
     return "\n".join(lines)
 
@@ -511,7 +514,10 @@ async def _scan_web(args: str) -> str:
     except UpstreamError as exc:
         return f"Web search unavailable: {exc}"
     # None means every search tier failed, not "nothing found".
-    return result or "Web search unavailable: no search tier answered."
+    if not result:
+        reason = llm.describe_last_failure() or "no search tier answered."
+        return f"Web search unavailable: {reason}"
+    return result
 
 
 async def _handle_scan_command(subcmd: str, args: str, *, brain_db) -> str:
@@ -528,14 +534,6 @@ async def _handle_scan_command(subcmd: str, args: str, *, brain_db) -> str:
         "  /scan github <topic> [--kind repos|issues] [--stars 5]\n"
         "  /scan github traffic [project-slug]\n"
         "  /scan web <prompt>"
-    )
-
-
-def _traffic_lines(owner: str, repo: str, traffic) -> str:
-    return (
-        f"Traffic for {owner}/{repo} (14 days)\n"
-        f"  Views: {traffic.views_count} ({traffic.views_uniques} unique)\n"
-        f"  Clones: {traffic.clones_count} ({traffic.clones_uniques} unique)"
     )
 
 
@@ -556,7 +554,7 @@ async def _github_traffic(slug: str, brain_db) -> str:
         owner, repo = proj["owner"], proj["repo"]
         traffic = await github_search.get_self_traffic(owner, repo)
         if traffic:
-            blocks.append(_traffic_lines(owner, repo, traffic))
+            blocks.append(research_router.traffic_text(owner, repo, traffic))
         else:
             blocks.append(await research_router.traffic_unavailable(owner, repo))
     return "\n\n".join(blocks)
@@ -565,10 +563,9 @@ async def _github_traffic(slug: str, brain_db) -> str:
 def _parse_scan_args(args: str) -> tuple[str, list[str], str | None, str]:
     """Parse scan arguments, extracting topic, subreddits, project, since."""
     positional, flags = _parse_flags(args.split(), ("--subs", "--project", "--since"))
-    subs = flags.get("--subs")
     return (
         " ".join(positional),
-        subs.split(",") if subs else [],
+        _csv(flags.get("--subs")),
         flags.get("--project"),
         flags.get("--since", "7d"),
     )
@@ -616,10 +613,12 @@ def _projects_add(args: str, brain_db) -> str:
             "[--topics ...] [--subs ...]"
         )
 
-    if len(parts) < 2:
+    # A word left over is a misspelled flag or a value that needs quotes.
+    left, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
+    if len(parts) < 2 or left:
         return (
             "Usage: /projects add <slug> <owner>/<repo> "
-            '[--topics ...] [--subs ...] [--posture "..."]'
+            '[--topics a,b] [--subs a,b] [--posture "..."]'
         )
 
     slug = parts[0]
@@ -628,24 +627,26 @@ def _projects_add(args: str, brain_db) -> str:
         return "Format: owner/repo"
     owner, repo = owner_repo.split("/", 1)
 
-    _, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
     # On a project already tracked, a setting not typed here is kept.
     current = brain_db.get_project(slug) or {}
 
     def listed(flag: str, key: str) -> list[str]:
         if flag not in flags:
             return project_list(current, key)
-        return [item for item in flags[flag].split(",") if item]
+        return _csv(flags[flag])
 
-    brain_db.upsert_project(
-        slug,
-        owner,
-        repo,
-        listed("--topics", "topics"),
-        listed("--subs", "subreddits"),
-        project_list(current, "search_terms"),
-        flags.get("--posture", current.get("posture") or ""),
-    )
+    try:
+        brain_db.upsert_project(
+            slug,
+            owner,
+            repo,
+            listed("--topics", "topics"),
+            listed("--subs", "subreddits"),
+            project_list(current, "search_terms"),
+            flags.get("--posture", current.get("posture") or ""),
+        )
+    except (NameTaken, ValueError) as exc:
+        return f"Project not added: {exc}"
     return f"Project added: {slug} ({owner}/{repo})"
 
 
@@ -675,29 +676,20 @@ async def _handle_projects_command(subcmd: str, args: str, *, brain_db) -> str:
 
 def _extract_task_command(msg: str) -> dict | None:
     """Parse task commands. Returns dict with 'type' and relevant fields, or None."""
-    stripped = msg.strip()
-    lower = stripped.lower()
-
-    # !tasks or /tasks → list
-    if lower in ("!tasks", "/tasks", "!task", "/task", "!task list", "/task list"):
+    prefix, rest = _first_token(msg.strip())
+    if prefix in ("!tasks", "/tasks"):
+        return None if rest else {"type": "list"}
+    if prefix not in ("!task", "/task"):
+        return None
+    # Whole first word only: "tailor the resume" is a new task.
+    action, args = _first_token(rest)
+    if not rest or action == "list":
         return {"type": "list"}
-
-    # !task <action> <args>
-    for prefix in ("!task ", "/task "):
-        if lower.startswith(prefix):
-            rest = stripped[len(prefix) :].strip()
-            # Whole first word only: "tailor the resume" is a new task.
-            action, args = _first_token(rest)
-            if action in ("list", "tail"):
-                return {"type": action}
-            if action in _TASK_ACTIONS:
-                return {"type": "action", "action": action, "args": args}
-            # Default: create a new task
-            if rest:
-                return {"type": "create", "description": rest}
-            return {"type": "list"}
-
-    return None
+    if action == "tail":
+        return {"type": "tail"}
+    if action in _TASK_ACTIONS:
+        return {"type": "action", "action": action, "args": args}
+    return {"type": "create", "description": rest}
 
 
 async def _dispatch_task_command(cmd: dict, *, brain_db) -> JSONResponse:
@@ -708,10 +700,8 @@ async def _dispatch_task_command(cmd: dict, *, brain_db) -> JSONResponse:
         text = _handle_tasks_tail(brain_db)
     elif cmd["type"] == "create":
         text = _handle_task_command(cmd["description"], brain_db)
-    elif cmd["type"] == "action":
-        text = _handle_task_action(cmd["action"], cmd["args"], brain_db)
     else:
-        text = "Unknown task command. Try: /task <description> or /tasks"
+        text = _handle_task_action(cmd["action"], cmd["args"], brain_db)
     return _reply(text)
 
 
@@ -851,7 +841,7 @@ def _extract_persona_command(msg: str) -> str | None:
     return stripped[len(first_word) :]
 
 
-async def _handle_persona_command(
+async def _dispatch_persona_command(
     args: str, *, brain_db, profile_provider
 ) -> JSONResponse:
     """``profile_provider`` is the one the /persona routes use: it returns
@@ -896,18 +886,8 @@ async def _handle_persona_command(
     )
 
 
-async def _dispatch_persona_command(
-    args: str, *, brain_db, profile_provider
-) -> JSONResponse:
-    """Run a !persona / !learn command."""
-    return await _handle_persona_command(
-        args, brain_db=brain_db, profile_provider=profile_provider
-    )
-
-
 # ─── !home / !net Commands ──────────────────────────────────────
 
-HOME_NOT_CONFIGURED = HOMELAB_NOT_CONFIGURED
 HOME_DO_USAGE = "Usage: /home do <domain.service> <entity_id>"
 HOME_CONFIRM_USAGE = "Usage: /home confirm <6-digit code>"
 HOME_OWN_MESSAGE = (
@@ -970,7 +950,7 @@ async def _handle_home_command(cmd: tuple[str, ...], *, brain_db, profile) -> st
     """Answer a !home / !net command. Deterministic text, never an LLM."""
     cfg = HomelabConfig.from_profile(profile) if profile is not None else None
     if cfg is None or not cfg.configured:
-        return HOME_NOT_CONFIGURED
+        return HOMELAB_NOT_CONFIGURED
     cfg = homelab_service.effective_config(brain_db, cfg)
     kind = cmd[0]
     if kind == "usage":

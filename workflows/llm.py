@@ -478,6 +478,22 @@ def tier_snapshot() -> list[dict[str, str]]:
     return out
 
 
+async def tier_status_text() -> str:
+    """The tiers, the balance and the last tier used, for /tier and Telegram."""
+    await _check_openrouter_balance()  # refresh the cache (rate-limited inside)
+    lines = ["Tier Status\n"]
+    for t in tier_snapshot():
+        lines.append(f"  [{t['status']}] {t['name']} — {t['description']}")
+    lines += [
+        "",
+        f"OpenRouter balance: {describe_balance()} "
+        f"(floor: ${OPENROUTER_BALANCE_FLOOR:.2f})",
+        f"Last used: {_last_tier_used or 'none yet'}",
+        "Paid tier: only when you add !paid at the end of a message",
+    ]
+    return "\n".join(lines)
+
+
 async def _llm_call(
     prompt: str, max_tokens: int = 100, web_search: bool = False
 ) -> str | None:

@@ -247,6 +247,31 @@ def rrf_fuse(
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
 
+class NameTaken(sqlite3.IntegrityError):
+    """Another row already holds this name or repo; the text says which."""
+
+
+# Reddit's own rule. The names go into a web search's site filter
+# (reddit.com/r/<name>), where a wrong one finds nothing and says nothing.
+SUBREDDIT_PATTERN = r"^[A-Za-z0-9_]{2,21}$"
+
+
+def _bare_subreddit(name: str) -> str:
+    """The name without spaces around it or a leading "r/"."""
+    return re.sub(r"^/?r/", "", name.strip(), flags=re.IGNORECASE)
+
+
+def clean_subreddits(names: list[str]) -> list[str]:
+    """Bare names, each once. ValueError for one no subreddit can have."""
+    out: dict[str, str] = {}
+    for name in names:
+        bare = _bare_subreddit(name)
+        if not re.fullmatch(SUBREDDIT_PATTERN, bare):
+            raise ValueError(f"not a subreddit name: {name!r}")
+        out.setdefault(bare.lower(), bare)
+    return list(out.values())
+
+
 def project_list(project: dict[str, Any] | None, key: str) -> list[str]:
     """Decode a project's JSON-list column (topics, subreddits, search_terms).
 
@@ -254,16 +279,16 @@ def project_list(project: dict[str, Any] | None, key: str) -> list[str]:
     empty list (logged), so one bad row can't abort a whole generator run.
     """
     raw = (project or {}).get(key)
-    if isinstance(raw, list):
-        return [str(x) for x in raw]
     try:
-        value = json.loads(raw or "[]")
+        value = raw if isinstance(raw, list) else json.loads(raw or "[]")
     except (TypeError, ValueError):
         logging.getLogger("clawrange.brain").warning(
             "project %s: malformed %s column", (project or {}).get("slug"), key
         )
         return []
-    return [str(x) for x in value] if isinstance(value, list) else []
+    items = [str(x) for x in value] if isinstance(value, list) else []
+    # Older versions stored these names as typed.
+    return [_bare_subreddit(s) for s in items] if key == "subreddits" else items
 
 
 class BrainDB:
@@ -504,7 +529,8 @@ class BrainDB:
                 channels     TEXT NOT NULL DEFAULT '[]',
                 status       TEXT NOT NULL DEFAULT 'pending',
                 created_at   TEXT NOT NULL,
-                updated_at   TEXT NOT NULL
+                updated_at   TEXT NOT NULL,
+                errors       TEXT
             );
 
             CREATE TABLE IF NOT EXISTS research_findings (
@@ -629,7 +655,11 @@ class BrainDB:
             """)
 
     def _run_migrations(self) -> None:
-        """Add columns that databases from older versions lack."""
+        """Add columns that databases from older versions lack.
+
+        Each ALTER commits by itself, so a start killed half way leaves only
+        the first ones: every step checks for itself whether it is done.
+        """
         conn = self._conn
         # Databases created before claimed_at existed: add it in place. The
         # stale-active reaper needs the claim time, not the creation time.
@@ -655,16 +685,34 @@ class BrainDB:
                 "ALTER TABLE subreddit_stats ADD COLUMN window_hits INTEGER"
                 " NOT NULL DEFAULT 0"
             )
+        if "window_start_at" not in sub_cols:
             conn.execute("ALTER TABLE subreddit_stats ADD COLUMN window_start_at TEXT")
-            conn.execute(
-                "UPDATE subreddit_stats SET window_hits = hits,"
-                " window_start_at = first_hit_at"
-            )
+        # Every hit recorded since the columns exist sets the window's start.
+        conn.execute(
+            "UPDATE subreddit_stats SET window_hits = hits,"
+            " window_start_at = first_hit_at"
+            " WHERE window_start_at IS NULL AND first_hit_at IS NOT NULL"
+        )
+        # NULL for sessions stored before: whether a channel failed is unknown.
+        session_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(research_sessions)")
+        }
+        if "errors" not in session_cols:
+            conn.execute("ALTER TABLE research_sessions ADD COLUMN errors TEXT")
 
     # ─── Internal helpers ────────────────────────────────────────
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         return dict(row)
+
+    def _write_unique(self, taken: str, sql: str, params: tuple) -> None:
+        """Run a write; a value another row must not share is NameTaken."""
+        try:
+            self._conn.execute(sql, params)
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorname != "SQLITE_CONSTRAINT_UNIQUE":
+                raise
+            raise NameTaken(taken) from exc
 
     # ─── Page CRUD ───────────────────────────────────────────────
 
@@ -1464,8 +1512,11 @@ class BrainDB:
         search_terms: list[str] | None = None,
         posture: str = "",
     ) -> dict[str, Any]:
+        """Create or replace a project. ValueError for a subreddit name that
+        cannot exist, NameTaken when another project tracks the repo."""
         now = utcnow_iso()
-        self._conn.execute(
+        self._write_unique(
+            f"another project already tracks {owner}/{repo}",
             """INSERT INTO projects (slug, owner, repo, topics, subreddits,
                search_terms, posture, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1479,7 +1530,7 @@ class BrainDB:
                 owner,
                 repo,
                 json.dumps(topics or []),
-                json.dumps(subreddits or []),
+                json.dumps(clean_subreddits(subreddits or [])),
                 json.dumps(search_terms or []),
                 posture,
                 now,
@@ -1542,8 +1593,11 @@ class BrainDB:
         cron: str,
         kwargs: dict | None = None,
     ) -> dict[str, Any]:
+        """Create or replace a schedule. NameTaken when another one, with
+        another id, has the name."""
         now = utcnow_iso()
-        self._conn.execute(
+        self._write_unique(
+            f"another schedule is already named '{name}'",
             """INSERT INTO schedules (id, name, kind, cron, kwargs,
                created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -2024,15 +2078,23 @@ class BrainDB:
     # ─── Research Sessions (multi-source orchestrator audit trail) ─
 
     def create_research_session(
-        self, topic: str, channels: list[str]
+        self, topic: str, channels: list[str], errors: dict[str, str] | None = None
     ) -> dict[str, Any]:
+        """``errors`` maps a channel that failed to the reason."""
         now = utcnow_iso()
         session_id = str(uuid.uuid4())[:12]
         self._conn.execute(
             "INSERT INTO research_sessions "
-            "(id, topic, channels, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, 'pending', ?, ?)",
-            (session_id, topic, json.dumps(channels), now, now),
+            "(id, topic, channels, errors, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+            (
+                session_id,
+                topic,
+                json.dumps(channels),
+                json.dumps(errors or {}),
+                now,
+                now,
+            ),
         )
         self._conn.commit()
         return self.get_research_session(session_id) or {}
@@ -2090,6 +2152,7 @@ class BrainDB:
             return None
         session = self._row_to_dict(row)
         session["channels"] = json.loads(session.get("channels") or "[]")
+        session["errors"] = json.loads(session["errors"] or "null")
         finding_rows = self._conn.execute(
             "SELECT * FROM research_findings WHERE session_id=? ORDER BY id ASC",
             (session_id,),
@@ -2105,7 +2168,7 @@ class BrainDB:
 
     def list_research_sessions(self, limit: int = 25) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT s.id, s.topic, s.channels, s.status, s.created_at, "
+            "SELECT s.id, s.topic, s.channels, s.errors, s.status, s.created_at, "
             "       s.updated_at, "
             "       (SELECT COUNT(*) FROM research_findings rf "
             "          WHERE rf.session_id = s.id) AS finding_count "
@@ -2118,6 +2181,7 @@ class BrainDB:
         for r in rows:
             d = self._row_to_dict(r)
             d["channels"] = json.loads(d.get("channels") or "[]")
+            d["errors"] = json.loads(d["errors"] or "null")
             out.append(d)
         return out
 

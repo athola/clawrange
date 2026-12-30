@@ -17,6 +17,7 @@ import pytest
 from apscheduler.triggers.cron import CronTrigger
 from fastapi.testclient import TestClient
 
+import app as app_module
 import auth
 import digest
 import github_search
@@ -511,6 +512,27 @@ class TestSchedCommand:
             ("nightly", "0 2 * * *", "morning_scan")
         ]
 
+    def test_a_schedule_that_never_ran_says_never(self, chat, brain_db):
+        brain_db.upsert_schedule("a1", "Morning", "morning_scan", "0 9 * * *")
+        text = chat("/sched show a1")
+        assert "Last run: never" in text and "Last status: never" in text
+
+    def test_adding_the_same_name_again_says_it_replaced_the_first(
+        self, chat, brain_db
+    ):
+        chat('/sched add nightly cron "0 2 * * *" -- morning_scan')
+        text = chat('/sched add nightly cron "0 3 * * *" -- weekly_traffic')
+        assert text.startswith("Schedule replaced: nightly")
+        assert [r["cron"] for r in brain_db.list_schedules()] == ["0 3 * * *"]
+
+    def test_a_name_held_by_another_schedule_is_named(self, chat, brain_db):
+        brain_db.upsert_schedule("api-1", "nightly", "morning_scan", "0 9 * * *")
+        text = chat('/sched add nightly cron "0 2 * * *" -- morning_scan')
+        assert text == (
+            "Schedule not added: another schedule is already named 'nightly'"
+        )
+        assert [r["id"] for r in brain_db.list_schedules()] == ["api-1"]
+
     @pytest.mark.parametrize(
         ("msg", "reply"),
         [
@@ -568,6 +590,13 @@ class TestScanCommand:
         assert args == ("agents", ["a", "b"])
         assert kwargs["since"] == "3d"
 
+    def test_a_space_after_a_comma_keeps_the_list_together(self, chat, monkeypatch):
+        search = AsyncMock(return_value=[_post(1)])
+        monkeypatch.setattr(reddit_search, "search_subreddits", search)
+        for subs in ("aa, bb", "aa ,bb", "aa , bb", "aa,bb,"):
+            chat(f"/scan reddit --subs {subs} --since 3d mcp servers")
+            assert search.await_args.args == ("mcp servers", ["aa", "bb"])
+
     def test_reddit_no_results_and_upstream_error(self, chat, monkeypatch):
         monkeypatch.setattr(
             reddit_search, "search_subreddits", AsyncMock(return_value=[])
@@ -609,7 +638,7 @@ class TestScanCommand:
         )
         text = chat("/scan github flaky test --kind issues")
         assert text.startswith("GitHub scan (issues): flaky test (1 results)")
-        assert "1. issue 4\n   https://github.com/o/r/issues/4" in text
+        assert "1. issue 4 — o/r#4\n   https://github.com/o/r/issues/4" in text
 
     def test_github_usage_empty_and_upstream(self, chat, monkeypatch):
         assert chat("/scan github --kind issues").startswith("Usage: /scan github")
@@ -648,6 +677,12 @@ class TestScanCommand:
         assert chat("/scan web x") == (
             "Web search unavailable: no search tier answered."
         )
+        monkeypatch.setattr(
+            llm, "describe_last_failure", lambda: "search: OPENROUTER_API_KEY not set"
+        )
+        assert chat("/scan web x") == (
+            "Web search unavailable: search: OPENROUTER_API_KEY not set"
+        )
         model.side_effect = UpstreamError("all tiers down")
         assert chat("/scan web x") == "Web search unavailable: all tiers down"
 
@@ -681,11 +716,29 @@ class TestProjectsCommand:
         assert chat("/projects rm tool") == "Removed project: tool"
         assert brain_db.get_project("tool") is None
 
+    def test_lists_with_spaces_are_stored_whole(self, chat, brain_db):
+        chat("/projects add tool acme/tool --topics a, b --subs xx, r/yy")
+        project = brain_db.get_project("tool")
+        assert project["topics"] == '["a", "b"]'
+        assert project["subreddits"] == '["xx", "yy"]'
+        chat('/projects add tool acme/tool --topics "home lab, nas"')
+        assert brain_db.get_project("tool")["topics"] == '["home lab", "nas"]'
+
+    def test_a_repo_tracked_under_another_slug_is_named(self, chat, brain_db):
+        brain_db.upsert_project("first", "acme", "tool")
+        assert chat("/projects add second acme/tool") == (
+            "Project not added: another project already tracks acme/tool"
+        )
+
     @pytest.mark.parametrize(
         ("msg", "reply"),
         [
             ('/projects add tool "acme/tool', "Parse error"),
             ("/projects add tool", "Usage: /projects add"),
+            ("/projects add tool acme/tool mcp", "Usage: /projects add"),
+            ("/projects add tool acme/tool --topcs mcp", "Usage: /projects add"),
+            ("/projects add tool acme/tool --subs", "Usage: /projects add"),
+            ('/projects add tool acme/tool --subs "a b"', "Project not added: "),
             ("/projects add tool acme-tool", "Format: owner/repo"),
             ("/projects show ghost", "Project not found: ghost"),
             ("/projects rm ghost", "Project not found: ghost"),
@@ -710,6 +763,11 @@ class TestTaskCommand:
         assert text.index("NOW PROCESSING:") < text.index("index the brain")
         assert text.index("QUEUED:") < text.index("draft the post")
         assert "RECENT:" in text and "all feeds healthy" in text
+
+    @pytest.mark.parametrize("gap", ["\n", "\t", "  "])
+    def test_any_space_may_follow_the_command(self, chat, brain_db, gap):
+        assert chat(f"/task{gap}buy milk").startswith("Task queued")
+        assert [t["description"] for t in brain_db.list_tasks()] == ["buy milk"]
 
     def test_empty_queue_and_empty_tail(self, chat):
         assert chat("!tasks").startswith("Task queue is empty")
@@ -760,6 +818,17 @@ class TestTierCommand:
             llm, "_check_openrouter_balance", AsyncMock(return_value=None)
         )
         assert "Last used: claude-sub" in chat("!tier")
+
+    def test_chat_and_telegram_say_the_same(self, chat, app, monkeypatch):
+        monkeypatch.setattr(
+            llm, "_check_openrouter_balance", AsyncMock(return_value=None)
+        )
+        notify = AsyncMock(return_value=True)
+        monkeypatch.setattr(app_module, "notify", notify)
+        sent = TestClient(app).post("/tier/notify", headers=AUTH).json()["message"]
+        assert sent == chat("/tier")
+        # One underscore alone is a Markdown error in Telegram.
+        assert "_" not in notify.await_args.args[0].replace(r"\_", "")
 
 
 # ─── research_router: marketing scan branches ───────────────────────

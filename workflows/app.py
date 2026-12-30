@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -26,8 +25,8 @@ import scheduler as scheduler_mod
 import telegram
 import tenant_profile
 from alerts_api import router as alerts_router
-from brain import Limit, create_brain_router
-from brain_db import BrainDB, TaskStatus
+from brain import Limit, PathSegment, create_brain_router
+from brain_db import SUBREDDIT_PATTERN, BrainDB, NameTaken, TaskStatus
 from crm import get_adapter
 from crm_api import create_crm_router
 from errors import UpstreamError, describe
@@ -89,6 +88,29 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # ─── Tenant Profile and Lifespan ─────────────────────────────────
 
 
+def _mount_crm(app: FastAPI, profile, http_client) -> None:
+    """Mount the CRM routes, also over a database that cannot be opened: the
+    adapter tries again on each use, and its health says what is wrong."""
+    crm = get_adapter(profile.crm)
+    try:
+        crm.init()
+    except Exception as exc:
+        logger.error("init_profile: CRM database not opened: %s", describe(exc))
+    app.state.crm = crm
+    app.include_router(create_crm_router(profile, crm, http_client=http_client))
+    logger.info("init_profile: CRM mounted (%s)", crm.health().get("adapter"))
+
+
+def _crm_health(app: FastAPI) -> dict[str, Any] | None:
+    """The CRM's status now, with the error type when it is broken; None
+    without a CRM. Never its path or URL."""
+    crm = getattr(app.state, "crm", None)
+    if crm is None:
+        return None
+    health = crm.health()
+    return {k: health[k] for k in ("status", "error") if k in health}
+
+
 def init_profile(
     app: FastAPI,
     brain_db,
@@ -107,7 +129,8 @@ def init_profile(
     ``app.state.profile_error`` (``/healthz`` then reports degraded) and leaves
     the baseline (no seeds, no CRM) untouched. A failure while seeding is
     reported the same way and the rest of the profile still loads: the API
-    that can repair the row must come up. ``http_client`` is injectable so
+    that can repair the row must come up. So does a CRM database that cannot
+    be opened. ``http_client`` is injectable so
     the connector-sync route can be tested offline.
     """
     app.state.profile_error = None
@@ -155,11 +178,7 @@ def init_profile(
         logger.error("init_profile: persona render failed: %s", exc)
 
     if profile.crm:
-        crm = get_adapter(profile.crm)
-        crm.init()
-        app.state.crm = crm
-        app.include_router(create_crm_router(profile, crm, http_client=http_client))
-        logger.info("init_profile: CRM mounted (%s)", crm.health().get("adapter"))
+        _mount_crm(app, profile, http_client)
 
     if profile.homelab is not None:
         app.include_router(create_homelab_router(profile))
@@ -186,6 +205,9 @@ async def lifespan(app: FastAPI):
         problems.append(f"profile: {app.state.profile_error}")
     if getattr(app.state, "persona_error", None):
         problems.append(f"persona render: {app.state.persona_error}")
+    crm = _crm_health(app)
+    if crm and crm["status"] == "error":
+        problems.append(f"crm: database unavailable ({crm.get('error')})")
     if problems:
         with telegram.alert_source("startup"):
             await notify("Workflows started degraded:\n- " + "\n- ".join(problems))
@@ -308,6 +330,8 @@ def complete_task(task_id: str, body: TaskResult, brain_db: Brain):
         raise HTTPException(status_code=404, detail="Task not found")
     try:
         return brain_db.complete_task(task_id, body.result, body.status)
+    except UnicodeEncodeError:  # a ValueError too; its own handler says 422
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -331,8 +355,8 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
     """Always 200 while the process serves requests: the container
     entrypoint restarts the service after repeated non-200s, which would
     not fix a bad profile or a broken table. ``status`` says ``degraded``
-    when the database, scheduler, profile or vector search is broken, or a
-    maintenance job's last run crashed.
+    when the database, scheduler, profile, CRM or vector search is broken,
+    or a maintenance job's last run crashed.
 
     The route is public, so anonymous callers get the problem names but no
     error text (it can carry paths and config values); the logs and an
@@ -359,10 +383,14 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
     profile_error = getattr(request.app.state, "profile_error", None)
     if profile_error:
         problems.append("profile")
+    crm = _crm_health(request.app)
+    if crm and crm["status"] == "error":
+        problems.append("crm")
     if not auth.is_authenticated(request):
         vec = {"enabled": vec["enabled"]}
         sched = {"status": sched["status"]}
         profile_error = bool(profile_error)
+        crm = crm and {"status": crm["status"]}
     return {
         "status": "degraded" if problems else "ok",
         "problems": problems,
@@ -379,6 +407,7 @@ def healthz(request: Request, brain_db: Brain, scheduler: LiveScheduler):
             "name": profile.name if profile is not None else None,
             "error": profile_error,
         },
+        "crm": crm,  # null when the profile has none
     }
 
 
@@ -401,18 +430,10 @@ async def tier_status():
 @router.post("/tier/notify")
 async def tier_notify():
     """Send tier status to Telegram — hit this endpoint to get status in chat."""
-    lines = ["*Tier Status*\n"]
-    lines += [f"  [{t['status']}] {t['name']}" for t in llm.tier_snapshot()]
-
-    await llm._check_openrouter_balance()  # refresh the cache
-    floor = llm.OPENROUTER_BALANCE_FLOOR
-    lines.append(f"\nBalance: {llm.describe_balance()} (floor: ${floor:.2f})")
-    lines.append(f"Last used: {llm._last_tier_used or 'none'}")
-    lines.append("Paid fallback: off (add !paid at the end of a message to use it)")
-
-    text = "\n".join(lines)
-    with telegram.alert_source("tier"):
-        sent = await notify(text)
+    text = await llm.tier_status_text()
+    with telegram.alert_source("tier"), telegram.recorded_as(text):
+        # An underscore alone opens Markdown italics that never close.
+        sent = await notify(text.replace("_", r"\_"))
     return {"sent": sent, "message": text}
 
 
@@ -436,7 +457,11 @@ def test_webhook(body: dict[str, Any] = {}):
 
 
 class ProjectCreate(BaseModel):
-    slug: str
+    # The POST replaces the whole row, so a misspelled field would empty the
+    # stored one.
+    model_config = ConfigDict(extra="forbid")
+
+    slug: PathSegment
     owner: str
     repo: str
     topics: list[str] = []
@@ -471,11 +496,12 @@ def upsert_project(body: ProjectCreate, brain_db: Brain):
             body.search_terms,
             body.posture,
         )
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=f"another project already tracks {body.owner}/{body.repo}",
-        ) from exc
+    except NameTaken as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except UnicodeEncodeError:  # a ValueError too; its own handler says 422
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/projects/{slug}")
@@ -489,7 +515,10 @@ def delete_project(slug: str, brain_db: Brain):
 
 
 class ScheduleCreate(BaseModel):
-    id: str
+    # "paused" dropped in silence would leave a live schedule.
+    model_config = ConfigDict(extra="forbid")
+
+    id: PathSegment
     name: str
     kind: str
     cron: str
@@ -571,11 +600,8 @@ async def create_schedule(
             body.cron,
             body.kwargs,
         )
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=f"another schedule is already named '{body.name}'",
-        ) from exc
+    except NameTaken as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.patch("/sched/{schedule_id}")
@@ -677,7 +703,7 @@ class WebScan(BaseModel):
 
 @router.post("/scan/reddit")
 async def scan_reddit(body: RedditScan, brain_db: Brain):
-    topic = body.topic
+    topic = body.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
 
@@ -735,7 +761,7 @@ async def scan_github(body: GithubScan, brain_db: Brain):
             raise HTTPException(status_code=502, detail=reason)
         return {"traffic": traffic.model_dump()}
 
-    topic = body.topic
+    topic = body.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
 
@@ -766,22 +792,22 @@ async def scan_github(body: GithubScan, brain_db: Brain):
 
 @router.post("/scan/web")
 async def scan_web(body: WebScan):
-    prompt = body.prompt
+    prompt = body.prompt.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
+    prompt.encode()  # half an emoji is the caller's error, not the tier's
 
     result = await llm._llm_call(prompt, max_tokens=1500, web_search=True)
     if not result:
-        raise _bad_gateway("web search", "no tier returned a result")
+        reason = llm.describe_last_failure() or "no search tier answered"
+        raise _bad_gateway("web", reason)
     return {"result": result, "query": prompt}
 
 
 # ─── Research Orchestrator ───────────────────────────────────────
 
 
-# Reddit's own rule for a subreddit name. Checked here because the names
-# go into a web search's site filter (reddit.com/r/<name>).
-SubredditName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_]{2,21}$")]
+SubredditName = Annotated[str, StringConstraints(pattern=SUBREDDIT_PATTERN)]
 
 
 class ResearchRequest(BaseModel):
@@ -828,7 +854,9 @@ async def run_research(body: ResearchRequest, brain_db: Brain):
     except UpstreamError as exc:  # every channel failed; partials are in errors
         raise _bad_gateway("research", exc) from exc
 
-    session = brain_db.create_research_session(body.topic, result["channels"])
+    session = brain_db.create_research_session(
+        body.topic, result["channels"], result["errors"]
+    )
     for f in result["findings"]:
         brain_db.add_research_finding(
             session_id=session["id"],
@@ -848,14 +876,19 @@ async def run_research(body: ResearchRequest, brain_db: Brain):
 
 @router.get("/healthz/research")
 def healthz_research():
-    """Per-channel research orchestrator readiness report."""
+    """Per-channel research orchestrator readiness report.
+
+    Degraded when a channel that a plain request searches cannot run.
+    """
     report = research.channel_health()
     healthy = sum(1 for v in report.values() if v["configured"])
     return {
         "channels": report,
         "configured_count": healthy,
         "total_channels": len(report),
-        "status": "ok" if healthy >= 1 else "degraded",
+        "status": "ok"
+        if all(report[ch]["usable"] for ch in research.DEFAULT_CHANNELS)
+        else "degraded",
     }
 
 

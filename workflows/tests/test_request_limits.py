@@ -9,7 +9,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as app_module
+import brain_db as brain_module
 import github_search
+from generators.seeding import seed_from_profile
+from tenant_profile import Profile
 
 HUGE = 10**20
 HALF = "\\ud83d"  # half an emoji, as JSON text
@@ -53,6 +56,8 @@ def test_a_link_id_past_64_bits_is_refused(client, page):
         ("/brain/pages", f'{{"slug":"a","title":"{HALF}","page_type":"note"}}'),
         ("/projects", f'{{"slug":"a","owner":"o","repo":"{HALF}"}}'),
         ("/webhook/test", f'{{"a": "{HALF}"}}'),
+        ("/persona/propose", f'{{"kind":"persona","content":"{HALF}"}}'),
+        ("/scan/web", f'{{"prompt": "{HALF}"}}'),
     ],
 )
 def test_half_an_emoji_is_a_422(client, brain_db, path, body):
@@ -60,6 +65,15 @@ def test_half_an_emoji_is_a_422(client, brain_db, path, body):
     assert r.status_code == 422
     assert "half a character" in r.json()["detail"]
     assert brain_db.list_tasks() == [] and brain_db.get_page("a") is None
+
+
+def test_half_an_emoji_in_a_task_result_is_a_422(client, brain_db):
+    task = brain_db.create_task("t")
+    brain_db.claim_task(task["id"])
+    body = f'{{"result": "{HALF}"}}'
+    r = client.post(f"/task/{task['id']}/result", content=body, headers=JSON)
+    assert r.status_code == 422 and "half a character" in r.json()["detail"]
+    assert brain_db.get_task(task["id"])["status"] == "active"
 
 
 def test_a_whole_emoji_is_stored(client):
@@ -103,6 +117,120 @@ def test_an_ordinary_slug_can_be_read_and_deleted(client, page, slug):
     assert page(slug).status_code == 200
     assert client.get(f"/brain/pages/{slug}").json()["slug"] == slug
     assert client.delete(f"/brain/pages/{slug}").status_code == 200
+
+
+SCHEDULE = {"id": "s", "name": "n", "kind": "morning_scan", "cron": "0 9 * * *"}
+PROJECT = {"slug": "p", "owner": "o", "repo": "r"}
+
+
+@pytest.mark.parametrize("bad", ["", " ", "a/b", ".", ".."])
+def test_an_id_no_url_can_reach_is_refused(client, page, bad):
+    page("a")
+    assert client.post("/sched", json={**SCHEDULE, "id": bad}).status_code == 422
+    assert client.post("/projects", json={**PROJECT, "slug": bad}).status_code == 422
+    tags = {"tags": ["fine", bad]}
+    assert client.post("/brain/pages/a/tags", json=tags).status_code == 422
+    assert client.get("/sched").json()["total"] == 0
+    assert client.get("/projects").json()["total"] == 0
+
+
+def test_an_ordinary_id_and_tag_can_be_deleted(client, page):
+    page("a")
+    odd = "Weekly run #1?"
+    assert client.post("/sched", json={**SCHEDULE, "id": odd}).status_code == 200
+    assert client.delete("/sched/Weekly%20run%20%231%3F").status_code == 200
+    client.post("/brain/pages/a/tags", json={"tags": [" home lab "]})
+    r = client.delete("/brain/pages/a/tags/home%20lab")
+    assert r.json() == {"tags": []}
+
+
+# ─── Fields nobody reads ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("extra", [{"paused": True}, {"kwarg": {}}])
+def test_an_unknown_schedule_field_is_refused(client, extra):
+    assert client.post("/sched", json={**SCHEDULE, **extra}).status_code == 422
+    assert client.get("/sched").json()["total"] == 0
+
+
+def test_a_misspelt_project_field_does_not_empty_the_stored_one(client):
+    client.post("/projects", json={**PROJECT, "subreddits": ["homelab"]})
+    r = client.post("/projects", json={**PROJECT, "subreddit": ["selfhosted"]})
+    assert r.status_code == 422
+    assert "homelab" in client.get("/projects/p").json()["subreddits"]
+
+
+# ─── Subreddit names ──────────────────────────────────────────────
+
+
+def test_subreddit_names_are_stored_bare(client):
+    subs = ["python", " selfhosted", "r/homelab", "/R/Python"]
+    r = client.post("/projects", json={**PROJECT, "subreddits": subs})
+    assert r.json()["subreddits"] == '["python", "selfhosted", "homelab"]'
+
+
+@pytest.mark.parametrize("sub", ["home lab", "a/b", "r/", "", "x" * 22])
+def test_a_name_no_subreddit_can_have_is_refused(client, sub):
+    r = client.post("/projects", json={**PROJECT, "subreddits": ["python", sub]})
+    assert r.status_code == 400 and "subreddit" in r.json()["detail"]
+    assert client.get("/projects").json()["total"] == 0
+
+
+def test_names_stored_by_an_older_version_are_read_bare(brain_db):
+    brain_db.upsert_project("p", "o", "r")
+    with brain_db.lock:
+        brain_db.conn.execute(
+            """UPDATE projects SET subreddits = '[" selfhosted", "r/homelab"]'"""
+        )
+        brain_db.conn.commit()
+    project = brain_db.get_project("p")
+    assert brain_module.project_list(project, "subreddits") == ["selfhosted", "homelab"]
+    assert not brain_db.add_project_subreddit("p", "homelab")
+
+
+def test_a_bad_name_in_a_profile_skips_only_that_project(brain_db):
+    raw = {
+        "seeds": {
+            "projects": [
+                {**PROJECT, "slug": "bad", "subreddits": ["home lab"]},
+                {**PROJECT, "slug": "good", "repo": "r2"},
+            ],
+            "schedules": [SCHEDULE],
+        }
+    }
+    seed_from_profile(brain_db, Profile(name="t", raw=raw))
+    assert [p["slug"] for p in brain_db.list_projects()] == ["good"]
+    assert [s["id"] for s in brain_db.list_schedules()] == ["s"]
+
+
+# ─── Web search ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/scan/web", {"prompt": "  "}),
+        ("/scan/reddit", {"topic": " "}),
+        ("/scan/github", {"topic": "\n"}),
+    ],
+)
+def test_a_blank_search_is_refused_before_it_costs_anything(
+    client, monkeypatch, path, body
+):
+    search = AsyncMock(return_value=None)
+    monkeypatch.setattr(app_module.llm, "_llm_call", search)
+    monkeypatch.setattr(app_module.reddit_search, "search_subreddits", search)
+    monkeypatch.setattr(github_search, "search_repos", search)
+    assert client.post(path, json=body).status_code == 400
+    search.assert_not_awaited()
+
+
+def test_a_failed_web_scan_says_what_stopped_it(client, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    r = client.post("/scan/web", json={"prompt": "nas"})
+    assert r.status_code == 502
+    assert r.json()["detail"].startswith("web search failed: ")
+    assert "OPENROUTER_API_KEY not set" in r.json()["detail"]
 
 
 # ─── Links ────────────────────────────────────────────────────────
