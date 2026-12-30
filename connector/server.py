@@ -347,6 +347,24 @@ def _slug_path(slug: str) -> str:
     return "/".join(quote(p, safe="") for p in parts)
 
 
+def _no_reply(exc: httpx.HTTPError, method: str, timeout: float) -> str:
+    """Why workflows gave no reply, and whether it may have done the work.
+
+    Only a failed connection means the request never arrived. After any other
+    failure a write may have landed, and sending it again would double it.
+    """
+    why = type(exc).__name__ + (f": {exc}" if str(exc) else "")
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return f"ClawRange workflows is unreachable ({why})"
+    if isinstance(exc, httpx.TimeoutException):
+        text = f"ClawRange workflows gave no answer within {timeout:g} s ({why})."
+    else:
+        text = f"The call to ClawRange workflows broke off ({why})."
+    if method != "GET":
+        text += " It may have been done: check before you send it again."
+    return text
+
+
 async def _call(
     method: str,
     path: str,
@@ -373,7 +391,7 @@ async def _call(
                 headers={"Authorization": f"Bearer {PROXY_AUTH_TOKEN}"},
             )
     except httpx.HTTPError as exc:
-        raise ToolError(f"ClawRange workflows is unreachable: {exc}") from exc
+        raise ToolError(_no_reply(exc, method, timeout)) from exc
     if r.status_code == 404:
         raise ToolError(f"Not found: {path} (the profile may not enable it)")
     if r.status_code >= 400:
