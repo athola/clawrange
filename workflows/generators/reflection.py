@@ -58,10 +58,12 @@ def _queue_reflection(brain_db, profile_name: str, reply: str | None) -> str:
     if not suggestion or suggestion.lower().startswith("none"):
         return "ok (nothing suggested)"
     try:
-        pl.propose(
+        row = pl.propose(
             brain_db, profile_name, "persona", "Reflection", suggestion, "reflect"
         )
     except ValueError as exc:
         logger.warning("persona_reflect: suggestion skipped: %s", exc)
         return f"ok (suggestion rejected: {exc})"
+    if row.get("duplicate"):
+        return f"ok (suggested again what is already {row['status']})"
     return "ok (1 proposal queued)"
