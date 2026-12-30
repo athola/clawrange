@@ -186,11 +186,13 @@ def _isolate_soul_path(tmp_path_factory, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_homelab_codes(monkeypatch):
-    """No pending Home Assistant code or send history from another test."""
-    from homelab import actions, service
+    """No pending code, send history or reused observation from another test."""
+    from homelab import actions, security_service, service
 
     monkeypatch.setattr(service, "_pending", actions.new_codes())
     monkeypatch.setattr(service, "_issued", {})
+    monkeypatch.setattr(security_service, "_codes", security_service._new_codes())
+    monkeypatch.setattr(security_service, "_last_obs", None)
 
 
 @pytest.fixture(autouse=True)

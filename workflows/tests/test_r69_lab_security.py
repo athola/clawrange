@@ -100,7 +100,6 @@ async def test_a_rollback_code_never_undoes_a_later_change(brain_db):
         codes.append(text.split("5 minutes: ")[1][:6])
         return True
 
-    security_service.reset()
     now = NOW
 
     async def propose(**change):
@@ -123,4 +122,3 @@ async def test_a_rollback_code_never_undoes_a_later_change(brain_db):
         await security_service.confirm(brain_db, cfg, rollback, now=now)
     kept = security_service.load_settings(brain_db)["ignore_entities"]
     assert kept == [first, second]
-    security_service.reset()

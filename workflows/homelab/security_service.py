@@ -50,13 +50,6 @@ _codes = _new_codes()
 _last_obs: tuple[HomelabConfig, Any] | None = None
 
 
-def reset() -> None:
-    """Forget pending codes, the send history and the reused observation."""
-    global _codes, _last_obs
-    _codes = _new_codes()
-    _last_obs = None
-
-
 async def _observe(cfg: HomelabConfig, now: datetime):
     """A live observation, or the last one if it is under OBS_REUSE old.
 
