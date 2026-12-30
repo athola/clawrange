@@ -588,6 +588,9 @@ def test_watch_target_rejects_non_positive_great_price():
 
     with pytest.raises(ValueError, match="great_price"):
         WatchTarget(name="x", query="x", category="gpu", great_price=0)
+    for size in ("24", True, 0, -8, 24.5):
+        with pytest.raises(ValueError, match="memory"):
+            WatchTarget("x", "x", "gpu", great_price=1.0, memory_gb=size)
 
 
 def test_unknown_shipping_is_not_insane():

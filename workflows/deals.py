@@ -28,6 +28,9 @@ GREAT_UNDER_MEDIAN = 0.20
 INSANE_UNDER_MEDIAN = 0.40
 # Medians from fewer observations are too noisy to act on.
 MIN_HISTORY_SAMPLES = 8
+# A listing already reported is reported again at this share of the price it
+# was last reported at, or less.
+RESEND_AT = 0.90
 # Default share of max_price_great under which a listing is assumed to be
 # a scam, typo or accessory; profiles override it with `too_good_share`.
 # max_price_great is already a great price, so half of it is rarely real.
@@ -65,6 +68,34 @@ _GB_RE = re.compile(r"\b(\d{1,3})\s?gb\b", re.IGNORECASE)
 # "$1,049.99", "USD 499", "$1.2k". The k must end the word ("$900 K80").
 AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+(?=[kK]\b)|\.\d{2})?(?:[kK]\b)?"
 _PRICE_RE = re.compile(rf"(?:\$|\bUSD\s?)\s?(?P<amount>{AMOUNT})")
+# What makes a dollar amount something other than a price in US dollars: a
+# discount, a credit, a monthly rate or another currency. Read from the text
+# just before and just after the amount.
+_NOT_A_PRICE_BEFORE = re.compile(
+    r"\b(?:sav(?:e[sd]?|ings?)(?:\s+(?:you|up|to|of|an?|extra|additional|over)){0,3}"
+    r"[\s:]*|(?:CDN|CA?|AU?|NZ|HK|SG?|MX|NT|R)|(?:CAD|AUD|NZD|HKD|SGD|MXN)\s?)$",
+    re.IGNORECASE,
+)
+_NOT_A_PRICE_AFTER = re.compile(
+    r"(?:\s*|-)(?:off\b(?![\s-]*lease)|(?:/\s*|per\s+|a\s+)mo(?:nth)?\b|monthly\b"
+    r"|(?:CAD|CDN|AUD|NZD|HKD|SGD|MXN)\b"
+    # Up to two words of brand or kind: "$50 Best Buy gift card".
+    r"|(?:(?!(?:with|after|before|plus|and|or|no|via|using|free|get|for|by|in"
+    r"|at|on|from|shipped|includ\w*)\b)\w[\w-]*\s+){0,2}"
+    r"(?:gift\s?cards?|gc|rebates?|credit(?!\s+card)|coupon|discount|savings)\b)",
+    re.IGNORECASE,
+)
+# The amount is a price, but not what this listing asks in total.
+_OLD_PRICE_BEFORE = re.compile(
+    r"\b(?:was|reg(?:ular(?:ly)?)?|orig(?:inal(?:ly)?)?|msrp|retail|list\s+price)"
+    r"\b\.?(?:\s+price)?[\s:]*$",
+    re.IGNORECASE,
+)
+_PER_ITEM_AFTER = re.compile(
+    r"(?:\s+(?:shipped|obo))?(?:[\s/]*(?:each|ea|apiece)"
+    r"|\s*(?:/|per\s)\s*(?:TB|GB|card|unit|piece|pc|stick|drive))\b",
+    re.IGNORECASE,
+)
 
 
 # How much the stack wants a target, apart from price. Orders deals inside
@@ -116,6 +147,14 @@ class WatchTarget:
                 f"target '{self.name}' great_price must be positive, "
                 f"got {self.great_price!r}"
             )
+        # A quoted size would load and then fail on the first title that
+        # states one, which can be days later.
+        size = self.memory_gb
+        if size is not None and (type(size) is not int or size <= 0):
+            raise ValueError(
+                f"target '{self.name}' memory size must be a positive whole "
+                f"number of GB, got {size!r}"
+            )
 
     @property
     def too_good_floor(self) -> float:
@@ -136,6 +175,11 @@ class Listing:
     # The source quotes shipping apart from price (eBay), so shipping=None
     # means unknown rather than included. Feed posts state one price.
     shipping_itemized: bool = False
+
+    def __post_init__(self) -> None:
+        # Titles are untrusted; a line break in one would add a line of its
+        # own to the buy-read prompt.
+        self.title = " ".join(self.title.split())
 
     @property
     def shipping_unknown(self) -> bool:
@@ -166,6 +210,7 @@ class Deal:
     history_samples: int = 0
     ref: str = ""
     pct_below_parts: float | None = None
+    reported_at: float | None = None  # its price in an earlier report
 
     @property
     def tags(self) -> list[str]:
@@ -191,15 +236,37 @@ class Deal:
         return "system"
 
 
-def parse_price(text: str) -> float | None:
-    """First dollar amount in free text (feed titles), or None."""
-    m = _PRICE_RE.search(text)
-    if not m:
-        return None
+def _amount(m: re.Match[str]) -> float:
     amount = m.group("amount").replace(",", "").lower()
     if amount.endswith("k"):
         return round(float(amount[:-1]) * 1000, 2)
     return float(amount)
+
+
+def prices_in(text: str) -> set[float | None]:
+    """The distinct prices named in free text, discounts and the like left out.
+
+    None stands for a price that is not what the listing asks in total: the
+    old price ("was $900") or the price of one item of several ("$700 each").
+    """
+    prices: set[float | None] = set()
+    for m in _PRICE_RE.finditer(text):
+        before, after = text[max(0, m.start() - 40) : m.start()], text[m.end() :]
+        if _NOT_A_PRICE_BEFORE.search(before) or _NOT_A_PRICE_AFTER.match(after):
+            continue
+        partial = _OLD_PRICE_BEFORE.search(before) or _PER_ITEM_AFTER.match(after)
+        prices.add(None if partial else _amount(m))
+    return prices
+
+
+def parse_price(text: str) -> float | None:
+    """What free text (a feed title or post) asks, when it names one price.
+
+    A text with several ("M2 Max $1299, M2 Ultra $2499") is a roundup: the
+    first may be another model's, so it gives None.
+    """
+    prices = prices_in(text)
+    return prices.pop() if len(prices) == 1 else None
 
 
 def _squash(text: str) -> str:
@@ -430,6 +497,10 @@ def stale_observation(row: dict, targets: list[WatchTarget]) -> bool:
     title = row.get("title") or ""
     if not title:
         return False
+    # Recorded when "$800 off" was still read as a price.
+    if row["price"] in map(_amount, _PRICE_RE.finditer(title)):
+        if row["price"] != parse_price(title):
+            return True
     listing = Listing(row["source"], row["listing_id"], title, "", row["price"])
     matched = match_target(listing, targets)
     return matched is None or matched.name != target.name
@@ -537,6 +608,8 @@ def _deal_lines(d: Deal) -> list[str]:
         if d.pct_below_target >= 0
         else f"{-d.pct_below_target:.0%} over ${d.target.great_price:,.0f} great price",
     ]
+    if d.reported_at is not None:
+        facts.append(f"was ${d.reported_at:,.0f} when last reported")
     if d.pct_below_median is not None:
         facts.append(
             f"{d.pct_below_median:.0%} under 30d median ({d.history_samples} seen)"
@@ -585,11 +658,19 @@ def _tier_sections(clean: list[Deal], flagged: list[Deal]) -> list[str]:
     return lines
 
 
-def _closest_misses(misses: list[tuple[Listing, WatchTarget]]) -> list[str]:
-    """What the report says instead of deals when nothing beat a target."""
+def _closest_misses(
+    misses: list[tuple[Listing, WatchTarget]], still_live: int
+) -> list[str]:
+    """What the report says instead of deals when there is no new one."""
     from rundown import _clean_title, _escape_md
 
-    lines = ["No listing beat a target today."]
+    if still_live:
+        live = "1 deal already reported is"
+        if still_live > 1:
+            live = f"{still_live} deals already reported are"
+        lines = [f"No new deal today: {live} still live."]
+    else:
+        lines = ["No listing beat a target today."]
     if misses:
         lines.append("Closest:")
         for listing, target in misses[:MAX_MISSES]:
@@ -631,8 +712,12 @@ def render_report(
     more: dict[str, int] | None = None,
     goal: str = "",
     title: str = "Deal rundown",
+    still_live: int = 0,
 ) -> str:
-    """Render the daily deal rundown. Never returns an empty report."""
+    """Render the daily deal rundown. Never returns an empty report.
+
+    `still_live` counts today's deals left out because an earlier report
+    had them."""
 
     from rundown import _escape_md, link_refs, report_header, setup_lines
 
@@ -671,7 +756,7 @@ def render_report(
         lines.append("")
 
     if not clean and not flagged:
-        lines += _closest_misses(misses)
+        lines += _closest_misses(misses, still_live)
 
     if leads:
         lines += _lead_lines(leads)

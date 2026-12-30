@@ -445,6 +445,7 @@ class BrainDB:
                 external_id  TEXT NOT NULL,
                 project_slug TEXT,
                 seen_at      TEXT NOT NULL,
+                price        REAL,  -- what a deal cost when it was reported
                 PRIMARY KEY(kind, external_id, project_slug)
             );
 
@@ -646,6 +647,10 @@ class BrainDB:
                 "ALTER TABLE deal_observations ADD COLUMN title TEXT NOT NULL"
                 " DEFAULT ''"
             )
+        # Marks from before the price was kept stay valid without one.
+        seen_cols = {r[1] for r in conn.execute("PRAGMA table_info(scan_cache)")}
+        if "price" not in seen_cols:
+            conn.execute("ALTER TABLE scan_cache ADD COLUMN price REAL")
         # The promotion window, apart from the totals the digest shows. It
         # starts where the old rule counted from: the first hit.
         sub_cols = {r[1] for r in conn.execute("PRAGMA table_info(subreddit_stats)")}
@@ -1658,15 +1663,28 @@ class BrainDB:
     # ─── Scan Cache (dedup) ─────────────────────────────────────
 
     def mark_seen(
-        self, kind: str, external_id: str, project_slug: str | None = None
+        self,
+        kind: str,
+        external_id: str,
+        project_slug: str | None = None,
+        price: float | None = None,
     ) -> None:
+        # Without a project every call adds a row: NULLs never conflict.
         self._conn.execute(
             """INSERT OR IGNORE INTO scan_cache (kind, external_id,
-               project_slug, seen_at)
-               VALUES (?, ?, ?, ?)""",
-            (kind, external_id, project_slug, utcnow_iso()),
+               project_slug, seen_at, price)
+               VALUES (?, ?, ?, ?, ?)""",
+            (kind, external_id, project_slug, utcnow_iso(), price),
         )
         self._conn.commit()
+
+    def seen_price(self, kind: str, external_id: str) -> float | None:
+        """The lowest price this item was marked seen at, None if none is known."""
+        row = self._conn.execute(
+            "SELECT MIN(price) FROM scan_cache WHERE kind=? AND external_id=?",
+            (kind, external_id),
+        ).fetchone()
+        return row[0]
 
     def is_seen(
         self, kind: str, external_id: str, project_slug: str | None = None

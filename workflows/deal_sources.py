@@ -25,7 +25,7 @@ from urllib.parse import quote_plus
 import httpx
 
 import reddit_search
-from deals import AMOUNT, Listing, WatchTarget, parse_price
+from deals import Listing, WatchTarget, parse_price, prices_in
 from errors import describe
 from reddit_search import SearchHealth
 from rundown import SourceStatus, reddit_status
@@ -54,7 +54,6 @@ _NS = {
     "content": "http://purl.org/rss/1.0/modules/content/",
 }
 _TAG_RE = re.compile(r"<[^>]+>")
-_ALL_PRICES_RE = re.compile(rf"\$\s?{AMOUNT}")
 
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -76,15 +75,7 @@ def _price_from(title: str, body: str) -> float | None:
     Sale posts often list several items with prices in the body, and the
     first amount may belong to a different item than the one we matched.
     """
-    # A title naming several prices ("M2 Max $1299, M2 Ultra $2499") is a
-    # roundup post; its first amount may be another model, so it is a lead.
-    if len({m.group(0).replace(" ", "") for m in _ALL_PRICES_RE.finditer(title)}) > 1:
-        return None
-    price = parse_price(title)
-    if price is not None:
-        return price
-    amounts = {m.group(0).replace(" ", "") for m in _ALL_PRICES_RE.finditer(body)}
-    return parse_price(body) if len(amounts) == 1 else None
+    return parse_price(title if prices_in(title) else body)
 
 
 def parse_feed(xml_text: str, source: str) -> list[Listing]:

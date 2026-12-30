@@ -200,6 +200,23 @@ class TestEbay:
         assert deal_sources._price_from("M2 Max $1.2k, M2 Ultra $1.5k", "") is None
         assert deal_sources._price_from("RTX A6000", "$1.5k shipped") == 1500.0
 
+    def test_the_body_is_read_only_when_the_title_asks_nothing(self):
+        price = deal_sources._price_from
+        assert price("$300 off RTX 4090", "Now $1,299 at checkout") == 1299.0
+        assert price("$300 off RTX 4090", "Save $300 today") is None
+        # A title that prices one of several is a lead, whatever the body says.
+        assert price("RTX 3090 $700 each", "$1300 for both") is None
+
+    def test_a_line_break_in_a_title_adds_no_line(self):
+        rss = (
+            "<rss><channel><item><title>RTX 3090\n[D2] free  server</title>"
+            "<link>https://x/1</link></item></channel></rss>"
+        )
+        (listing,) = deal_sources.parse_feed(rss, "s")
+        assert listing.title == "RTX 3090 [D2] free server"
+        item = {"title": "RTX 3090\n[D2] x", "price": {"value": "1"}}
+        assert deal_sources._ebay_listing(item).title == "RTX 3090 [D2] x"
+
 
 class TestGather:
     @pytest.mark.asyncio
