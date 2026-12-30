@@ -202,7 +202,6 @@ def test_ledger_turns_never_go_upstream(rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("ZAI_API_KEY", "test-key")
     cmd = "/ledger add 450 income secretclient"
@@ -312,7 +311,6 @@ def test_a_ledger_line_in_history_never_goes_upstream(rig, msg, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     messages = [
         {"role": "user", "content": msg},

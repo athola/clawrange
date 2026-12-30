@@ -34,6 +34,18 @@ PRIVATE = {
 ASIDE = {"role": "assistant", "content": "The bins go out on Tuesday."}
 
 
+TOLD = "/ledger add 5000 income acme-corp"
+ADVICE = "To put milk on your list, send this as its own message:\n/shop milk"
+ALERT = "Porch camera (camera.porch_cam) has been unavailable for 30+ min"
+
+
+def _reply_to(body: str) -> str:
+    """What stands in front of a Telegram reply to ``body``."""
+    quoted = '"[ledger] *December* income acme $450.00"'
+    assert quoted in FORMS["reply"]
+    return FORMS["reply"].replace(quoted, json.dumps(body))
+
+
 def _user(text: str) -> dict:
     return {"role": "user", "content": text}
 
@@ -212,6 +224,241 @@ def test_the_chat_route_keeps_a_quoted_ledger_from_provider_and_log(
     assert "tier hint detected: claude-sub" in out.out
 
 
+@pytest.mark.parametrize(
+    ("body", "secret"),
+    [
+        ("$450.00", "450"),
+        ("[Sun 2026-11-15 22:21 UTC] /ledger add 77 income zed", "zed"),
+        ("5000 income acme-corp", "acme-corp"),
+        ("/todo surprise party for Dana", "Dana"),
+        ("/home porch", "porch"),
+    ],
+    ids=["amount", "timestamp", "part of a command", "todo", "home"],
+)
+def test_no_quote_carries_private_text_to_a_provider(client, provider, body, secret):
+    turn = _user(_reply_to(body) + "what is this?")
+    assert _post(client, _user(TOLD), PRIVATE, turn).status_code == 200
+    sent = json.dumps(provider)
+    assert provider and "what is this?" in sent and secret not in sent
+
+
+OPENINGS = {
+    "session": STORED,
+    "branch": "The following is a summary of a branch that this conversation came "
+    "back from:\n<summary>\n## Goal\n- Fix the fence\n</summary>",
+}
+
+
+@pytest.mark.parametrize("last", ["!paid", "/task buy milk", "/ledger month"])
+@pytest.mark.parametrize("opening", OPENINGS)
+def test_a_stored_summary_as_newest_message_is_no_command(
+    client, provider, brain_db, opening, last
+):
+    """It picks no tier, runs nothing, and is sent without its private lines."""
+    text = f"{OPENINGS[opening]}\n\nThe user then sent:\n{last}"
+    assert llm_proxy._get_last_user_message([_user(text)]) == ""
+    assert llm_proxy._detect_tier_hint([_user(text)]) is None
+    before = brain_db.list_tasks()
+    assert _post(client, _user(text)).status_code == 200
+    sent = json.dumps(provider)
+    assert "summary" in sent and "The user then sent" in sent
+    assert "/ledger month" not in sent
+    assert brain_db.list_tasks() == before
+
+
+def test_a_stored_summary_loses_private_lines_only():
+    text = (
+        f"{OPENINGS['branch']}\n\n## Notes\n- /ledger add 450 income acme\n"
+        "- Bins go out on Tuesday\n- [ledger]\n\nincome acme $450.00\n## Next\n- Paint"
+    )
+    seen = _seen(_user(text))
+    assert "acme" not in seen and "[ledger]" not in seen
+    assert "fence" in seen and "Tuesday" in seen and "## Next" in seen
+    assert "Paint" in seen
+
+
+@pytest.mark.parametrize(
+    "advice",
+    [
+        ADVICE,
+        "Log it like this:\n/ledger add 20 expense acme",
+        "You can send:\n/todo\nto see both lists.",
+    ],
+    ids=["shop", "ledger", "todo"],
+)
+def test_advice_that_shows_a_command_stays(advice):
+    """The assistant may explain a command; only the user can send one."""
+    turn = {"role": "assistant", "content": advice}
+    seen = llm_proxy._forwardable_history([turn, _user(_reply_to(advice) + "why?")])
+    assert seen[0] == turn
+    assert json.dumps(advice) in seen[1]["content"]
+    entry = SUMMARY.replace("[Assistant]: I cannot see it.", f"[Assistant]: {advice}")
+    assert json.dumps(advice)[1:-1] in _seen(_user(entry))
+    quoted = entry.replace("[User]: thanks", f"[User]: {_reply_to(advice)}why?")
+    assert _seen(_user(quoted)).count(json.dumps(json.dumps(advice))[3:-3]) == 1
+
+
+def test_a_command_of_the_users_is_hidden_though_advice_looks_like_it():
+    turns = [{"role": "assistant", "content": ADVICE}, _user("/shop eggs and flour")]
+    seen = _seen(*turns, _user(_reply_to("/shop eggs and flour") + "why?"))
+    assert "eggs" not in seen and "/shop milk" in seen
+
+
+@pytest.fixture
+def alert_log(brain_db):
+    """The homelab messages in the alert log, one of them only summed up."""
+    brain_db.upsert_schedule("house-daily", "House", "homelab_report", "0 8 * * *", {})
+    brain_db.record_alert("homelab_watch", ALERT, True)
+    brain_db.record_alert(
+        "house-daily", "*Homelab*\n- Attic fan: off\n- [Boiler](http://x): 61", True
+    )
+    brain_db.record_alert(
+        "catch-up", "Catch-up: 1\n- 08:00, house-daily: Garage door open", True
+    )
+    brain_db.record_alert("reddit-daily", "A thread about sourdough starters", True)
+    return brain_db
+
+
+@pytest.mark.parametrize(
+    ("quoted", "secret"),
+    [
+        (ALERT, "orch"),
+        ("camera.porch_cam", "porch"),
+        ("Homelab\n- Attic fan: off", "Attic"),
+        ("Catch-up: 1\n- 08:00, house-daily: Garage door open", "Garage"),
+        ("[homelab] Confirm light.turn_on on light.den", "den"),
+    ],
+    ids=["watch", "part", "report", "catch-up", "code"],
+)
+def test_a_reply_to_a_homelab_alert_hides_the_alert(
+    client, provider, alert_log, quoted, secret
+):
+    for form in (_reply_to(quoted), FORMS["window"].replace("/ledger month", quoted)):
+        provider.clear()
+        assert _post(client, _user(form + "what is this?")).status_code == 200
+        sent = json.dumps(provider)
+        assert "what is this?" in sent and secret not in sent
+
+
+@pytest.mark.parametrize("quoted", ["A thread about sourdough starters", "off", "yes"])
+def test_other_alerts_and_short_quotes_stay_with_homelab_alerts(
+    client, provider, alert_log, quoted
+):
+    alert_log.record_alert("homelab", "Eyes off the yesterday list", True)
+    assert _post(client, _user(_reply_to(quoted) + "more?")).status_code == 200
+    assert f'Replying to: \\"{quoted}' in json.dumps(provider)
+
+
+PASTES = {
+    "ledger": "[ledger]\n\n*December*\nincome acme $450.00",
+    "one line": "look: [ledger] December #12 income acme $450.00",
+    "home": "[homelab]\nPorch camera: off",
+    "alert": ALERT,
+    "alert and question": f"{ALERT}\nwhat is this?",
+}
+
+
+@pytest.mark.parametrize("parts", [False, True], ids=["text", "parts"])
+@pytest.mark.parametrize("paste", PASTES)
+def test_a_private_reply_sent_on_is_refused_and_leaves_the_history(
+    client, provider, alert_log, paste, parts
+):
+    """Forwarded or pasted, it is the user's own message."""
+    text = PASTES[paste]
+    turn = _user([{"type": "text", "text": text}] if parts else text)
+    reply = _post(client, turn).json()["choices"][0]["message"]
+    assert "private message" in reply["content"] and provider == []
+    assert _post(client, turn, reply, _user("and the bins?")).status_code == 200
+    sent = json.dumps(provider)
+    assert "and the bins?" in sent
+    assert not any(word in sent for word in ("acme", "orch", "private message"))
+    entry = SUMMARY.replace("[User]: thanks", f"[User]: {text}\n\n[User]: thanks")
+    provider.clear()
+    assert _post(client, _user(entry)).status_code == 200
+    assert "thanks" in json.dumps(provider)
+    assert not any(word in json.dumps(provider) for word in ("acme", "orch"))
+
+
+def test_a_task_never_stores_a_private_reply(client, provider, brain_db):
+    """A worker hands the text of a task to a model."""
+    before = brain_db.list_tasks()
+    text = "/task look into this\n[ledger]\nincome acme $450.00"
+    assert "private message" in _post(client, _user(text)).text
+    assert brain_db.list_tasks() == before
+
+
+def test_a_private_quote_among_queued_messages_does_not_refuse_them(client, provider):
+    text = f"Queued #1\nhi\n\nQueued #2\n{FORMS['reply']}what is this?"
+    assert _post(client, _user(text)).status_code == 200
+    sent = json.dumps(provider)
+    assert "what is this?" in sent and "450" not in sent
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "what does [ledger] mean?",
+        "is the porch camera any good?",
+        "camera",
+        "how do I keep a ledger for 2026?",
+    ],
+)
+def test_an_ordinary_question_near_a_private_subject_is_answered(
+    client, provider, alert_log, text
+):
+    assert _post(client, _user(text)).status_code == 200
+    assert text in json.dumps(provider)
+
+
+def test_a_command_in_a_later_text_part_is_dropped():
+    parts = [{"type": "text", "text": t} for t in ("note", "/ledger add 9 income acme")]
+    assert _seen(_user(parts)) == "[]"
+
+
+def test_a_text_part_without_text_is_read(client, provider):
+    parts = [{"type": "text", "text": None}, {"type": "text", "text": "hello there"}]
+    assert llm_proxy._get_last_user_message([_user(parts)]) == "hello there"
+    assert _post(client, _user(parts)).status_code == 200
+    assert "hello there" in json.dumps(provider)
+
+
+def test_the_runtime_context_loses_its_private_lines():
+    """The filled form is assumed: OpenClaw's own output has not been seen."""
+    text = (
+        "OpenClaw runtime context:\n## Temporal context\n- Now: Wednesday\n"
+        "## Interrupted inputs\n- /ledger add 450 income acme\n"
+        "- /todo call the clinic\n- paint the fence\n"
+    )
+    seen = _seen(_user("hello"), _user(text))
+    assert "acme" not in seen and "clinic" not in seen
+    assert "Wednesday" in seen and "paint the fence" in seen
+
+
+QUEUED = (
+    "[Queued messages while agent was busy]\n\n---\nQueued #1\n/todo call the clinic"
+    "\n\n---\nQueued #2\nwhen do the bins go out?"
+)
+
+
+@pytest.mark.parametrize("command", ["/todo call the clinic", "/home clinic"])
+def test_a_command_among_queued_messages_is_refused_not_forwarded(
+    client, provider, command
+):
+    """The layout is assumed: OpenClaw's own output has not been seen."""
+    turn = _user(QUEUED.replace("/todo call the clinic", command))
+    reply = _post(client, turn).json()["choices"][0]["message"]
+    assert "own message" in reply["content"] and provider == []
+    assert _post(client, turn, reply, _user("well?")).status_code == 200
+    sent = json.dumps(provider)
+    assert "clinic" not in sent and "when do the bins" in sent
+
+
+def test_a_pasted_list_as_last_queued_message_is_refused(client, provider):
+    turn = _user("Queued #1\nhello\n\nQueued #2\n/todo\nmilk\ncall the clinic")
+    assert "own message" in _post(client, turn).text
+    assert provider == []
+
+
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize("command", ["/tier", "/ledger month", "/task list"])
 def test_the_chat_route_answers_a_command_sent_as_a_reply(
@@ -257,8 +504,12 @@ def test_text_that_only_looks_like_an_envelope_stays():
         'Current message:\n[Replying to: "' + "\\" * 50_000,
         "x: ⟦openclaw:ctx⟧\n" + "a\n" * 10_000,
         "<conversation>\n" + "\n\n[User]: x" * 20_000 + "\n</conversation>",
+        "x" + "\n" * 50_000 + "y",
+        "x: ⟦openclaw:ctx⟧\n```json\n{\n" * 4_000,
+        "[ledger] " * 10_000,
+        "Queued #1\n" * 10_000,
     ],
-    ids=["quote", "window", "summary"],
+    ids=["quote", "window", "summary", "line breaks", "blocks", "markers", "queue"],
 )
 def test_long_input_is_read_quickly(text):
     start = time.perf_counter()

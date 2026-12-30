@@ -61,14 +61,22 @@ def _error_code(resp: httpx.Response) -> str:
     return code if isinstance(code, str) else ""
 
 
-def _bridge_skip(resp: httpx.Response) -> str | None:
+# The request does not fit the model: another tier may take it, and this one
+# is healthy.
+TOO_LONG = "conversation too long"
+_TOO_LONG_RE = re.compile(r"context[ _-]?(?:length|window)|prompt is too long", re.I)
+
+
+def _skip_reason(resp: httpx.Response) -> str | None:
     """Reason to skip this tier once without counting a failure, if any."""
+    if resp.status_code in (400, 413) and _TOO_LONG_RE.search(resp.text):
+        return TOO_LONG
     return _BRIDGE_SKIP.get(_error_code(resp))
 
 
 def _classify_failure(resp: httpx.Response) -> str:
     """Short operator-facing cause for a non-200 provider reply."""
-    if reason := _BRIDGE_REASONS.get(_error_code(resp)):
+    if reason := _skip_reason(resp) or _BRIDGE_REASONS.get(_error_code(resp)):
         return reason
     msg = ""
     try:

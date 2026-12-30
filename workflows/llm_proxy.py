@@ -17,13 +17,14 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+import alert_catchup
 import auth
 import chat_commands
 import embeddings
@@ -141,17 +142,14 @@ def _wrap_json_as_sse(json_response: JSONResponse) -> StreamingResponse:
     )
 
 
-# OpenClaw 2026.8+ appends a separate user message carrying runtime context
-# (temporal context, interrupted inputs) after the real one.
-_RUNTIME_CONTEXT_PREFIX = "openclaw runtime context:"
-
-
 def _content_text(content: object) -> str:
-    """A message's text: the string itself, or its text parts joined."""
+    """A message's text: the string itself, or its text parts, one per line so
+    that a command which starts a part starts a line too."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+        texts = [b.get("text") for b in content if isinstance(b, dict)]
+        return "\n".join(str(text) for text in texts if text)
     return ""
 
 
@@ -160,17 +158,9 @@ def _user_texts(messages: list[dict]):
     for msg in reversed(messages):
         if msg.get("role") != "user":
             continue
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            content = " ".join(
-                b.get("text", "") for b in content if isinstance(b, dict)
-            )
-        if not isinstance(content, str):
-            yield ""
-            continue
-        if content.lstrip().lower().startswith(_RUNTIME_CONTEXT_PREFIX):
-            continue
-        yield content
+        text = _content_text(msg.get("content"))
+        if not openclaw_envelope.is_runtime_context(text):
+            yield text
 
 
 def _get_last_user_message(messages: list[dict]) -> str:
@@ -188,14 +178,34 @@ def _get_last_user_message(messages: list[dict]) -> str:
 # ─── Single-Tier Attempt ─────────────────────────────────────────
 
 
-# Replies held back as deferrals, with the tier each came from.
-Deferred = list[tuple[str, JSONResponse]]
+# (tier name, seconds until its rate limit resets, None when unknown)
+RateLimits = list[tuple[str, int | None]]
 
 
-def _count_failure(tier_name: str, reasons: dict[str, str], reason: str) -> None:
-    """Count a failure and keep why, for the background path too."""
+@dataclass
+class _ChatRun:
+    """One chat request on its way through the tiers, and what came of it.
+
+    ``forced_tier`` is the tier the message named. ``failures`` and
+    ``resets`` hold each tier's reason and rate limit, ``deferred`` the
+    replies held back as deferrals, with the tier each came from."""
+
+    body: dict
+    forced_tier: str | None = None
+    status_msg_id: int | None = None
+    failures: dict[str, str] = field(default_factory=dict)
+    resets: RateLimits = field(default_factory=list)
+    deferred: list[tuple[str, JSONResponse]] = field(default_factory=list)
+
+
+def _count_failure(
+    tier_name: str, reasons: dict[str, str], reason: str, kept: str = ""
+) -> None:
+    """Count a failure and say why. ``kept`` is the reason the breaker and the
+    background path show, when it can be more exact than the user's."""
     llm._record_failure(tier_name)
-    reasons[tier_name] = llm._tier_failure_reason[tier_name] = reason
+    reasons[tier_name] = reason
+    llm._tier_failure_reason[tier_name] = kept or reason
 
 
 def _clean_choices(data: dict) -> None:
@@ -214,12 +224,10 @@ def _clean_choices(data: dict) -> None:
 
 
 def _accept_reply(
-    tier_name: str,
-    resp: httpx.Response,
-    reasons: dict[str, str],
-    deferred: Deferred | None,
+    tier_name: str, resp: httpx.Response, run: _ChatRun
 ) -> JSONResponse | None:
     """The reply in a 200, or None when it is garbled, empty or a deferral."""
+    reasons = run.failures
     data = resp.json()
     _clean_choices(data)
     first_msg = data.get("choices", [{}])[0].get("message", {})
@@ -262,9 +270,8 @@ def _accept_reply(
         # was just bad. Tripping the circuit breaker would lock out a
         # working provider and force expensive paid-tier fallback.
         reasons[tier_name] = "non-answer reply"
-        if deferred is not None:
-            data["_clawrange_tier"] = tier_name
-            deferred.append((tier_name, JSONResponse(content=data)))
+        data["_clawrange_tier"] = tier_name
+        run.deferred.append((tier_name, JSONResponse(content=data)))
         return None
 
     llm._record_success(tier_name)
@@ -276,10 +283,8 @@ def _accept_reply(
     return JSONResponse(content=data)
 
 
-def _note_rate_limit(
-    tier_name: str, resp: httpx.Response, reasons: dict[str, str]
-) -> tuple[str, int | None]:
-    """Close the tier until its reset; returns (tier_name, reset_seconds)."""
+def _note_rate_limit(tier_name: str, resp: httpx.Response, run: _ChatRun) -> None:
+    """Close the tier until its reset."""
     reset_seconds = provider_errors._get_reset_seconds(resp)
     llm._record_rate_limit(tier_name, reset_seconds)
     llm._tier_failure_reason[tier_name] = "rate-limited"
@@ -293,20 +298,20 @@ def _note_rate_limit(
         pass
     reset = provider_errors._get_reset_info(resp)
     detail = provider_errors._get_rate_limit_detail(resp)
-    reasons[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
-    llm._background_notify(
+    run.failures[tier_name] = "rate-limited" + (f", resets {reset}" if reset else "")
+    run.resets.append((tier_name, reset_seconds))
+    llm._log_tier_event(
         tier_name,
         f"Rate limited on {tier_name}"
         + (f"\nResets {reset}" if reset else "")
         + (f"\n{detail}" if detail else ""),
     )
-    return tier_name, reset_seconds
 
 
 def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -> None:
-    """Any other status: a one-off bridge skip, or a counted failure."""
-    if skip := provider_errors._bridge_skip(resp):
-        # The tier works; this one reply did not. No breaker hit.
+    """Any other status: a one-off skip, or a counted failure."""
+    if skip := provider_errors._skip_reason(resp):
+        # The tier works; this one request did not. No breaker hit.
         print(f"[PROXY] {tier_name}: {skip}: {resp.text[:200]}", flush=True)
         reasons[tier_name] = skip
         return
@@ -317,9 +322,9 @@ def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -
         provider_errors._BRIDGE_REASONS.get(
             provider_errors._error_code(resp), f"HTTP {resp.status_code}"
         ),
+        kept=provider_errors._classify_failure(resp),
     )
-    llm._tier_failure_reason[tier_name] = provider_errors._classify_failure(resp)
-    llm._background_notify(
+    llm._log_tier_event(
         tier_name,
         f"Error on {tier_name} (HTTP {resp.status_code}): {resp.text[:200]}",
     )
@@ -347,65 +352,50 @@ async def _call_tier(
         )
     except TimeoutError:
         _count_failure(tier_name, reasons, f"no reply within {llm.PROVIDER_TIMEOUT}s")
-        llm._background_notify(tier_name, f"Timeout on {tier_name}")
+        llm._log_tier_event(tier_name, f"Timeout on {tier_name}")
         return None
 
 
-async def _try_single_tier(
-    tier: dict,
-    body: dict,
-    status_msg_id: int | None = None,
-    failures: dict[str, str] | None = None,
-    forced: bool = False,
-    deferred: Deferred | None = None,
-) -> tuple[JSONResponse | None, tuple[str, int | None] | None]:
-    """Attempt one provider tier. Returns (response, rate_limit_info).
-
-    On success: (JSONResponse, None)
-    On rate limit: (None, (tier_name, reset_seconds))
-    On other failure: (None, None)
-
-    When ``failures`` is given, a failed attempt stores a short reason under
-    the tier name, so the caller can say what actually went wrong.
+async def _try_single_tier(tier: dict, run: _ChatRun) -> JSONResponse | None:
+    """The reply of one tier, or None with the reason in ``run``.
 
     The half-open breaker probe is claimed here, right before the call: a
     tier that waits behind the preferred one must not hold it, and another
-    request may have taken it in the meantime. ``forced`` (the message named
-    this tier) tries it even while its breaker is open. A reply that reads as
-    a deferral counts as no answer, but is kept in ``deferred``.
+    request may have taken it in the meantime. A tier the message named is
+    tried even while its breaker is open. A reply that reads as a deferral
+    counts as no answer, but is kept in ``run.deferred``.
     """
     tier_name = tier["name"]
     provider_config = llm.CONFIG["providers"][tier["provider"]]
     api_key = os.getenv(provider_config["env_key"], "")
-    reasons = failures if failures is not None else {}
+    reasons = run.failures
 
-    if not forced and llm._circuit_open(tier_name):
+    if not run.forced_tier and llm._circuit_open(tier_name):
         reasons[tier_name] = llm._breaker_open_reason(tier_name)
-        return None, None
+        return None
 
-    if status_msg_id:
+    if run.status_msg_id:
         llm._spawn_background(telegram.send_typing())
         llm._spawn_background(
-            telegram.edit_status(status_msg_id, f"\u23f3 {tier['description']}")
+            telegram.edit_status(run.status_msg_id, f"\u23f3 {tier['description']}")
         )
 
     try:
-        resp = await _call_tier(tier, body, api_key, reasons)
+        resp = await _call_tier(tier, run.body, api_key, reasons)
         if resp is None:
-            return None, None
+            return None
         if resp.status_code == 200:
-            return _accept_reply(tier_name, resp, reasons, deferred), None
+            return _accept_reply(tier_name, resp, run)
         if provider_errors._is_rate_limited(resp):
-            return None, _note_rate_limit(tier_name, resp, reasons)
-        _note_error(tier_name, resp, reasons)
-        return None, None
+            _note_rate_limit(tier_name, resp, run)
+        else:
+            _note_error(tier_name, resp, reasons)
+        return None
 
     except httpx.HTTPError as exc:
         _count_failure(tier_name, reasons, f"network error ({type(exc).__name__})")
-        llm._background_notify(
-            tier_name, f"Network error on {tier_name}: {describe(exc)}"
-        )
-        return None, None
+        llm._log_tier_event(tier_name, f"Network error on {tier_name}: {describe(exc)}")
+        return None
     except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         # A 200 with a non-JSON body, an empty/odd `choices`, or a non-dict
         # payload is a broken provider: count it against the breaker.
@@ -416,7 +406,7 @@ async def _try_single_tier(
             exc,
         )
         _count_failure(tier_name, reasons, "malformed reply")
-        return None, None
+        return None
     finally:
         # Ours to give back: a call ends (PROVIDER_TIMEOUT) well before a
         # breaker that tripped meanwhile could hand the probe to someone else.
@@ -462,11 +452,18 @@ async def create_embeddings(
         )
 
     if resp.status_code != 200:
+        # A 401 or 403 is about our key, not the caller's token.
+        ours = resp.status_code in (401, 403)
         raise HTTPException(
-            status_code=resp.status_code,
+            status_code=502 if ours else resp.status_code,
             detail=f"embeddings upstream {resp.status_code}: {resp.text[:300]}",
         )
-    return JSONResponse(content=resp.json())
+    try:
+        return JSONResponse(content=resp.json())
+    except ValueError:
+        raise HTTPException(
+            status_code=502, detail="embeddings upstream: the reply is not JSON"
+        )
 
 
 _HELP_COMMANDS = frozenset(
@@ -510,6 +507,12 @@ _CONFIRM_CODE_RE = re.compile(
 )  # one-time codes stay out of logs
 # Wider than the command itself: any mention hides the line from the log.
 _LEDGER_MENTION_RE = re.compile(r"[!/]ledger\b", re.IGNORECASE)
+# The marker lines that lead code-answered replies: /home and /net replies carry
+# attacker-chosen names, /ledger replies the operator's money (TR-022), and
+# registered commands declare their own. /commands/run drops the leading one.
+_REPLY_MARKERS = tuple(
+    dict.fromkeys((HOMELAB_REPLY_MARKER, LEDGER_REPLY_MARKER, *REGISTRY.markers()))
+)
 # Assistant history turns containing these are our own synthetic replies or
 # hallucinated tool syntax; they are stripped before the next request.
 _POISON_MARKERS: tuple[str, ...] = (
@@ -518,11 +521,8 @@ _POISON_MARKERS: tuple[str, ...] = (
     "<exec",
     "[[exec",
     "<tool_call",
-    HOMELAB_REPLY_MARKER,  # !home / !net replies carry attacker-chosen names
-    LEDGER_REPLY_MARKER,  # /ledger replies carry the operator's money (TR-022)
+    *_REPLY_MARKERS,
 )
-# Registered commands declare their own reply markers.
-_POISON_MARKERS = tuple(dict.fromkeys(_POISON_MARKERS + REGISTRY.markers()))
 
 # Appended as a TRAILING system message. LLMs weight instructions near the
 # end of context most heavily: at the start (where soul.md lives) it gets
@@ -562,6 +562,37 @@ _FILE_ACCESS_HINT = (
 
 
 TASK_OWN_MESSAGE = "Send `/task` as its own message; nothing was changed."
+PRIVATE_PASTE = (
+    "This repeats a private message (ledger, home or lists), so I did not pass "
+    "it to a model. Ask again without that text."
+)
+
+
+def _private_paste_reply(text: str) -> JSONResponse:
+    """The refusal of a private reply the user sent on as their own message.
+
+    It has a marker itself, so it leaves the history with that message."""
+    marker = next((m for m in _REPLY_MARKERS if m in text), HOMELAB_REPLY_MARKER)
+    return chat_commands._reply(f"{marker}\n{PRIVATE_PASTE}")
+
+
+def _queued_command_reply(text: str) -> JSONResponse | None:
+    """The refusal of a private command that is not the last of several
+    messages OpenClaw joined into one turn: none of them runs it, and a
+    model must not see it."""
+    *earlier, last = openclaw_envelope.queued(text) or [""]
+    if not _is_private_command(text):
+        earlier.append(last)
+    for part in earlier:
+        if hit := REGISTRY.match(part):
+            return chat_commands._reply(
+                f"{hit.command.marker}\n{hit.command.own_message}"
+            )
+        if _is_private_command(part):
+            return chat_commands._reply(
+                f"{HOMELAB_REPLY_MARKER}\n{chat_commands.HOME_OWN_MESSAGE}"
+            )
+    return None
 
 
 async def _registry_reply(last_user_msg: str, state: Any) -> JSONResponse | None:
@@ -651,9 +682,8 @@ async def _answer_by_code(
     The one interception path: OpenClaw's Telegram turns reach it through
     /v1/chat/completions and the Claude connector through POST
     /commands/run, so a command behaves the same from either, whole-message
-    rules and the /home confirmation round trip included. Chat commands and
-    the heartbeat work on the serving app's brain, profile and scheduler,
-    never on a module global.
+    rules and the /home confirmation round trip included. Everything works on
+    the serving app's brain, profile and scheduler, never on a module global.
     """
     brain_db = state.brain_db
     msg_lower = last_user_msg.lower().strip()
@@ -668,6 +698,12 @@ async def _answer_by_code(
             brain_db=brain_db,
             profile=getattr(state, "profile", None),
         )
+
+    # Before any command that would store the text or hand it to a model.
+    if _is_pasted_reply(openclaw_envelope.own_text(last_user_msg)):
+        return _private_paste_reply(last_user_msg)
+    if refused := _queued_command_reply(last_user_msg):
+        return refused
 
     # A list pasted below /todo or /shop owns all its lines: none of them may
     # fall through to the last-line checks below ("status" is an item here).
@@ -719,11 +755,6 @@ async def _answer_by_code(
     return None
 
 
-# The marker lines that lead code-answered replies (they keep those turns out
-# of forwarded LLM history); /commands/run drops the leading one.
-_REPLY_MARKERS = frozenset(
-    {HOMELAB_REPLY_MARKER, LEDGER_REPLY_MARKER, *REGISTRY.markers()}
-)
 COMMAND_TEXT_MAX = 8000
 LEDGER_REFUSED = (
     "The ledger is Telegram only: its replies never reach a model (TR-022)."
@@ -788,15 +819,39 @@ async def run_command(
     return {"handled": True, "reply": reply}
 
 
-def _is_code_answered(msg: dict) -> bool:
-    """A user turn answered by code: /ledger, or a registered command."""
-    if msg.get("role") != "user":
-        return False
-    text = _get_last_user_message([msg])
+def _is_private_command(text: str) -> bool:
+    """A user message that code answers and no model may see: /ledger, /home,
+    /net or a registered command."""
     return (
         chat_commands._extract_ledger_command(text) is not None
         or REGISTRY.match(text) is not None
+        or chat_commands._extract_home_command(text) is not None
     )
+
+
+_PRIVATE_WORDS = frozenset({"ledger", "home", "net"}) | REGISTRY.words()
+
+
+def _starts_private_command(line: str) -> bool:
+    return chat_commands.leading_command(line) in _PRIVATE_WORDS
+
+
+def _has_marker(text: str) -> bool:
+    return any(marker in text for marker in _REPLY_MARKERS)
+
+
+def _is_pasted_reply(text: str) -> bool:
+    """The user's own text that holds a private reply, known by its marker: at
+    the start of a line, or with a number behind it. A question about the
+    marker ("what does [ledger] mean?") is neither."""
+    for line in text.splitlines():
+        at = min((i for m in _REPLY_MARKERS if (i := line.find(m)) >= 0), default=-1)
+        if at >= 0 and (
+            not any(ch.isalnum() for ch in line[:at])
+            or any(ch.isdigit() for ch in line[at:])
+        ):
+            return True
+    return False
 
 
 def _is_poisoned(msg: dict) -> bool:
@@ -818,46 +873,93 @@ def _is_poisoned(msg: dict) -> bool:
     )
 
 
-def _is_private(text: str) -> bool:
-    """A message, quoted somewhere, that no model may see: a reply under one
-    of _REPLY_MARKERS, or a /ledger or registered command."""
-    return (
-        any(marker in text for marker in _REPLY_MARKERS)
-        or chat_commands._extract_ledger_command(text) is not None
-        or REGISTRY.match(text) is not None
-    )
+# Schedules whose messages name what is in the house.
+_HOMELAB_KINDS = ("homelab_watch", "homelab_report")
+# As long as the alert log keeps a message, and more rows than that holds.
+_ALERT_HOURS, _ALERT_ROWS = 30 * 24, 500
 
 
-def _private_texts(messages: list[dict]) -> list[str]:
-    """Every private message in the request, also inside a session that
-    OpenClaw asks to be summarized."""
-    found = []
+def _homelab_alerts(brain_db: Any) -> list[str]:
+    """What the homelab watch and report sent to Telegram.
+
+    These messages have no marker and are no turn of the conversation, so when
+    the user replies to one, only the alert log says what is quoted (TR-019).
+    A schedule sends under its own id. The catch-up summary repeats others."""
+    senders = {"homelab", *_HOMELAB_KINDS} | {
+        row["id"] for row in brain_db.list_schedules() if row["kind"] in _HOMELAB_KINDS
+    }
+
+    def sent_by(source: str) -> list[str]:
+        rows = brain_db.list_alerts(
+            hours=_ALERT_HOURS, limit=_ALERT_ROWS, source=source
+        )
+        return [row["text"] for row in rows]
+
+    named = [f", {s[: alert_catchup.SOURCE_CHARS]}: " for s in senders]
+    summed_up = [
+        text
+        for text in sent_by(alert_catchup.SOURCE)
+        if any(name in text for name in named)
+    ]
+    return [text for s in sorted(senders) for text in sent_by(s)] + summed_up
+
+
+def _known_private(messages: list[dict], alerts: list[str]) -> openclaw_envelope.Known:
+    """What the messages of one request, and the alert log, say is private."""
+    replies: list[str] = []
+    commands: list[str] = []
+    shown: list[str] = []
+
+    def note(text: str, by_user: bool) -> None:
+        if not by_user:
+            (replies if _has_marker(text) else shown).append(text)
+            return
+        text = openclaw_envelope.strip(text)
+        if _is_pasted_reply(own := openclaw_envelope.own_text(text)):
+            replies.append(own)
+        commands.extend(
+            part
+            for part in [text, *openclaw_envelope.queued(text)]
+            if _is_private_command(part)
+        )
+
     for msg in messages:
         text = _content_text(msg.get("content"))
         if msg.get("role") == "assistant":
-            found.append(text)
+            note(text, by_user=False)
         elif msg.get("role") == "user":
-            entries = [body for _, body in openclaw_envelope.summary_entries(text)]
+            for label, body in openclaw_envelope.summary_entries(text):
+                note(body, openclaw_envelope.is_user_entry(label))
             if not openclaw_envelope.is_summary(text):
-                entries = [text]
-            found += map(openclaw_envelope.strip, entries)
-    return [text for text in found if _is_private(text)]
+                note(text, by_user=True)
+    return openclaw_envelope.known(
+        marker=_has_marker,
+        pasted=_is_pasted_reply,
+        command=_is_private_command,
+        command_line=_starts_private_command,
+        replies=replies,
+        alerts=alerts,
+        commands=commands,
+        shown=shown,
+    )
 
 
-def _forwardable_turn(msg: dict, secrets: str) -> dict:
-    """The message as a model may see it: a user turn loses private quotes."""
+def _forwardable_turn(msg: dict, known: openclaw_envelope.Known) -> dict | None:
+    """The message as a model may see it, or None when it may see none of it.
 
-    def clean(text: str) -> str:
-        return openclaw_envelope.without_private(text, _is_private, secrets)
-
+    A user turn loses the private messages it quotes. It goes as a whole when
+    code answered it, or when it is itself a private reply or alert."""
     if msg.get("role") != "user":
-        return msg
+        return None if _is_poisoned(msg) else msg
+    text = _get_last_user_message([msg])
+    if _is_private_command(text) or known.repeats(openclaw_envelope.own_text(text)):
+        return None
     content = msg.get("content")
     if isinstance(content, str):
-        return {**msg, "content": clean(content)}
+        return {**msg, "content": openclaw_envelope.without_private(content, known)}
     if isinstance(content, list):
         parts = [
-            {**part, "text": clean(part["text"])}
+            {**part, "text": openclaw_envelope.without_private(part["text"], known)}
             if isinstance(part, dict) and isinstance(part.get("text"), str)
             else part
             for part in content
@@ -866,22 +968,24 @@ def _forwardable_turn(msg: dict, secrets: str) -> dict:
     return msg
 
 
-def _forwardable_history(messages: list[dict]) -> list[dict]:
-    """The chat history a model may see: no turn that code answered (money,
-    lists, homelab names), none of its text quoted in a later turn, and no
-    poisoned assistant turn."""
-    secrets = openclaw_envelope.fold_all(_private_texts(messages))
-    return [
-        _forwardable_turn(m, secrets)
-        for m in messages
-        if not _is_code_answered(m) and not _is_poisoned(m)
-    ]
+def _forwardable_history(
+    messages: list[dict], known: openclaw_envelope.Known | None = None
+) -> list[dict]:
+    """The chat history a model may see: no turn that a private command or its
+    reply made (money, lists, homelab names), none of their text or of a
+    homelab alert quoted in another turn, and no poisoned assistant turn.
+    Turns of other commands, such as /task, stay."""
+    known = known or _known_private(messages, [])
+    turns = (_forwardable_turn(m, known) for m in messages)
+    return [turn for turn in turns if turn is not None]
 
 
-def _forwardable_body(raw_body: dict, messages: list[dict]) -> dict:
+def _forwardable_body(
+    raw_body: dict, messages: list[dict], known: openclaw_envelope.Known
+) -> dict:
     """The request body a provider gets: allowed fields only, the history a
     model may see, and our reminder as its last message."""
-    messages = _forwardable_history(messages)
+    messages = _forwardable_history(messages, known)
 
     # Allowlist body fields
     body = {k: v for k, v in raw_body.items() if k in ALLOWED_BODY_FIELDS}
@@ -928,7 +1032,11 @@ async def chat_completions(
     if answered is not None:
         return _wrap_json_as_sse(answered) if is_stream else answered
 
-    body = _forwardable_body(raw_body, messages)
+    known = _known_private(messages, _homelab_alerts(request.app.state.brain_db))
+    if known.repeats(openclaw_envelope.own_text(last_user_msg)):
+        refused = _private_paste_reply(last_user_msg)
+        return _wrap_json_as_sse(refused) if is_stream else refused
+    body = _forwardable_body(raw_body, messages, known)
 
     # Tier routing — explicit !keyword overrides, otherwise race all free tiers
     forced_tier = _detect_tier_hint(body["messages"])
@@ -947,19 +1055,16 @@ async def chat_completions(
     # Always use non-streaming internally for full sanitization + garbled
     # detection, then re-wrap as SSE if the client requested streaming.
     # Hard deadline prevents the proxy from blocking OpenClaw indefinitely.
-    deferred: Deferred = []
+    run = _ChatRun(body, forced_tier, status_msg_id)
     try:
         result = await asyncio.wait_for(
-            _handle_non_streaming(
-                body, forced_tier, status_msg_id=status_msg_id, deferred=deferred
-            ),
-            timeout=REQUEST_DEADLINE,
+            _handle_non_streaming(run), timeout=REQUEST_DEADLINE
         )
     except TimeoutError:
         logger.warning("Request exceeded %ds deadline", REQUEST_DEADLINE)
         result = (
-            deferred[0][1]
-            if deferred
+            run.deferred[0][1]
+            if run.deferred
             else llm._synthetic_response(
                 "I took too long to respond — the LLM providers might be slow. "
                 "Please try again in a moment."
@@ -982,7 +1087,8 @@ async def _available_tiers(
 ) -> tuple[list[dict], dict[str, str]]:
     """The tiers this request may call, and why each other one is skipped.
 
-    A tier with no key, no URL or no OpenRouter credit is left out silently.
+    Paid tiers are opt-in per message (!paid / !claude), never raced, so one
+    nobody asked for is no failure.
     """
     available: list[dict] = []
     failures: dict[str, str] = {}
@@ -990,36 +1096,18 @@ async def _available_tiers(
         tier_name = tier["name"]
         if forced_tier and tier_name != forced_tier:
             continue
-        provider = tier["provider"]
-        provider_config = llm.CONFIG["providers"][provider]
-        api_key = os.getenv(provider_config["env_key"], "")
-        if not api_key:
-            continue
-        if provider not in llm.PROVIDER_URLS:
-            continue
-        if provider == "openrouter":
-            remaining = await llm._check_openrouter_balance()
-            # A zero/negative balance blocks every OpenRouter model —
-            # free-tier included — with 402 payment-required errors. Skip
-            # the whole provider so claude-sub carries traffic instead of
-            # every request stalling through failed OpenRouter attempts.
-            if remaining is not None and remaining <= 0:
-                await llm._balance_guard_alert(remaining)
-                continue
-        # Paid tiers are opt-in per message (!paid / !claude), never raced.
         if tier.get("paid") and not forced_tier:
             continue
-        if tier.get("paid") and provider == "openrouter":
+        block = await llm._tier_block(tier)
+        if tier["provider"] == "openrouter":
             remaining = await llm._check_openrouter_balance()
-            # An unknown balance (lookup never succeeded or failing) denies
-            # paid: the floor exists to protect credit we cannot see.
-            if remaining is None or remaining <= llm.OPENROUTER_BALANCE_FLOOR:
-                state = "cannot be confirmed as" if remaining is None else "is not"
-                failures[tier_name] = (
-                    f"OpenRouter balance {llm.describe_balance()} {state} above "
-                    f"the ${llm.OPENROUTER_BALANCE_FLOOR:.2f} paid floor"
-                )
-                continue
+            if remaining is not None and remaining <= 0:
+                await llm._balance_guard_alert(remaining)
+        if tier.get("paid"):
+            block = block or await llm._paid_hold(tier)
+        if block:
+            failures[tier_name] = block
+            continue
         # Read-only: _try_single_tier claims the half-open probe when it calls.
         # A tier the message names is tried whatever its breaker says.
         if not forced_tier and llm._circuit_open(tier_name, probe=False):
@@ -1029,26 +1117,12 @@ async def _available_tiers(
     return available, failures
 
 
-# (tier name, seconds until its rate limit resets, None when unknown)
-RateLimits = list[tuple[str, int | None]]
-
-
-async def _race_tiers(
-    tiers: list[dict],
-    body: dict,
-    status_msg_id: int | None,
-    failures: dict[str, str],
-    resets: RateLimits,
-    deferred: Deferred,
-    forced: bool = False,
-) -> JSONResponse | None:
+async def _race_tiers(tiers: list[dict], run: _ChatRun) -> JSONResponse | None:
     """Call every tier at once; the first good reply wins, the rest are
-    cancelled. None when none answered: ``failures`` and ``resets`` then hold
-    each tier's reason and rate limit."""
+    cancelled. None when none answered."""
     tasks = {
         asyncio.create_task(
-            _try_single_tier(tier, body, status_msg_id, failures, forced, deferred),
-            name=f"tier:{tier['name']}",
+            _try_single_tier(tier, run), name=f"tier:{tier['name']}"
         ): tier["name"]
         for tier in tiers
     }
@@ -1064,16 +1138,14 @@ async def _race_tiers(
             )
             for task in done:
                 try:
-                    response, rl_info = task.result()
+                    response = task.result()
                 except Exception:
                     logger.exception("Unexpected error in tier %s", tasks[task])
                     continue
                 if response is not None:
                     winner = tasks[task]
-                    await llm._notify_tier_change(winner)
+                    llm._remember_tier(winner)
                     return response
-                if rl_info is not None:
-                    resets.append(rl_info)
     finally:
         for task in tasks:
             if not task.done():
@@ -1090,40 +1162,49 @@ def _retry_wait(resets: RateLimits) -> int | None:
     return wait if wait <= MAX_AUTO_RETRY_WAIT else None
 
 
-async def _wait_for_reset(
-    wait: int, resets: RateLimits, status_msg_id: int | None
-) -> None:
+async def _wait_for_reset(wait: int, run: _ChatRun) -> None:
     """Hold the request until the soonest reset, then reopen those tiers."""
     print(f"[PROXY] auto-retrying in {wait}s", flush=True)
-    llm._background_notify(
+    llm._log_tier_event(
         "auto-retry", f"All tiers rate-limited — auto-retrying in {wait}s"
     )
-    if status_msg_id:
+    if run.status_msg_id:
         llm._spawn_background(
             telegram.edit_status(
-                status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
+                run.status_msg_id, f"\u23f3 Rate limited — retrying in {wait}s"
             )
         )
     await asyncio.sleep(wait)
     # Only tiers whose reset window has elapsed by now; a tier with a longer
     # (or unknown) reset stays tripped.
-    for name, secs in resets:
+    for name, secs in run.resets:
         if secs is not None and secs <= wait:
             llm._circuit_state.pop(name, None)
 
 
-def _retry_advice(forced: bool) -> str:
-    """What to do about a missing answer; a forced tier was the user's choice."""
-    if forced:
-        return "Try again later."
-    return (
-        "Add !paid at the end of your message to use the paid tier, or try again later."
-    )
+async def _retry_advice(forced: bool) -> str:
+    """What to do about a missing answer; a forced tier was the user's choice,
+    and !paid is no way out while its own tier is blocked."""
+    if not forced:
+        for tier in llm.CONFIG["tiers"]:
+            if tier.get("paid") and not (
+                await llm._tier_block(tier) or await llm._paid_hold(tier)
+            ):
+                return (
+                    "Add !paid at the end of your message to use the paid tier, "
+                    "or try again later."
+                )
+    return "Try again later."
 
 
-def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
+async def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
     """What the user reads when every tier called has failed."""
-    retry = _retry_advice(forced)
+    if all(why == provider_errors.TOO_LONG for why in raced.values()):
+        return llm._synthetic_response(
+            "I'm temporarily on pause — this conversation is too long for the "
+            "models. Send /new to start a fresh one."
+        )
+    retry = await _retry_advice(forced)
     if all(why.startswith("rate-limited") for why in raced.values()):
         return llm._synthetic_response(
             f"I'm temporarily on pause — the API tiers are rate-limited right now. "
@@ -1135,13 +1216,7 @@ def _no_answer_reply(raced: dict[str, str], forced: bool) -> JSONResponse:
     )
 
 
-async def _handle_non_streaming(
-    body: dict,
-    forced_tier: str | None = None,
-    _attempt: int = 0,
-    status_msg_id: int | None = None,
-    deferred: Deferred | None = None,
-) -> JSONResponse:
+async def _handle_non_streaming(run: _ChatRun, _attempt: int = 0) -> JSONResponse:
     """Handle non-streaming requests: preferred tier first, then a race.
 
     A preferred tier (the Claude subscription) that is available answers
@@ -1151,56 +1226,43 @@ async def _handle_non_streaming(
     do not compound. A usage limit trips the preferred tier's breaker at
     once, so while it lasts requests go straight to the race.
 
-    ``deferred`` collects replies that read as a deferral. The first one is
-    returned when no tier gives a better answer: the filter guesses, and a
-    guess must not turn an answer into an outage message.
+    The first reply that reads as a deferral is returned when no tier gives a
+    better answer: the filter guesses, and a guess must not turn an answer
+    into an outage message.
     """
-    deferred = [] if deferred is None else deferred
-    forced = forced_tier is not None
-    available, failures = await _available_tiers(forced_tier)
+    forced = run.forced_tier is not None
+    available, failures = await _available_tiers(run.forced_tier)
+    run.failures, run.resets = failures, []
     if not available:
         print(f"[PROXY] no tiers available: {failures}", flush=True)
         return llm._synthetic_response(
             "I'm temporarily on pause — no LLM tiers are available right now"
             + (f" ({llm._failure_summary(failures)})" if failures else "")
-            + f". {_retry_advice(forced)}"
+            + f". {await _retry_advice(forced)}"
         )
 
     called = [t["name"] for t in llm._preferred_first(available)]
-    resets: RateLimits = []
     for tier in [t for t in available if t.get("preferred")]:
         available.remove(tier)
-        response, rl_info = await _try_single_tier(
-            tier, body, status_msg_id, failures, forced, deferred
-        )
+        response = await _try_single_tier(tier, run)
         if response is not None:
-            await llm._notify_tier_change(tier["name"])
+            llm._remember_tier(tier["name"])
             return response
-        if rl_info is not None:
-            resets.append(rl_info)
         print(f"[PROXY] preferred {tier['name']} did not answer, racing the rest")
 
-    winner = await _race_tiers(
-        available, body, status_msg_id, failures, resets, deferred, forced
-    )
+    winner = await _race_tiers(available, run)
     if winner is not None:
         return winner
-    if deferred:
-        tier_name, response = deferred[0]
-        await llm._notify_tier_change(tier_name)
+    if run.deferred:
+        tier_name, response = run.deferred[0]
+        llm._remember_tier(tier_name)
         return response
 
-    if _attempt == 0 and (wait := _retry_wait(resets)) is not None:
-        await _wait_for_reset(wait, resets, status_msg_id)
-        return await _handle_non_streaming(
-            body,
-            forced_tier,
-            _attempt=1,
-            status_msg_id=status_msg_id,
-            deferred=deferred,
-        )
+    if _attempt == 0 and (wait := _retry_wait(run.resets)) is not None:
+        await _wait_for_reset(wait, run)
+        return await _handle_non_streaming(run, _attempt=1)
 
     print(f"[PROXY] all tiers exhausted: {failures}", flush=True)
-    return _no_answer_reply(
+    return await _no_answer_reply(
         {name: failures.get(name, "failed") for name in called}, forced
     )

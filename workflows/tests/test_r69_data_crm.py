@@ -13,7 +13,6 @@ from connectors.base import NothingKept
 from connectors.sources import http_csv
 from connectors.transforms import leads_clean
 from crm import query
-from crm.sqlite_adapter import SQLiteCRM
 
 MAPPING = {
     "Email": "email",
@@ -33,13 +32,6 @@ SPEC = {
     },
     "sink": {"kind": "crm"},
 }
-
-
-@pytest.fixture
-def crm(tmp_path):
-    adapter = SQLiteCRM(str(tmp_path / "crm.db"))
-    adapter.init()
-    return adapter
 
 
 def _csv_client(body: str) -> httpx.Client:

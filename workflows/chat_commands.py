@@ -915,7 +915,7 @@ def _extract_home_command(msg: str) -> tuple[str, ...] | None:
     Returns ("do", service, entity_id), ("confirm", code), ("usage", text),
     ("home", search_text) or ("net",). Read commands match the whole message
     or its last line, like the other commands; ``do`` and ``confirm`` match
-    only the whole stripped message, so on the last line they are ignored.
+    only the whole stripped message, so on the last line they are refused.
     """
     text = msg.strip()
     if m := _HOME_DO_RE.fullmatch(text):

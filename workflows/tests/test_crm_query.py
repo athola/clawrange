@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from crm.query import _format_rows, answer, route_nl
-from crm.sqlite_adapter import SQLiteCRM
 
 TEMPLATES = [
     {
@@ -32,10 +31,8 @@ def _stub(response: str):
 
 
 @pytest.fixture()
-def crm(tmp_path):
-    c = SQLiteCRM(str(tmp_path / "crm.db"))
-    c.init()
-    c.upsert(
+def crm(crm):
+    crm.upsert(
         "leads",
         [
             {"name": "A", "email": "a@x.com", "status": "new"},
@@ -43,7 +40,7 @@ def crm(tmp_path):
         ],
         "email",
     )
-    return c
+    return crm
 
 
 @pytest.mark.asyncio

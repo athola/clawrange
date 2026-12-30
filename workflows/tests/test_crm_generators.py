@@ -13,7 +13,6 @@ import pytest
 
 import telegram
 from connectors.base import ConnectorBusy
-from crm.sqlite_adapter import SQLiteCRM
 from generators import GENERATORS, crm_jobs
 from scheduler import status_kind
 from tests.helpers import LEADS_CSV, crm_profile
@@ -27,13 +26,6 @@ class FakeBrain:
 
     def update_schedule_status(self, schedule_id, last_run, last_status):
         self.status.append((schedule_id, last_status))
-
-
-@pytest.fixture()
-def crm(tmp_path):
-    c = SQLiteCRM(str(tmp_path / "crm.db"))
-    c.init()
-    return c
 
 
 def test_crm_generators_registered():

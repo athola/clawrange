@@ -95,12 +95,14 @@ class TestToolCallSingleTier:
         tier = next(t for t in llm.CONFIG["tiers"] if t["name"] == "claude-sub")
         call = AsyncMock(return_value=_tool_call_reply())
         with patch.object(llm, "_call_provider", call):
-            resp, rl = asyncio.run(
+            resp = asyncio.run(
                 llm_proxy._try_single_tier(
-                    tier, {"messages": [{"role": "user", "content": "hi"}]}
+                    tier,
+                    llm_proxy._ChatRun(
+                        {"messages": [{"role": "user", "content": "hi"}]}
+                    ),
                 )
             )
-        assert rl is None
         data = json.loads(bytes(resp.body))
         assert data["_clawrange_tier"] == "claude-sub"
         assert data["choices"][0]["message"]["tool_calls"] == [TOOL_CALL]

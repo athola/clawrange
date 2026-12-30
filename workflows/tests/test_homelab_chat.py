@@ -294,6 +294,8 @@ def test_unset_env_block_is_not_configured(rig):
 def test_do_sends_code_separately_and_reply_has_no_code(rig):
     reply = rig.say("!home do light.turn_on light.kitchen")
     assert len(rig.sink.sent) == 1
+    # How the proxy knows a quote of it; Telegram drops the backslash.
+    assert rig.sink.sent[0].startswith("\\[homelab] ")
     code = rig.sink.sent[0].split("/home confirm ")[1].split("`")[0]
     assert len(code) == 6 and code.isdigit()
     assert code not in reply
@@ -410,7 +412,6 @@ def test_homelab_turns_are_dropped_from_forwarded_history(rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -442,7 +443,6 @@ def test_homelab_turns_in_list_content_are_dropped_too(rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     # A tier must exist for the forwarded request to reach _call_provider;
     # never rely on keys in the developer's shell (CI has none).
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -978,7 +978,6 @@ def test_todo_turns_are_dropped_from_forwarded_history(todo_rig, monkeypatch):
         return_value=httpx.Response(200, content=json.dumps(body).encode())
     )
     monkeypatch.setattr(llm, "_call_provider", caller)
-    monkeypatch.setattr(llm, "_background_notify", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     messages = [
         {"role": "user", "content": "/todo buy a surprise ring\nbread"},

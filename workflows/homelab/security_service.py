@@ -172,7 +172,8 @@ async def propose(
     with telegram.private():
         sent = await service._send(
             notify,
-            f"ClawRange monitoring change: {escape_markdown(the_plan['summary'])}\n"
+            f"{service.CODE_MARKER}ClawRange monitoring change: "
+            f"{escape_markdown(the_plan['summary'])}\n"
             f"To apply it, give Claude this code within 5 minutes: {code}\n"
             "Ignore this if you did not ask for it.",
         )

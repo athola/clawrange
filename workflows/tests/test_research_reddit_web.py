@@ -255,13 +255,12 @@ class TestBreakerKey:
             seen.append(("budget", tier_name))
             return 1.0
 
-        async def attempt(tier_name, *a, annotations_out=None, **kw):
+        async def attempt(tier_name, *args):
             seen.append(("attempt", tier_name))
-            annotations_out.append({"url": "https://www.reddit.com/r/a/comments/x1/"})
-            return "OK"
+            return None
 
         monkeypatch.setattr(llm, "_search_budget", budget)
-        monkeypatch.setattr(llm, "_background_attempt", attempt)
+        monkeypatch.setattr(llm, "_send_background", attempt)
         monkeypatch.setitem(
             llm.CONFIG, "search", {"provider": "openrouter", "models": ["m"]}
         )

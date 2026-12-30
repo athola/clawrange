@@ -22,7 +22,7 @@ import tenant_profile
 from clock import local_label, local_time, utcnow
 from errors import REQUEST_FAILED, TIMED_OUT, UpstreamError
 
-from . import actions, findings, security, sources, todo
+from . import HOMELAB_REPLY_MARKER, actions, findings, security, sources, todo
 from .actions import authorize
 from .codes import Cancelled, InvalidCode, Throttled
 from .config import HomelabConfig
@@ -63,6 +63,12 @@ _pending = actions.new_codes()
 def _short(text: str) -> str:
     """A one-line, length-capped error reason for storage and display."""
     return " ".join(str(text).split())[:ERROR_CAP]
+
+
+# Leads each message that holds a code: the alert log never sees those, so only
+# this tells the chat proxy that a quote of one is private. The backslash
+# keeps Telegram's Markdown from dropping the brackets.
+CODE_MARKER = f"\\{HOMELAB_REPLY_MARKER} "
 
 
 async def _send(notify: Notify, text: str) -> bool:
@@ -818,8 +824,8 @@ async def request_action(
     with telegram.private():
         sent = await _send(
             notify,
-            f"Confirm `{service}` on `{entity_id}`: reply `/home confirm {code}` "
-            "within 2 minutes.",
+            f"{CODE_MARKER}Confirm `{service}` on `{entity_id}`: "
+            f"reply `/home confirm {code}` within 2 minutes.",
         )
     if not sent:
         _pending.discard(code)
