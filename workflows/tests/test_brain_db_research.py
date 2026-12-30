@@ -83,6 +83,13 @@ class TestResearchSessions:
         listed = db.list_research_sessions(limit=3)
         assert len(listed) == 3
 
+    def test_channel_errors_are_kept_and_listed(self, db):
+        failed = db.create_research_session("a", ["code"], {"code": "HTTP 503"})
+        clean = db.create_research_session("b", ["code"])
+        assert db.get_research_session(failed["id"])["errors"] == {"code": "HTTP 503"}
+        listed = {s["id"]: s["errors"] for s in db.list_research_sessions()}
+        assert listed == {failed["id"]: {"code": "HTTP 503"}, clean["id"]: {}}
+
     def test_get_unknown_session_returns_none(self, db):
         assert db.get_research_session("nonexistent") is None
 

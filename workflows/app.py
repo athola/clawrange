@@ -828,7 +828,9 @@ async def run_research(body: ResearchRequest, brain_db: Brain):
     except UpstreamError as exc:  # every channel failed; partials are in errors
         raise _bad_gateway("research", exc) from exc
 
-    session = brain_db.create_research_session(body.topic, result["channels"])
+    session = brain_db.create_research_session(
+        body.topic, result["channels"], result["errors"]
+    )
     for f in result["findings"]:
         brain_db.add_research_finding(
             session_id=session["id"],

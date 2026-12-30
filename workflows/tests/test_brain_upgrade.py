@@ -90,6 +90,62 @@ def test_an_old_database_opens_with_its_rows_and_works(old_path):
         db._conn.close()
 
 
+@pytest.mark.parametrize(
+    "columns",
+    [
+        ["window_hits INTEGER NOT NULL DEFAULT 0"],
+        ["window_hits INTEGER NOT NULL DEFAULT 0", "window_start_at TEXT"],
+    ],
+)
+def test_an_upgrade_cut_short_is_finished_at_the_next_start(old_path, columns):
+    with sqlite3.connect(old_path) as conn:
+        for column in columns:
+            conn.execute(f"ALTER TABLE subreddit_stats ADD COLUMN {column}")
+    conn.close()
+    db = _open(old_path)
+    try:
+        for sub in ("active", "stale", "searched"):
+            db.record_subreddit_hit(sub, "p")
+        assert [c["subreddit"] for c in db.find_promotion_candidates("p")] == ["active"]
+    finally:
+        db._conn.close()
+
+
+def test_a_restart_leaves_an_open_window_alone(old_path):
+    first = _open(old_path)
+    first.record_subreddit_hit("stale", "p")  # its old window is over
+    before = first.list_subreddit_stats("p")
+    first._conn.close()
+    db = _open(old_path)
+    try:
+        assert db.list_subreddit_stats("p") == before
+    finally:
+        db._conn.close()
+
+
+def test_an_older_research_session_says_its_errors_were_not_kept(old_path):
+    with sqlite3.connect(old_path) as conn:
+        conn.execute(
+            "CREATE TABLE research_sessions (id TEXT PRIMARY KEY, topic TEXT NOT NULL,"
+            " channels TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT"
+            " 'pending', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO research_sessions VALUES"
+            " ('s1', 'nas', '[\"code\"]', 'complete', '2026-10-01', '2026-10-01')"
+        )
+    conn.close()
+    _open(old_path)._conn.close()
+    db = _open(old_path)
+    try:
+        session = db.get_research_session("s1")
+        assert session["topic"] == "nas" and session["errors"] is None
+        new = db.create_research_session("t", ["code"], {"code": "HTTP 503"})
+        assert new["errors"] == {"code": "HTTP 503"}
+    finally:
+        db._conn.close()
+
+
 # ─── Promotion window ─────────────────────────────────────────────
 
 

@@ -503,7 +503,8 @@ class BrainDB:
                 channels     TEXT NOT NULL DEFAULT '[]',
                 status       TEXT NOT NULL DEFAULT 'pending',
                 created_at   TEXT NOT NULL,
-                updated_at   TEXT NOT NULL
+                updated_at   TEXT NOT NULL,
+                errors       TEXT
             );
 
             CREATE TABLE IF NOT EXISTS research_findings (
@@ -628,7 +629,11 @@ class BrainDB:
             """)
 
     def _run_migrations(self) -> None:
-        """Add columns that databases from older versions lack."""
+        """Add columns that databases from older versions lack.
+
+        Each ALTER commits by itself, so a start killed half way leaves only
+        the first ones: every step checks for itself whether it is done.
+        """
         conn = self._conn
         # Databases created before claimed_at existed: add it in place. The
         # stale-active reaper needs the claim time, not the creation time.
@@ -654,11 +659,20 @@ class BrainDB:
                 "ALTER TABLE subreddit_stats ADD COLUMN window_hits INTEGER"
                 " NOT NULL DEFAULT 0"
             )
+        if "window_start_at" not in sub_cols:
             conn.execute("ALTER TABLE subreddit_stats ADD COLUMN window_start_at TEXT")
-            conn.execute(
-                "UPDATE subreddit_stats SET window_hits = hits,"
-                " window_start_at = first_hit_at"
-            )
+        # Every hit recorded since the columns exist sets the window's start.
+        conn.execute(
+            "UPDATE subreddit_stats SET window_hits = hits,"
+            " window_start_at = first_hit_at"
+            " WHERE window_start_at IS NULL AND first_hit_at IS NOT NULL"
+        )
+        # NULL for sessions stored before: whether a channel failed is unknown.
+        session_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(research_sessions)")
+        }
+        if "errors" not in session_cols:
+            conn.execute("ALTER TABLE research_sessions ADD COLUMN errors TEXT")
 
     # ─── Internal helpers ────────────────────────────────────────
 
@@ -2000,15 +2014,23 @@ class BrainDB:
     # ─── Research Sessions (multi-source orchestrator audit trail) ─
 
     def create_research_session(
-        self, topic: str, channels: list[str]
+        self, topic: str, channels: list[str], errors: dict[str, str] | None = None
     ) -> dict[str, Any]:
+        """``errors`` maps a channel that failed to the reason."""
         now = utcnow_iso()
         session_id = str(uuid.uuid4())[:12]
         self._conn.execute(
             "INSERT INTO research_sessions "
-            "(id, topic, channels, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, 'pending', ?, ?)",
-            (session_id, topic, json.dumps(channels), now, now),
+            "(id, topic, channels, errors, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+            (
+                session_id,
+                topic,
+                json.dumps(channels),
+                json.dumps(errors or {}),
+                now,
+                now,
+            ),
         )
         self._conn.commit()
         return self.get_research_session(session_id) or {}
@@ -2066,6 +2088,7 @@ class BrainDB:
             return None
         session = self._row_to_dict(row)
         session["channels"] = json.loads(session.get("channels") or "[]")
+        session["errors"] = json.loads(session["errors"] or "null")
         finding_rows = self._conn.execute(
             "SELECT * FROM research_findings WHERE session_id=? ORDER BY id ASC",
             (session_id,),
@@ -2081,7 +2104,7 @@ class BrainDB:
 
     def list_research_sessions(self, limit: int = 25) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT s.id, s.topic, s.channels, s.status, s.created_at, "
+            "SELECT s.id, s.topic, s.channels, s.errors, s.status, s.created_at, "
             "       s.updated_at, "
             "       (SELECT COUNT(*) FROM research_findings rf "
             "          WHERE rf.session_id = s.id) AS finding_count "
@@ -2094,6 +2117,7 @@ class BrainDB:
         for r in rows:
             d = self._row_to_dict(r)
             d["channels"] = json.loads(d.get("channels") or "[]")
+            d["errors"] = json.loads(d["errors"] or "null")
             out.append(d)
         return out
 
