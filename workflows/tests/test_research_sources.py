@@ -110,6 +110,13 @@ class TestConfidence:
         ]
         assert research.flag_confidence(found)[0]["confidence"] == "low"
 
+    def test_a_linked_finding_does_not_lift_a_summary(self):
+        """The bonus ranks findings too, so it must be 0 on both sides."""
+        page = _finding("discourse", "https://a.example/1", self.TOPIC)
+        summary = _finding("triz", "", self.TOPIC)
+        for one in (page, summary):
+            assert research.compute_triangulation_bonus(one, [page, summary]) == 0
+
     def test_the_same_page_from_two_channels_does(self):
         """Deduplicating by URL leaves one copy: the best corroboration there
         is must not disappear with the other."""
