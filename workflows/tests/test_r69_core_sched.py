@@ -43,6 +43,21 @@ def test_every_offered_step_builds_a_trigger(unit):
         CronTrigger(**sch._parse_cron(f"every {n}{unit}"), timezone="UTC")
 
 
+# ─── Kwargs ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("window", ["3w", "soon", "", 15, None])
+def test_an_unreadable_pulse_window_is_refused(window):
+    """With Reddit retired no run reads it, so nothing else would complain."""
+    with pytest.raises(ValueError, match="window"):
+        sch.validate_schedule("hot_pulse", "every 15m", {"window": window})
+
+
+@pytest.mark.parametrize("kwargs", [None, {}, {"window": "15m"}, {"window": "2h"}])
+def test_a_readable_pulse_window_is_accepted(kwargs):
+    sch.validate_schedule("hot_pulse", "every 15m", kwargs)
+
+
 # ─── Statuses ─────────────────────────────────────────────────────
 
 
