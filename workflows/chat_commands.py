@@ -77,9 +77,7 @@ async def _handle_tier_command() -> JSONResponse:
 # ─── !help Command ─────────────────────────────────────────────
 
 
-def _handle_help() -> JSONResponse:
-    """Return full command reference — all intercepted commands and brain operations."""
-    text = """ClawRange Command Reference
+_COMMAND_REFERENCE = """ClawRange Command Reference
 (From Telegram use the / forms: OpenClaw treats any message starting
 with ! as a shell command. Its own /help, /status and /learn take
 precedence, so type "help" for this list.)
@@ -165,7 +163,11 @@ MARKETING
 
   /marketing                     Queue Reddit + GitHub scan tasks for every
                                  tracked project (runs morning_scan)"""
-    return _reply(text + "\n\n" + REGISTRY.help_text())
+
+
+def _handle_help() -> JSONResponse:
+    """Return full command reference — all intercepted commands and brain operations."""
+    return _reply(_COMMAND_REFERENCE + "\n\n" + REGISTRY.help_text())
 
 
 # ─── !task Command ──────────────────────────────────────────────
@@ -572,80 +574,89 @@ def _parse_scan_args(args: str) -> tuple[str, list[str], str | None, str]:
     )
 
 
+def _projects_list(brain_db) -> str:
+    projects = brain_db.list_projects()
+    if not projects:
+        return "No projects tracked. Use /projects add <slug> <owner>/<repo>"
+    lines = ["Tracked Projects:\n"]
+    for p in projects:
+        sub_list = project_list(p, "subreddits")
+        lines.append(
+            f"  {p['slug']} — {p['owner']}/{p['repo']}\n"
+            f"    subs: {', '.join(sub_list[:5]) or 'none'}\n"
+            f"    posture: {p.get('posture', 'none') or 'none'}"
+        )
+    return "\n".join(lines)
+
+
+def _projects_show(args: str, brain_db) -> str:
+    slug = args.strip()
+    project = brain_db.get_project(slug)
+    if not project:
+        return f"Project not found: {slug}"
+
+    return (
+        f"Project: {project['slug']}\n"
+        f"  Repo: {project['owner']}/{project['repo']}\n"
+        f"  Topics: {project_list(project, 'topics')}\n"
+        f"  Subreddits: {project_list(project, 'subreddits')}\n"
+        f"  Search terms: {project_list(project, 'search_terms')}\n"
+        f"  Posture: {project.get('posture', 'none')}"
+    )
+
+
+def _projects_add(args: str, brain_db) -> str:
+    import shlex
+
+    try:
+        parts = shlex.split(args, posix=True)
+    except ValueError:
+        return (
+            "Parse error. Usage: /projects add <slug> <owner>/<repo> "
+            "[--topics ...] [--subs ...]"
+        )
+
+    if len(parts) < 2:
+        return (
+            "Usage: /projects add <slug> <owner>/<repo> "
+            '[--topics ...] [--subs ...] [--posture "..."]'
+        )
+
+    slug = parts[0]
+    owner_repo = parts[1]
+    if "/" not in owner_repo:
+        return "Format: owner/repo"
+    owner, repo = owner_repo.split("/", 1)
+
+    _, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
+    # On a project already tracked, a setting not typed here is kept.
+    current = brain_db.get_project(slug) or {}
+
+    def listed(flag: str, key: str) -> list[str]:
+        if flag not in flags:
+            return project_list(current, key)
+        return [item for item in flags[flag].split(",") if item]
+
+    brain_db.upsert_project(
+        slug,
+        owner,
+        repo,
+        listed("--topics", "topics"),
+        listed("--subs", "subreddits"),
+        project_list(current, "search_terms"),
+        flags.get("--posture", current.get("posture") or ""),
+    )
+    return f"Project added: {slug} ({owner}/{repo})"
+
+
 async def _handle_projects_command(subcmd: str, args: str, *, brain_db) -> str:
     """Handle /projects subcommands."""
     if subcmd in ("list", ""):
-        projects = brain_db.list_projects()
-        if not projects:
-            return "No projects tracked. Use /projects add <slug> <owner>/<repo>"
-        lines = ["Tracked Projects:\n"]
-        for p in projects:
-            sub_list = project_list(p, "subreddits")
-            lines.append(
-                f"  {p['slug']} — {p['owner']}/{p['repo']}\n"
-                f"    subs: {', '.join(sub_list[:5]) or 'none'}\n"
-                f"    posture: {p.get('posture', 'none') or 'none'}"
-            )
-        return "\n".join(lines)
-
+        return _projects_list(brain_db)
     if subcmd == "show":
-        slug = args.strip()
-        project = brain_db.get_project(slug)
-        if not project:
-            return f"Project not found: {slug}"
-
-        return (
-            f"Project: {project['slug']}\n"
-            f"  Repo: {project['owner']}/{project['repo']}\n"
-            f"  Topics: {project_list(project, 'topics')}\n"
-            f"  Subreddits: {project_list(project, 'subreddits')}\n"
-            f"  Search terms: {project_list(project, 'search_terms')}\n"
-            f"  Posture: {project.get('posture', 'none')}"
-        )
-
+        return _projects_show(args, brain_db)
     if subcmd == "add":
-        import shlex
-
-        try:
-            parts = shlex.split(args, posix=True)
-        except ValueError:
-            return (
-                "Parse error. Usage: /projects add <slug> <owner>/<repo> "
-                "[--topics ...] [--subs ...]"
-            )
-
-        if len(parts) < 2:
-            return (
-                "Usage: /projects add <slug> <owner>/<repo> "
-                '[--topics ...] [--subs ...] [--posture "..."]'
-            )
-
-        slug = parts[0]
-        owner_repo = parts[1]
-        if "/" not in owner_repo:
-            return "Format: owner/repo"
-        owner, repo = owner_repo.split("/", 1)
-
-        _, flags = _parse_flags(parts[2:], ("--topics", "--subs", "--posture"))
-        # On a project already tracked, a setting not typed here is kept.
-        current = brain_db.get_project(slug) or {}
-
-        def listed(flag: str, key: str) -> list[str]:
-            if flag not in flags:
-                return project_list(current, key)
-            return [item for item in flags[flag].split(",") if item]
-
-        brain_db.upsert_project(
-            slug,
-            owner,
-            repo,
-            listed("--topics", "topics"),
-            listed("--subs", "subreddits"),
-            project_list(current, "search_terms"),
-            flags.get("--posture", current.get("posture") or ""),
-        )
-        return f"Project added: {slug} ({owner}/{repo})"
-
+        return _projects_add(args, brain_db)
     if subcmd in ("rm", "remove"):
         slug = args.strip()
         if brain_db.delete_project(slug):
