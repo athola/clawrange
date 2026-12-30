@@ -72,10 +72,13 @@ still work for direct API callers on port 5678.
   top-level `status`, `problems` (names only), `census_when` and
   `last_run`. It goes `degraded` when a source fails, is incomplete, or a
   census file is stale, when no watch ran in 15 minutes, or when this
-  machine has no internet (`offline` in `problems`). It never shows
+  machine has no internet (`offline` in `problems`), or when the stored
+  monitoring changes cannot be read (`settings_unreadable`: the profile's
+  own settings apply until you make a change again). It never shows
   URLs; error text and census `part_errors` need the bearer token.
 - **Outages are outages.** A census with no lease/ARP table, a Kuma reply
-  without heartbeats, or an HTTP 401 count as a failing source (the down
+  without heartbeats or monitors, a Home Assistant answer without any
+  entity, or an HTTP 401 count as a failing source (the down
   alert says "rejected the credentials" for 401/403), never as an empty
   house. Alerts are stored before sending and retried from an outbox.
 - **Offline machine.** When this machine has no internet, a Home Assistant

@@ -72,7 +72,8 @@ for up to 7 days (20 at once). If it is still down when the snooze ends,
 it alerts then; if it recovered, nothing is sent. A target must exist: an
 entity Home Assistant lists or a Kuma monitor by name or id (`ha:` and
 `kuma:` prefixes pick one). Quiet mode (up to 4 hours from when it
-started, for a reboot) treats every entity and monitor that way, and also
+started, for a reboot; ended early, a new stretch starts after the next
+watch pass) treats every entity and monitor that way, and also
 holds the watch's other alerts: an unreachable source or a new device
 still true when it ends alerts then. Outbox lines queued before it still
 go out. Neither changes Home Assistant or Uptime Kuma: Kuma's own
