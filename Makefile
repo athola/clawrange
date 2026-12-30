@@ -147,14 +147,17 @@ test-todo-live: ## Live /todo + /shop round trip against HA (sentinel items only
 # The task queue API requires a bearer token: export PROXY_AUTH_TOKEN from
 # .env (never printed) and refuse to run without it. The old .env.example
 # placeholder counts as unset (the API rejects it too, see workflows/auth.py).
-# Only the token leaves .env: the bridge's claude session runs on untrusted
-# queue text and inherits the bridge's environment, so the provider keys and
-# bot token must not be in it. TOME_BRIDGE_TIMEOUT etc. come from the shell.
+# Only the token and the port leave .env: the bridge's claude session runs on
+# untrusted queue text and inherits the bridge's environment, so the provider
+# keys and bot token must not be in it. TOME_BRIDGE_TIMEOUT etc. come from the
+# shell.
 TOME_BRIDGE_ENV = $(CHECK_ENV); if [ -f .env ]; then \
 		tok=$$(set -a; . ./.env >/dev/null 2>&1; printf '%s' "$${PROXY_AUTH_TOKEN:-}"); \
 		if [ -n "$$tok" ]; then PROXY_AUTH_TOKEN=$$tok; fi; \
+		WORKFLOWS_PORT=$$(set -a; . ./.env >/dev/null 2>&1; printf '%s' "$${WORKFLOWS_PORT:-}"); \
 	fi; \
-	export PROXY_AUTH_TOKEN; \
+	WORKFLOWS_BASE=$${WORKFLOWS_BASE:-http://localhost:$${WORKFLOWS_PORT:-5678}}; \
+	export PROXY_AUTH_TOKEN WORKFLOWS_BASE; \
 	if [ -z "$${PROXY_AUTH_TOKEN:-}" ] || [ "$${PROXY_AUTH_TOKEN}" = "generate-a-token-here" ]; then \
 		echo "PROXY_AUTH_TOKEN is empty or a placeholder: set a real token in .env (the task queue API requires it)." >&2; \
 		exit 1; \
@@ -255,13 +258,18 @@ validate: ## Validate config files and project structure
 
 .PHONY: profile persona grant grants revoke persona-demo seed-demo persona-export
 
+# The bare echo ends a last line that has no line break; the new setting would
+# otherwise become part of that value.
 profile: ## Render a profile's persona files (as make persona) + set it in .env (PROFILE=<name>)
 	@$(NEED_PROFILE)
 	@$(LOAD_ENV); uv run python workflows/scripts/persona_render.py "$$PROFILE_ARG"
 	@if [ -f .env ]; then \
 		if grep -q '^CLAWRANGE_PROFILE=' .env; then \
 			sed -i.bak "s/^CLAWRANGE_PROFILE=.*/CLAWRANGE_PROFILE=$$PROFILE_ARG/" .env && rm -f .env.bak; \
-		else echo "CLAWRANGE_PROFILE=$$PROFILE_ARG" >> .env; fi; \
+		else \
+			if [ -n "$$(tail -c 1 .env)" ]; then echo >> .env; fi; \
+			echo "CLAWRANGE_PROFILE=$$PROFILE_ARG" >> .env; \
+		fi; \
 		echo "set CLAWRANGE_PROFILE=$$PROFILE_ARG in .env"; \
 	else echo "no .env yet — run 'make setup' first (CLAWRANGE_PROFILE not set)"; fi
 
@@ -316,7 +324,7 @@ lint: ## Run all linters: ShellCheck (scripts) + ruff + mypy (Python)
 	@command -v shellcheck >/dev/null 2>&1 || { \
 		echo "ERROR: shellcheck not installed (apt install shellcheck / brew install shellcheck)" >&2; \
 		exit 1; }
-	@shellcheck --severity=warning scripts/*.sh scripts/tests/*.sh workflows/*.sh && echo "All scripts pass ShellCheck"
+	@shellcheck --severity=warning scripts/*.sh scripts/tests/*.sh workflows/*.sh openclaw/*.sh && echo "All scripts pass ShellCheck"
 	@uv run ruff check .
 	@uv run ruff format --check .
 	@uv run mypy workflows scripts tests
