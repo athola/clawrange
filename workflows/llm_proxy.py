@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -351,6 +352,32 @@ def _note_error(tier_name: str, resp: httpx.Response, reasons: dict[str, str]) -
     )
 
 
+async def _call_tier(
+    tier: dict, body: dict, api_key: str, reasons: dict[str, str]
+) -> httpx.Response | None:
+    """The tier's raw response, or None once a timeout has been counted.
+
+    Every other error is the caller's to handle.
+    """
+    tier_name = tier["name"]
+    non_stream_body = {**body, "stream": False}
+    try:
+        return await asyncio.wait_for(
+            llm._call_provider(
+                tier["provider"],
+                tier["models"],
+                non_stream_body,
+                api_key,
+                deadline=llm.PROVIDER_TIMEOUT,
+            ),
+            timeout=llm.PROVIDER_TIMEOUT,
+        )
+    except TimeoutError:
+        _count_failure(tier_name, reasons, f"no reply within {llm.PROVIDER_TIMEOUT}s")
+        llm._background_notify(tier_name, f"Timeout on {tier_name}")
+        return None
+
+
 async def _try_single_tier(
     tier: dict,
     body: dict,
@@ -375,9 +402,7 @@ async def _try_single_tier(
     a deferral counts as no answer, but is kept in ``deferred``.
     """
     tier_name = tier["name"]
-    provider = tier["provider"]
-    models = tier["models"]
-    provider_config = llm.CONFIG["providers"][provider]
+    provider_config = llm.CONFIG["providers"][tier["provider"]]
     api_key = os.getenv(provider_config["env_key"], "")
     reasons = failures if failures is not None else {}
 
@@ -392,25 +417,9 @@ async def _try_single_tier(
         )
 
     try:
-        non_stream_body = {**body, "stream": False}
-        try:
-            resp = await asyncio.wait_for(
-                llm._call_provider(
-                    provider,
-                    models,
-                    non_stream_body,
-                    api_key,
-                    deadline=llm.PROVIDER_TIMEOUT,
-                ),
-                timeout=llm.PROVIDER_TIMEOUT,
-            )
-        except TimeoutError:
-            _count_failure(
-                tier_name, reasons, f"no reply within {llm.PROVIDER_TIMEOUT}s"
-            )
-            llm._background_notify(tier_name, f"Timeout on {tier_name}")
+        resp = await _call_tier(tier, body, api_key, reasons)
+        if resp is None:
             return None, None
-
         if resp.status_code == 200:
             return _accept_reply(tier_name, resp, reasons, deferred), None
         if provider_errors._is_rate_limited(resp):
@@ -582,6 +591,84 @@ _FILE_ACCESS_HINT = (
 TASK_OWN_MESSAGE = "Send `/task` as its own message; nothing was changed."
 
 
+async def _registry_reply(last_user_msg: str, state: Any) -> JSONResponse | None:
+    """The reply of a registered command (commands/), or None for no match."""
+    reply = await REGISTRY.dispatch(
+        last_user_msg,
+        Ctx(
+            brain_db=state.brain_db,
+            profile=getattr(state, "profile", None),
+            scheduler=getattr(state, "scheduler", None),
+        ),
+    )
+    return None if reply is None else chat_commands._reply(reply)
+
+
+@dataclass(frozen=True)
+class _UnregisteredCommands:
+    """The parsed task, marketing and persona commands of one message.
+
+    They predate the registry and take the whole message as their text.
+    """
+
+    task: dict | None
+    marketing: dict | None
+    persona: str | None
+
+    @classmethod
+    def found_in(cls, message: str) -> "_UnregisteredCommands":
+        return cls(
+            task=chat_commands._extract_task_command(message),
+            marketing=chat_commands._extract_marketing_command(message),
+            persona=chat_commands._extract_persona_command(message),
+        )
+
+    @property
+    def own_the_text(self) -> bool:
+        return (
+            self.task is not None
+            or self.marketing is not None
+            or self.persona is not None
+        )
+
+
+async def _unregistered_reply(
+    commands: _UnregisteredCommands, last_user_msg: str, state: Any
+) -> JSONResponse | None:
+    """The reply to a task, marketing or persona command, or None."""
+    # Intercept !task commands — enqueue, list, cancel, reprioritize. On the
+    # last line of other text only a read runs: that text may be quoted, so
+    # a write is refused, and never handed to a model (TR-027).
+    task_action = commands.task
+    if task_action is None:
+        raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
+        task_action = chat_commands._extract_task_command(raw_last_line)
+        if task_action is not None and task_action["type"] not in ("list", "tail"):
+            return chat_commands._reply(TASK_OWN_MESSAGE)
+    if task_action is not None:
+        return await chat_commands._dispatch_task_command(
+            task_action, brain_db=state.brain_db
+        )
+
+    # Intercept marketing commands (/sched, /scan, /projects, /marketing)
+    if commands.marketing is not None:
+        return await chat_commands._dispatch_marketing_command(
+            commands.marketing,
+            brain_db=state.brain_db,
+            scheduler=getattr(state, "scheduler", None),
+        )
+
+    # Intercept !persona / !learn (alias, TR-013) — explicit feedback and
+    # on-demand reflection
+    if commands.persona is not None:
+        return await chat_commands._dispatch_persona_command(
+            commands.persona,
+            brain_db=state.brain_db,
+            profile_provider=state.profile_provider,
+        )
+    return None
+
+
 async def _answer_by_code(
     last_user_msg: str, state: Any, *, heartbeat_ok: bool
 ) -> JSONResponse | None:
@@ -609,35 +696,19 @@ async def _answer_by_code(
             profile=getattr(state, "profile", None),
         )
 
-    async def registry_reply():
-        reply = await REGISTRY.dispatch(
-            last_user_msg,
-            Ctx(
-                brain_db=brain_db,
-                profile=getattr(state, "profile", None),
-                scheduler=getattr(state, "scheduler", None),
-            ),
-        )
-        return None if reply is None else chat_commands._reply(reply)
-
     # A list pasted below /todo or /shop owns all its lines: none of them may
     # fall through to the last-line checks below ("status" is an item here).
     if REGISTRY.takes_lines_below(last_user_msg):
-        pasted = await registry_reply()
+        pasted = await _registry_reply(last_user_msg, state)
         if pasted is not None:
             return pasted
 
-    task_action = chat_commands._extract_task_command(last_user_msg)
-    marketing_cmd = chat_commands._extract_marketing_command(last_user_msg)
-    persona_args = chat_commands._extract_persona_command(last_user_msg)
+    unregistered = _UnregisteredCommands.found_in(last_user_msg)
 
     # Intercept !help and /tier, also on the last line (the text above it may
     # be an envelope we do not know). Not below a command that takes the whole
     # message: its last line is part of its text.
-    owns_text = (
-        task_action is not None or marketing_cmd is not None or persona_args is not None
-    )
-    asked = "" if owns_text else msg_lower.rsplit("\n", 1)[-1].strip()
+    asked = "" if unregistered.own_the_text else msg_lower.rsplit("\n", 1)[-1].strip()
     if asked in _HELP_COMMANDS:
         return chat_commands._handle_help()
 
@@ -651,40 +722,14 @@ async def _answer_by_code(
             brain_db=brain_db, profile=getattr(state, "profile", None)
         )
 
-    # Intercept !task commands — enqueue, list, cancel, reprioritize. On the
-    # last line of other text only a read runs: that text may be quoted, so
-    # a write is refused, and never handed to a model (TR-027).
-    if task_action is None:
-        raw_last_line = last_user_msg.rstrip().rsplit("\n", 1)[-1].strip()
-        task_action = chat_commands._extract_task_command(raw_last_line)
-        if task_action is not None and task_action["type"] not in ("list", "tail"):
-            return chat_commands._reply(TASK_OWN_MESSAGE)
-    if task_action is not None:
-        return await chat_commands._dispatch_task_command(
-            task_action, brain_db=brain_db
-        )
-
-    # Intercept marketing commands (/sched, /scan, /projects, /marketing)
-    if marketing_cmd is not None:
-        return await chat_commands._dispatch_marketing_command(
-            marketing_cmd,
-            brain_db=brain_db,
-            scheduler=getattr(state, "scheduler", None),
-        )
-
-    # Intercept !persona / !learn (alias, TR-013) — explicit feedback and
-    # on-demand reflection
-    if persona_args is not None:
-        return await chat_commands._dispatch_persona_command(
-            persona_args,
-            brain_db=brain_db,
-            profile_provider=state.profile_provider,
-        )
+    reply = await _unregistered_reply(unregistered, last_user_msg, state)
+    if reply is not None:
+        return reply
 
     # Registered chat commands (commands/): one matcher, one dispatch. This
     # sits where /todo was evaluated before the registry, so a legacy command
     # whose text ends in a /todo line (`/task x\n/todo`) keeps precedence.
-    registered = await registry_reply()
+    registered = await _registry_reply(last_user_msg, state)
     if registered is not None:
         return registered
 
@@ -846,6 +891,28 @@ def _forwardable_history(messages: list[dict]) -> list[dict]:
     ]
 
 
+def _forwardable_body(raw_body: dict, messages: list[dict]) -> dict:
+    """The request body a provider gets: allowed fields only, the history a
+    model may see, and our reminder as its last message."""
+    messages = _forwardable_history(messages)
+
+    # Allowlist body fields
+    body = {k: v for k, v in raw_body.items() if k in ALLOWED_BODY_FIELDS}
+    body["messages"] = messages
+
+    # Inject anti-hallucination reinforcement as a TRAILING system message
+    # (see _ANTI_HALLUCINATION_* for why it goes last and why it is always
+    # injected, tools or not).
+    reminder = (
+        _ANTI_HALLUCINATION_TOOLS if body.get("tools") else _ANTI_HALLUCINATION_PLAIN
+    )
+    if hints := REGISTRY.llm_hints():
+        reminder = f"{reminder}\n{hints}"
+    reminder = f"{reminder}\n{_FILE_ACCESS_HINT}"
+    messages.append({"role": "system", "content": reminder})
+    return body
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -874,25 +941,10 @@ async def chat_completions(
     if answered is not None:
         return _wrap_json_as_sse(answered) if is_stream else answered
 
-    messages = _forwardable_history(messages)
-
-    # Allowlist body fields
-    body = {k: v for k, v in raw_body.items() if k in ALLOWED_BODY_FIELDS}
-    body["messages"] = messages
-
-    # Inject anti-hallucination reinforcement as a TRAILING system message
-    # (see _ANTI_HALLUCINATION_* for why it goes last and why it is always
-    # injected, tools or not).
-    reminder = (
-        _ANTI_HALLUCINATION_TOOLS if body.get("tools") else _ANTI_HALLUCINATION_PLAIN
-    )
-    if hints := REGISTRY.llm_hints():
-        reminder = f"{reminder}\n{hints}"
-    reminder = f"{reminder}\n{_FILE_ACCESS_HINT}"
-    messages.append({"role": "system", "content": reminder})
+    body = _forwardable_body(raw_body, messages)
 
     # Tier routing — explicit !keyword overrides, otherwise race all free tiers
-    forced_tier = _detect_tier_hint(messages)
+    forced_tier = _detect_tier_hint(body["messages"])
     if forced_tier:
         print(f"[PROXY] tier hint detected: {forced_tier}", flush=True)
     else:
