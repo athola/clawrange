@@ -129,6 +129,7 @@ async def awesome_lists_watch_generator(
             url = f"github.com/{project['owner']}/{project['repo']}"
             if not found.get(url, False):
                 posture = project.get("posture", "")
+                # A drafting job: no scanner takes it, so it goes to the LLM.
                 desc = (
                     f"Awesome-list watch: {project['slug']} not yet listed in "
                     f"{list_owner}/{list_repo}. Draft a PR description and "

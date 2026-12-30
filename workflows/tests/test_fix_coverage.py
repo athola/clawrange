@@ -17,6 +17,7 @@ import pytest
 from apscheduler.triggers.cron import CronTrigger
 from fastapi.testclient import TestClient
 
+import app as app_module
 import auth
 import digest
 import github_search
@@ -637,7 +638,7 @@ class TestScanCommand:
         )
         text = chat("/scan github flaky test --kind issues")
         assert text.startswith("GitHub scan (issues): flaky test (1 results)")
-        assert "1. issue 4\n   https://github.com/o/r/issues/4" in text
+        assert "1. issue 4 — o/r#4\n   https://github.com/o/r/issues/4" in text
 
     def test_github_usage_empty_and_upstream(self, chat, monkeypatch):
         assert chat("/scan github --kind issues").startswith("Usage: /scan github")
@@ -817,6 +818,17 @@ class TestTierCommand:
             llm, "_check_openrouter_balance", AsyncMock(return_value=None)
         )
         assert "Last used: claude-sub" in chat("!tier")
+
+    def test_chat_and_telegram_say_the_same(self, chat, app, monkeypatch):
+        monkeypatch.setattr(
+            llm, "_check_openrouter_balance", AsyncMock(return_value=None)
+        )
+        notify = AsyncMock(return_value=True)
+        monkeypatch.setattr(app_module, "notify", notify)
+        sent = TestClient(app).post("/tier/notify", headers=AUTH).json()["message"]
+        assert sent == chat("/tier")
+        # One underscore alone is a Markdown error in Telegram.
+        assert "_" not in notify.await_args.args[0].replace(r"\_", "")
 
 
 # ─── research_router: marketing scan branches ───────────────────────

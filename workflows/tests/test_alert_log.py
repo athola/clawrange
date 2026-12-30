@@ -586,6 +586,8 @@ def test_tier_notify_records_as_tier(client, log, sent, monkeypatch):
 
     monkeypatch.setattr(llm, "_check_openrouter_balance", AsyncMock(return_value=None))
     assert client.post("/tier/notify").json()["sent"] is True
+    # Logged as it reads, without the Markdown escapes of the send.
+    assert "claude_bridge.py" in log[0][1]
     assert [row[0] for row in log] == ["tier"]
 
 

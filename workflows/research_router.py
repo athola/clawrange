@@ -26,9 +26,6 @@ _MARKETING_SCAN_PATTERNS = {
     "traffic": re.compile(
         r"(?:Weekly )?traffic snapshot for ([^\s:/]+)/([^\s:]+)", re.IGNORECASE
     ),
-    "awesome": re.compile(
-        r"Awesome-list watch: ([^\s:]+) not yet listed", re.IGNORECASE
-    ),
 }
 
 # Results shown per scan; only these are marked seen, so the rest can
@@ -42,6 +39,23 @@ async def traffic_unavailable(owner: str, repo: str) -> str:
     if not await github_search.is_configured():
         return f"{owner}/{repo}: traffic unavailable (needs GITHUB_PAT with repo scope)"
     return f"{owner}/{repo}: traffic unavailable (GitHub API call failed, see logs)"
+
+
+def reddit_item(i: int, post) -> str:
+    """One post in a scan's numbered list, for tasks and chat."""
+    return (
+        f"{i}. {post.title}\n"
+        f"   r/{post.subreddit} | {post.score}pts | {post.comments} comments\n"
+        f"   {post.url}"
+    )
+
+
+def traffic_text(owner: str, repo: str, traffic) -> str:
+    return (
+        f"Traffic for {owner}/{repo} (14 days):\n"
+        f"  Views: {traffic.views_count} ({traffic.views_uniques} unique)\n"
+        f"  Clones: {traffic.clones_count} ({traffic.clones_uniques} unique)"
+    )
 
 
 def _channel_errors(result: dict) -> str:
@@ -60,8 +74,8 @@ POSITIVE RULES:
 - Lead with the user problem solved
 - Include real upvote counts, comment counts, and timestamps when available
 - Cite source URLs for every claim
-- For comment suggestions, anchor in the user's question first; mention the "
-project as a relevant tool second
+- For comment suggestions, anchor in the user's question first; mention the
+  project as a relevant tool second
 """
 
 
@@ -197,11 +211,7 @@ async def _scan_reddit(slug: str, brain_db) -> str | None:
     shown = results[:_REDDIT_SHOWN]
     lines = [f"Reddit scan for {slug} ({len(results)} results):\n"]
     for i, r in enumerate(shown, 1):
-        lines.append(
-            f"{i}. {r.title}\n"
-            f"   r/{r.subreddit} | {r.score}pts | {r.comments} comments\n"
-            f"   {r.url}"
-        )
+        lines.append(reddit_item(i, r))
 
     for r in shown:
         brain_db.mark_seen("reddit_post", r.id, slug)
@@ -266,11 +276,7 @@ async def _report_traffic(owner: str, repo_name: str) -> str:
         # failed task, not an answer.
         raise UpstreamError(reason)
 
-    return (
-        f"Traffic for {owner}/{repo_name} (14 days):\n"
-        f"  Views: {traffic.views_count} ({traffic.views_uniques} unique)\n"
-        f"  Clones: {traffic.clones_count} ({traffic.clones_uniques} unique)"
-    )
+    return traffic_text(owner, repo_name, traffic)
 
 
 async def _try_marketing_scan(description: str, brain_db) -> str | None:
@@ -289,8 +295,5 @@ async def _try_marketing_scan(description: str, brain_db) -> str | None:
             return await _scan_github(match.group(1), brain_db)
         if kind == "traffic":
             return await _report_traffic(match.group(1), match.group(2))
-        if kind == "awesome":
-            # These tasks are typically LLM-generated drafts, let them fall through
-            return None
 
     return None

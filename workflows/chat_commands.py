@@ -10,7 +10,7 @@ The dispatchers llm_proxy calls (`_dispatch_task_command`,
 `_dispatch_home_command`, `_dispatch_ledger_command`) return a synthetic
 response, which llm_proxy wraps as SSE for a streaming client. It calls the
 /tier and !help handlers directly. The handlers below the dispatchers return
-plain text, except the persona one.
+plain text.
 """
 
 import asyncio
@@ -53,25 +53,7 @@ def _reply(text: str) -> JSONResponse:
 
 async def _handle_tier_command() -> JSONResponse:
     """Return current tier status, balance, and circuit breaker state."""
-    lines = ["Tier Status\n"]
-    for t in llm.tier_snapshot():
-        lines.append(f"  [{t['status']}] {t['name']} — {t['description']}")
-
-    # Refresh the cache (rate-limited inside), then display what is known.
-    await llm._check_openrouter_balance()
-    lines.append("")
-    lines.append(
-        f"OpenRouter balance: {llm.describe_balance()} "
-        f"(floor: ${llm.OPENROUTER_BALANCE_FLOOR:.2f})"
-    )
-
-    if llm._last_tier_used:
-        lines.append(f"Last used: {llm._last_tier_used}")
-    else:
-        lines.append("Last used: none yet")
-
-    lines.append("Paid tier: only when you add !paid at the end of a message")
-    return _reply("\n".join(lines))
+    return _reply(await llm.tier_status_text())
 
 
 # ─── !help Command ─────────────────────────────────────────────
@@ -309,7 +291,7 @@ def _sched_list(args: str, *, brain_db) -> str:
         lines.append(
             f"  [{status}] {s['name']} ({s['id']})\n"
             f"    cron: {s['cron']} | kind: {s['kind']}\n"
-            f"    last: {last or 'never'}"
+            f"    last: {last}"
         )
     lines.append("\n/sched show|pause|resume|rm|run <id|name>")
     return "\n".join(lines)
@@ -466,11 +448,7 @@ async def _scan_reddit(args: str, *, brain_db) -> str:
 
     lines = [f"Reddit scan: {topic} ({len(results)} results)\n"]
     for i, r in enumerate(results[:10], 1):
-        lines.append(
-            f"{i}. {r.title}\n"
-            f"   r/{r.subreddit} | {r.score}pts | {r.comments} comments\n"
-            f"   {r.url}"
-        )
+        lines.append(research_router.reddit_item(i, r))
         if r.snippet:
             lines.append(f"   {r.snippet[:120]}")
 
@@ -521,7 +499,9 @@ async def _scan_github(args: str, *, brain_db) -> str:
                 f"   {item.url}"
             )
         else:
-            lines.append(f"{i}. {item.title}\n   {item.url}")
+            lines.append(
+                f"{i}. {item.title} — {item.repository}#{item.number}\n   {item.url}"
+            )
 
     return "\n".join(lines)
 
@@ -557,14 +537,6 @@ async def _handle_scan_command(subcmd: str, args: str, *, brain_db) -> str:
     )
 
 
-def _traffic_lines(owner: str, repo: str, traffic) -> str:
-    return (
-        f"Traffic for {owner}/{repo} (14 days)\n"
-        f"  Views: {traffic.views_count} ({traffic.views_uniques} unique)\n"
-        f"  Clones: {traffic.clones_count} ({traffic.clones_uniques} unique)"
-    )
-
-
 async def _github_traffic(slug: str, brain_db) -> str:
     """/scan github traffic [slug]: one project, or every tracked one."""
     if slug:
@@ -582,7 +554,7 @@ async def _github_traffic(slug: str, brain_db) -> str:
         owner, repo = proj["owner"], proj["repo"]
         traffic = await github_search.get_self_traffic(owner, repo)
         if traffic:
-            blocks.append(_traffic_lines(owner, repo, traffic))
+            blocks.append(research_router.traffic_text(owner, repo, traffic))
         else:
             blocks.append(await research_router.traffic_unavailable(owner, repo))
     return "\n\n".join(blocks)
@@ -728,10 +700,8 @@ async def _dispatch_task_command(cmd: dict, *, brain_db) -> JSONResponse:
         text = _handle_tasks_tail(brain_db)
     elif cmd["type"] == "create":
         text = _handle_task_command(cmd["description"], brain_db)
-    elif cmd["type"] == "action":
-        text = _handle_task_action(cmd["action"], cmd["args"], brain_db)
     else:
-        text = "Unknown task command. Try: /task <description> or /tasks"
+        text = _handle_task_action(cmd["action"], cmd["args"], brain_db)
     return _reply(text)
 
 
@@ -871,7 +841,7 @@ def _extract_persona_command(msg: str) -> str | None:
     return stripped[len(first_word) :]
 
 
-async def _handle_persona_command(
+async def _dispatch_persona_command(
     args: str, *, brain_db, profile_provider
 ) -> JSONResponse:
     """``profile_provider`` is the one the /persona routes use: it returns
@@ -916,18 +886,8 @@ async def _handle_persona_command(
     )
 
 
-async def _dispatch_persona_command(
-    args: str, *, brain_db, profile_provider
-) -> JSONResponse:
-    """Run a !persona / !learn command."""
-    return await _handle_persona_command(
-        args, brain_db=brain_db, profile_provider=profile_provider
-    )
-
-
 # ─── !home / !net Commands ──────────────────────────────────────
 
-HOME_NOT_CONFIGURED = HOMELAB_NOT_CONFIGURED
 HOME_DO_USAGE = "Usage: /home do <domain.service> <entity_id>"
 HOME_CONFIRM_USAGE = "Usage: /home confirm <6-digit code>"
 HOME_OWN_MESSAGE = (
@@ -990,7 +950,7 @@ async def _handle_home_command(cmd: tuple[str, ...], *, brain_db, profile) -> st
     """Answer a !home / !net command. Deterministic text, never an LLM."""
     cfg = HomelabConfig.from_profile(profile) if profile is not None else None
     if cfg is None or not cfg.configured:
-        return HOME_NOT_CONFIGURED
+        return HOMELAB_NOT_CONFIGURED
     cfg = homelab_service.effective_config(brain_db, cfg)
     kind = cmd[0]
     if kind == "usage":

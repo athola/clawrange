@@ -430,18 +430,10 @@ async def tier_status():
 @router.post("/tier/notify")
 async def tier_notify():
     """Send tier status to Telegram — hit this endpoint to get status in chat."""
-    lines = ["*Tier Status*\n"]
-    lines += [f"  [{t['status']}] {t['name']}" for t in llm.tier_snapshot()]
-
-    await llm._check_openrouter_balance()  # refresh the cache
-    floor = llm.OPENROUTER_BALANCE_FLOOR
-    lines.append(f"\nBalance: {llm.describe_balance()} (floor: ${floor:.2f})")
-    lines.append(f"Last used: {llm._last_tier_used or 'none'}")
-    lines.append("Paid fallback: off (add !paid at the end of a message to use it)")
-
-    text = "\n".join(lines)
-    with telegram.alert_source("tier"):
-        sent = await notify(text)
+    text = await llm.tier_status_text()
+    with telegram.alert_source("tier"), telegram.recorded_as(text):
+        # An underscore alone opens Markdown italics that never close.
+        sent = await notify(text.replace("_", r"\_"))
     return {"sent": sent, "message": text}
 
 
