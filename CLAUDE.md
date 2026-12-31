@@ -37,7 +37,8 @@ Tailscale and Caddy gateway.
   keys, which 2026.11.5+ rejects; keeps dreaming, self-learning and
   cross-conversation recall off; the proxy `apiKey` is an env SecretRef,
   never the token, and `tools.fs.workspaceOnly` keeps agents' file tools in
-  their workspace), `secrets-plan.json` (one-time migration of the
+  their workspace; `web_search` is the Perplexity plugin, installed once by
+  hand, TR-034), `secrets-plan.json` (one-time migration of the
   plaintext auth-profile copy; never run on start, see
   `docs/DEPLOYMENT_GUIDE.md`)
 - `workflows/`: FastAPI service:
@@ -245,6 +246,8 @@ Tailscale and Caddy gateway.
   Anthropic/OpenAI/ByteDance APIs directly: Claude is reached only
   through `scripts/claude_bridge.py`, which drives the operator's
   logged-in `claude` CLI in tmux (subscription, not API credit).
+  One exception: OpenClaw's `web_search` calls OpenRouter directly, outside
+  the proxy's balance floor (TR-034).
 - Shell scripts use **Bash** (`#!/usr/bin/env bash`) and must work on
   macOS and Ubuntu.
 - Python tooling is uv-managed: ruff, mypy, and pytest run via `uv run`

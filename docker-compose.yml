@@ -90,9 +90,10 @@ services:
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
       # The rootfs is read-only; 2026.8+ stages SQLite snapshots in the cache dir.
       - XDG_CACHE_HOME=/tmp/.cache
-      # 2026.11.5+ installs provider plugins it infers from env (Perplexity
-      # web_search from OPENROUTER_API_KEY) with npm, which needs a writable
-      # cache; the rootfs leaves it nowhere else to write.
+      # `openclaw plugins install` and `doctor --fix` run npm, which needs a
+      # writable cache; the rootfs leaves it nowhere else to write. The
+      # web_search plugin is installed that way, once, by hand: a start does
+      # not install it (docs/DEPLOYMENT_GUIDE.md, "Web search").
       - npm_config_cache=/tmp/.npm
     user: "0:0"
     security_opt:
