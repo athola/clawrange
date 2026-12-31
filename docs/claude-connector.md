@@ -25,6 +25,7 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `research_sessions` | `GET /research/sessions[/{id}]` | read |
 | `stack_status` | `/healthz`, `/tier`, `/sched`, and alerts from `/alerts` (the last day's count, the last week's undelivered, the newest 5 flattened and cut to 200 characters) | read |
 | `alerts_recent` | `GET /alerts` (what went to Telegram; texts shortened unless `full`, at most 20 alerts with `full`) | read |
+| `deals_search` | `GET /deals/search`: eBay and Slickdeals listings for any product, with total price, condition, seller feedback, link, tier and red flags | read, reaches the web |
 | `homelab_status` | `GET /homelab/status` (profile has `homelab`) | read |
 | `crm_query` | `POST /crm/query` (profile has `crm`) | read |
 | `security_status` | `GET /homelab/security` (homelab): overall verdict, findings, new devices since the baseline, management ports against the baseline, RouterOS version, MikroTik KEV entries to check, pending HA updates, Kuma monitors down | read |
@@ -32,6 +33,29 @@ Claude (Anthropic cloud) ──HTTPS──► Funnel or Caddy ──► connecto
 | `monitoring_settings` | `GET /homelab/settings` (homelab) | read |
 | `monitoring_change_propose` | `POST /homelab/settings/propose` (homelab; dry run unless `dry_run=false`, which sends a code to Telegram) | write, destructive, asks first |
 | `monitoring_change_confirm` | `POST /homelab/settings/confirm` with the code from Telegram (homelab) | silences monitoring, asks first |
+
+### Deal search
+
+`deals_search` runs the daily homelab rundown's own eBay and Slickdeals
+fetch, title matching, red flags and tiers on a product you name
+(`workflows/deal_search.py`). It buys nothing and records nothing, so the
+rundown's price history and its list of reported deals stay as they were.
+The eBay keys stay in workflows (`EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`);
+the connector never sees them. Without them the reply says that eBay is not
+configured and still lists what Slickdeals has.
+
+- Every word of the query must be in a listing's title, and a listing "for"
+  the product (a cover for a tent) is left out.
+- With `great_price`, each listing is judged against it. Without one, 20%
+  under the median these listings ask stands in, once 8 of them have a price
+  and no red flag. eBay gives asking prices only, not what things sold for.
+- One search reads up to 50 eBay listings, Buy It Now only. A listing with a
+  choice of sizes or colours is left out: eBay gives only its cheapest price.
+- ServeTheHome and the Reddit sale forums stay with the rundown, since they
+  only carry homelab hardware.
+
+The daily rundown is not repeated as data here: read it with
+`alerts_recent`, `source=homelab_deals` and `full=true`.
 
 ### Control tools (TR-031)
 

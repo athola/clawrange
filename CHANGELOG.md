@@ -8,6 +8,15 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ## [Unreleased]
 
+### Added
+
+- Claude can search for deals on any product: the connector's `deals_search`
+  tool and `GET /deals/search` read eBay and Slickdeals and judge each
+  listing as the daily homelab rundown does. The rundown itself is
+  unchanged. To get the tool, update workflows, run `make connector-start`,
+  then remove and re-add the connector in Claude
+  (`docs/claude-connector.md`).
+
 ### Fixed
 
 - The assistant's `web_search` works. Its persona told it to search, but no

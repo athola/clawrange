@@ -29,6 +29,7 @@ from brain import Limit, PathSegment, create_brain_router
 from brain_db import SUBREDDIT_PATTERN, BrainDB, NameTaken, TaskStatus
 from crm import get_adapter
 from crm_api import create_crm_router
+from deals_api import router as deals_router
 from errors import UpstreamError, describe
 from generators.seeding import seed_from_profile
 from homelab_api import create_homelab_router
@@ -978,5 +979,6 @@ def create_app(brain_db: BrainDB | None = None) -> FastAPI:
         create_persona_router(db, profile_provider, _persona_render_targets)
     )
     app.include_router(alerts_router)
+    app.include_router(deals_router)
     app.include_router(router)
     return app

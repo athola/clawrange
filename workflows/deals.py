@@ -175,6 +175,7 @@ class Listing:
     # The source quotes shipping apart from price (eBay), so shipping=None
     # means unknown rather than included. Feed posts state one price.
     shipping_itemized: bool = False
+    posted: str = ""  # when a feed post went up, ISO 8601; "" when unknown
 
     def __post_init__(self) -> None:
         # Titles are untrusted; a line break in one would add a line of its
@@ -361,7 +362,9 @@ def match_target(listing: Listing, targets: list[WatchTarget]) -> WatchTarget | 
             continue
         if any(_excluded(offered, x) for x in t.exclude):
             continue
-        if before_for != offered and not _has_words(before_for, words):
+        accessory = before_for != offered and not _has_words(before_for, words)
+        # A query that says "for" itself ("wheels for a stroller") wants one.
+        if accessory and "for" not in words:
             continue
         if _vram_contradicts(offered, t):
             continue

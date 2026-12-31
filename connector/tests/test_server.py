@@ -1126,3 +1126,36 @@ def test_a_non_json_success_reply_is_a_tool_error(monkeypatch):
     )
     with pytest.raises(ToolError, match="not JSON"):
         asyncio.run(server._call("GET", "/alerts"))
+
+
+def test_deals_search_sends_each_word_and_leaves_out_what_was_not_asked(monkeypatch):
+    sent: list = []
+    transport = httpx.MockTransport(
+        lambda request: sent.append(request) or httpx.Response(200, json={"found": 0})
+    )
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(**{**kw, "transport": transport})
+    )
+    monkeypatch.setattr(server, "PROXY_AUTH_TOKEN", "t")
+
+    async def run():
+        async with Client(server.create_server(None)) as c:
+            await c.call_tool(
+                "deals_search",
+                {"query": "camping tent", "exclude": ["footprint", "cover"]},
+            )
+            return {t.name: t for t in await c.list_tools()}["deals_search"]
+
+    tool = asyncio.run(run())
+    [request] = sent
+    assert request.url.path == "/deals/search"
+    assert request.url.params.multi_items() == [
+        ("query", "camping tent"),
+        ("condition", "any"),
+        ("exclude", "footprint"),
+        ("exclude", "cover"),
+        ("limit", "10"),
+    ]
+    assert tool.annotations.readOnlyHint is True
+    assert tool.annotations.openWorldHint is True
