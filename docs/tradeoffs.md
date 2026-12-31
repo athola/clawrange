@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-035 | execute | accepted | Scheduled research that clears a bar becomes a GitHub issue in the owner's own listed repos, without approval |
 | TR-034 | execute | accepted | The assistant's `web_search` is OpenClaw's Perplexity plugin through OpenRouter, outside the proxy and its balance floor |
 | TR-033 | execute | accepted | Messages Telegram never took are summed up once it is reachable; an offline machine is named instead of blaming Home Assistant and Kuma |
 | TR-032 | execute | accepted | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
@@ -60,6 +61,37 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
+
+## TR-035: Relevant research becomes a GitHub issue without asking
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of daily research whose good
+  ideas ended as marketing drafts nobody could pick up later, facing the
+  risk of a bot filling public repos with noise or web text, we decided to
+  **open issues automatically, only in repos the profile lists, with the
+  model scoring and code deciding**, to achieve a backlog the owner can
+  work from, accepting public text nobody approved first.
+- **How it works**:
+  - `repo_issues` runs daily and judges each new scheduled `research:tome:`
+    result once per repo. Fit must reach 7 and the other scores 5 of 10. At
+    most one issue per repo and run, and two a week.
+  - The model fills in short fields and code builds the issue: no links
+    except sources found in the research, no mentions, images, HTML or
+    references to other issues. GitHub links are shown as code, because a
+    live one adds an event to the other project's issue.
+  - A hidden marker names the research. The weekly limit and the check for
+    a create that timed out both read it from GitHub, not a local count.
+- **Options weighed**: a `[DRAFT]` task or a Telegram approval per issue
+  (safer, but the owner asked for automatic; closing an issue is cheap).
+  Judging chat research too: rejected, since a private question could end
+  up in a public repo. A separate token for writing: not required, but a
+  fine-grained one limited to these repos is the better setup.
+- **Negative consequences**: changes TR-011 for the owner's own repos only;
+  nothing posts to anyone else's. A wrong issue has to be closed by hand,
+  and its title then stops the same idea from coming back.
+- **Reversibility**: HIGH. Remove the `repo_issues` block or pause the
+  schedule.
 
 ## TR-034: Web search for the assistant goes straight to OpenRouter
 
@@ -1357,7 +1389,9 @@ is not built.
   attention. Drafts that are not reviewed go stale.
 - **Evidence**: `content_idea` and `comment_draft` in
   `workflows/generators/` only call `create_task`. No code path posts to
-  Reddit, HN, GitHub or X.
+  Reddit, HN or X.
+- **Changed since**: `repo_issues` opens issues in the owner's own repos
+  without approval (TR-035).
 
 ## TR-010: One server-side research orchestrator, called as a tool
 

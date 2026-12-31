@@ -8,8 +8,20 @@ below 1.0, a minor bump may carry breaking changes; they are listed under
 
 ## [Unreleased]
 
+### Added
+
+- ClawRange opens GitHub issues in your own repos when its daily research
+  finds something relevant enough to work on later. A new `repo_issues`
+  profile block lists the repos and the bar; the marketing profile turns it
+  on for `claude-night-market`, `skrills`, `simple-resume` and `clawrange`.
+  At most two a week per repo, with the link sent to Telegram (TR-035).
+
 ### Fixed
 
+- Long research results keep their end. The tome bridge kept the first 8,000
+  characters, which are progress notes, and cut the merged report that comes
+  last. It now keeps 24,000 and cuts from the start. Restart the bridge to
+  get this.
 - The assistant's `web_search` works. Its persona told it to search, but no
   search provider was configured, so every try failed with "Unknown tool
   id". It now uses OpenClaw's Perplexity plugin through OpenRouter, at about

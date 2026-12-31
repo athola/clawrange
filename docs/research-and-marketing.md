@@ -329,6 +329,35 @@ Override at runtime with `kwargs` on the schedule:
 - `extra_subreddits`: replace the default extras list
 - `top_per_project`: cap Reddit picks per project (default 4)
 
+#### `repo_issues`: findings filed as GitHub issues
+
+Runs daily at 09:40. It judges each new result of the scheduled research
+(`daily-research-pulse`) against every repo in the profile's `repo_issues`
+block and opens an issue where the finding is relevant enough. Telegram
+gets the link. It does not ask first.
+
+```yaml
+repo_issues:
+  projects: [skrills, simple-resume]  # slugs from seeds.projects
+  min_fit: 7          # of 10: does it belong in this repo
+  min_score: 5        # of 10: actionable, and backed by its sources
+  max_per_week: 2     # per repo
+  label: clawrange-idea
+```
+
+- **Token**: `GITHUB_PAT` needs push access to the repos: classic `repo`
+  scope, or better, a fine-grained token for just these repos with Issues
+  read and write, and Contents and Metadata read.
+- **Another repo**: add it to `seeds.projects`, list its slug here, and add
+  a research topic for it to `daily-research-pulse`. A running install keeps
+  its stored schedule, so change the topics there with `PATCH /sched/{id}`.
+- **Not considered**: research you asked for in chat, because the issue may
+  be public.
+- **Turn it off**: remove the block, or
+  `PATCH /sched/repo-issues` with `{"paused": true}`.
+- **What it did**: `last_status` on `/sched/repo-issues`. The reason for
+  each refusal is in the log (`docker logs msp-workflows | grep repo_issues`).
+
 #### Reddit API access: script-app setup
 
 Without credentials Reddit is **retired**. Reddit stopped issuing

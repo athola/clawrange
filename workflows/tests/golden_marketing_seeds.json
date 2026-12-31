@@ -149,6 +149,13 @@
       "kwargs": {}
     },
     {
+      "id": "repo-issues",
+      "name": "File relevant research findings as GitHub issues",
+      "kind": "repo_issues",
+      "cron": "40 9 * * *",
+      "kwargs": {}
+    },
+    {
       "id": "homelab_deals",
       "name": "Daily homelab hardware deal rundown",
       "kind": "homelab_deals",

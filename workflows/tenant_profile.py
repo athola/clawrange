@@ -188,6 +188,7 @@ def validate(
     _validate_homelab(raw.get("homelab"))
     _validate_outreach(raw.get("outreach"))
     _validate_income_review(raw.get("income_review"))
+    _validate_repo_issues(profile)
     _validate_ledger(raw.get("ledger"))
     _validate_paper(raw.get("paper"))
     _validate_schedules(profile, known_generator_kinds, live_registry=live_registry)
@@ -614,6 +615,20 @@ def _validate_income_review(block: Any) -> None:
         return
     if not isinstance(block, dict) or not isinstance(block.get("checklist", ""), str):
         raise ProfileError("income_review must be a mapping with text `checklist`")
+
+
+def _validate_repo_issues(profile: Profile) -> None:
+    """`repo_issues:` (TR-035); the rules live in issue_ideas so the loader
+    and the generator agree on what is valid."""
+    from issue_ideas import parse_config
+
+    try:
+        parse_config(
+            profile.raw.get("repo_issues"),
+            {str(p.get("slug")) for p in profile.projects},
+        )
+    except ValueError as exc:
+        raise ProfileError(f"repo_issues: {exc}") from exc
 
 
 def _validate_ledger(block: Any) -> None:

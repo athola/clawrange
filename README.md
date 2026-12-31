@@ -83,9 +83,10 @@ before the first start, or the container stops at start.
 - **Research.** `POST /research` fans out across Reddit, GitHub, web,
   academic and TRIZ channels with citation flags; `research:tome:` tasks
   run through your local Claude Code via `scripts/tome_bridge.py`.
-- **Scheduled generators.** 17 kinds of job: scans and content ideas
-  queue drafts as tasks, digests and reports go to Telegram. Nothing is
-  auto-posted.
+- **Scheduled generators.** 18 kinds of job: scans and content ideas
+  queue drafts as tasks, digests and reports go to Telegram, and
+  research worth keeping can become a GitHub issue in your own repos.
+  Nothing is posted anywhere else.
 - **Heartbeat.** An OpenClaw automation job every 10 minutes, answered in
   Python: works one task, reaps stuck ones, sends an hourly digest.
 
