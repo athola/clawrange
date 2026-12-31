@@ -31,6 +31,8 @@ Call = Callable[..., Awaitable[Any]]
 Command = Callable[[str], Awaitable[str]]
 
 READ = {"readOnlyHint": True, "openWorldHint": False}
+# Reads that reach outside the stack (a shop's search).
+READ_OUT = {**READ, "openWorldHint": True}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 # Runs work that reaches outside the stack (Telegram, scanners, the LLM).
 WRITE_OUT = {**WRITE, "openWorldHint": True}

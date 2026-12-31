@@ -22,6 +22,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote_plus
 
 import httpx
@@ -80,6 +81,14 @@ def _price_from(title: str, body: str) -> float | None:
     return parse_price(title if prices_in(title) else body)
 
 
+def _posted(date: str | None) -> str:
+    """An RSS date (RFC 822) as ISO 8601; empty when missing or malformed."""
+    try:
+        return parsedate_to_datetime(date or "").isoformat()
+    except ValueError:
+        return ""
+
+
 def parse_feed(xml_text: str, source: str) -> list[Listing]:
     """Parse RSS 2.0 items or Atom entries into listings.
 
@@ -112,6 +121,7 @@ def parse_feed(xml_text: str, source: str) -> list[Listing]:
                 title=title,
                 url=link,
                 price=_price_from(title, body),
+                posted=_posted(item.findtext("pubDate")),
             )
         )
     for entry in root.iter(f"{{{_NS['atom']}}}entry"):
@@ -328,13 +338,16 @@ async def fetch_ebay(
     The price window runs from the too-good-to-be-true floor to 130% of the
     great price, so the history median sees the normal market, not only
     bargains. `config` is the profile's `sources.ebay` block: `marketplace`
-    (default EBAY_US), `currency` (USD) and `delivery_country` (US).
+    (default EBAY_US), `currency` (USD) and `delivery_country` (US). A one-off
+    search (`deal_search`) also sets `any_price` (no price window) and
+    `conditions` (eBay condition ids; "" for every condition).
     A target whose request fails is skipped and its query appended to
     `failed` (when given); credential rejections still abort the source.
     """
     cfg = config or {}
     currency = cfg.get("currency") or "USD"
     country = cfg.get("delivery_country") or "US"
+    conditions = cfg.get("conditions", EBAY_CONDITIONS)
     sleep = _sleep or asyncio.sleep
     token = await _ebay_token(client)
     headers = {
@@ -345,16 +358,15 @@ async def fetch_ebay(
     for i, t in enumerate(targets):
         if i and pace:
             await sleep(pace)
-        lo = t.too_good_floor
-        hi = EBAY_PRICE_CEILING * t.great_price
-        params = {
-            "q": t.query,
-            "limit": "50",
-            "filter": (
-                f"price:[{lo:.0f}..{hi:.0f}],priceCurrency:{currency},"
-                f"conditionIds:{{{EBAY_CONDITIONS}}},deliveryCountry:{country}"
-            ),
-        }
+        filters = []
+        if not cfg.get("any_price"):
+            lo = t.too_good_floor
+            hi = EBAY_PRICE_CEILING * t.great_price
+            filters.append(f"price:[{lo:.0f}..{hi:.0f}],priceCurrency:{currency}")
+        if conditions:
+            filters.append(f"conditionIds:{{{conditions}}}")
+        filters.append(f"deliveryCountry:{country}")
+        params = {"q": t.query, "limit": "50", "filter": ",".join(filters)}
         if t.ebay_category:
             params["category_ids"] = t.ebay_category
         try:

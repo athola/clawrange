@@ -70,7 +70,8 @@ Tailscale and Caddy gateway.
     when a scanner, the LLM tiers or a fetch failed, so callers never read
     an outage as an empty result
   - `rundown.py`, `deals.py`, `deal_sources.py`: daily outreach and
-    homelab deal rundowns
+    homelab deal rundowns. `deal_search.py` runs the same deal fetch and
+    judging on any product and records nothing; `deals_api.py` serves it
   - `brain.py`, `brain_db.py`: persistent knowledge store and task queue
   - `embeddings.py`: OpenRouter embeddings (`EMBED_MODEL`/`EMBED_DIM`), one
     sqlite-vec table per model, 10-minute backfill job; hybrid search embeds
@@ -540,6 +541,12 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   rows: the parts that arrived, and the missing ones marked
   `(part N of M)`, with `(parts 1, 2 and 3 of 4 missing)` first when there
   are several.
+
+**Deal search**
+- `GET /deals/search?query=&great_price=&condition=&exclude=&sources=&limit=`:
+  eBay and Slickdeals listings for any product, cheapest first, flagged ones
+  last (`exclude` and `sources` repeat). Bearer only; never returns the eBay
+  keys. A failed source is named in `sources`; 502 when none answered
 
 **Canary**
 - `POST /webhook/test`: echo payload back

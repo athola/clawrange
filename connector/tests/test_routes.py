@@ -26,6 +26,7 @@ TOOLS: dict[str, dict] = {
     "clawrange_command": {"text": "/sched list"},
     "command_help": {},
     "crm_query": {"prompt": "how many?"},
+    "deals_search": {"query": "camping tent"},
     "hardening_plan": {},
     "home": {},
     "home_action_confirm": {"code": "123456"},
