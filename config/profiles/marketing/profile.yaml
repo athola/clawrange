@@ -336,6 +336,11 @@ seeds:
     kind: content_idea
     cron: 0 9 * * *
     kwargs: {}
+  - id: repo-issues
+    name: File relevant research findings as GitHub issues
+    kind: repo_issues
+    cron: 40 9 * * *
+    kwargs: {}
   - id: homelab_deals
     name: Daily homelab hardware deal rundown
     kind: homelab_deals
@@ -379,6 +384,15 @@ seeds:
         and developer-workflow gaps (claude-night-market)'
       - 'AI-assisted resume and job-application tooling: differentiation and
         unmet needs (simple-resume)'
+
+# Repos where the repo_issues schedule may open GitHub issues from scheduled
+# research, without asking first (TR-035). Remove the block to turn it off.
+# The slugs are seeds.projects; GITHUB_PAT must be able to push to the repo.
+repo_issues:
+  projects: [claude-night-market, skrills, simple-resume, clawrange]
+  min_fit: 7        # of 10: does it belong in this repo
+  min_score: 5      # of 10: actionable, and backed by its sources
+  max_per_week: 2   # per repo
 
 # Curated lists the awesome_lists_watch generator checks for every tracked
 # project ("owner/repo"); a schedule's `lists` kwarg overrides this.

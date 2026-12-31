@@ -63,7 +63,9 @@ DEFAULT_TIMEOUT = int(os.environ.get("TOME_BRIDGE_TIMEOUT", "1800"))
 # pre-approves it, and dontAsk denies anything else instead of prompting.
 ALLOWED_TOOLS = ("WebSearch", "WebFetch", "Skill", "Agent")
 MAX_TOPIC_CHARS = 300
-MAX_RESULT_CHARS = 8000
+# A session narrates its progress first and writes the merged report last, so
+# the start is what gets cut. A full run is around 12,000 characters.
+MAX_RESULT_CHARS = 24_000
 
 # Workflows API failures that must not escape a pass: HTTPError and URLError
 # (connection refused, DNS), TimeoutError/ConnectionResetError (OSError), a
@@ -248,8 +250,8 @@ def process_one_task(
     status = "completed" if rc == 0 else "failed"
     body = output or f"tome /research returned exit code {rc}"
     if len(body) > MAX_RESULT_CHARS:
-        marker = f"\n\n[cut, {len(body)} characters in all]"
-        body = body[: MAX_RESULT_CHARS - len(marker)] + marker
+        marker = f"[start cut, {len(body)} characters in all]\n\n"
+        body = marker + body[len(marker) - MAX_RESULT_CHARS :]
 
     if complete_with_retry(base, task_id, body, status):
         logger.info("tome bridge: task %s -> %s", task_id, status)

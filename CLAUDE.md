@@ -130,6 +130,10 @@ Tailscale and Caddy gateway.
     picks) are shared, called as `common.name`; `pulse.py` owns the hot
     pulse's throttle and quiet-hours state. Import everything but
     `GENERATORS` from its topic module
+  - `issue_ideas.py` (pure) and `github_issues.py`: research findings filed
+    as GitHub issues (TR-035), run by `generators/issue_jobs.py`. The model
+    scores, code decides and builds the text. `github_issues` is the only
+    module that writes to GitHub, and never retries a create
   - `watchdog.py`: heartbeat watchdog — alerts Telegram directly when
     OpenClaw heartbeats stall during active hours. Time it was not running
     itself (the machine slept) is not counted as a stall
@@ -551,7 +555,9 @@ stack without one. There is no `/docs`, `/redoc` or `/openapi.json`.
   claims are flagged "needs verification".
 - **Marketing posture**: useful comments first. Product mentions
   only when directly relevant. Drafts queue as `[DRAFT]` tasks for
-  human approval: never auto-post.
+  human approval: never auto-post. One exception: the `repo_issues`
+  schedule opens issues in the operator's own repos listed in the profile
+  (TR-035).
 - **Tracked projects**: `claude-night-market`, `skrills`,
   `simple-resume`, `clawrange`, `personal-brand` (the operator's
   AI-systems voice).
