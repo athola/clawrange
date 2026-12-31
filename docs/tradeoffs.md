@@ -6,6 +6,7 @@ Decisions, the alternatives weighed, and what was given up. Newest first.
 
 | ID | Phase | Status | Decision |
 |----|-------|--------|----------|
+| TR-034 | execute | accepted | The assistant's `web_search` is OpenClaw's Perplexity plugin through OpenRouter, outside the proxy and its balance floor |
 | TR-033 | execute | accepted | Messages Telegram never took are summed up once it is reachable; an offline machine is named instead of blaming Home Assistant and Kuma |
 | TR-032 | execute | accepted | Security check-ins from Claude: summary and hardening plan are read-only, monitoring overrides change only after an out-of-band Telegram code; still no router login |
 | TR-031 | execute | accepted | Connector runs Telegram's commands through `POST /commands/run`; HA actions keep the Telegram code; snooze and quiet mode |
@@ -59,6 +60,31 @@ checked against the code when it was written here, and the
 **Changed since** lines record where the shipped design moved away from
 the plan. TR-025 is reserved for the planning assistant's LLM path, which
 is not built.
+
+## TR-034: Web search for the assistant goes straight to OpenRouter
+
+- **Phase**: execute
+- **Status**: accepted
+- **Decision (Y-statement)**: In the context of a persona told to use
+  `web_search` while OpenClaw had no search provider and answered "Unknown
+  tool id", facing a choice between removing the promise and paying for
+  searches, we decided to **select OpenClaw's Perplexity plugin in the
+  config template, on `perplexity/sonar` through OpenRouter**, to achieve
+  answers with sources from the key the stack already has, accepting spend
+  that the proxy neither sees nor limits.
+- **Options weighed**: Remove `web_search` from the persona (free, but the
+  assistant cannot check anything current). OpenClaw's OpenRouter plugin
+  (it has no search provider). The plugin's default model `sonar-pro`
+  (several times the token price). A search route in `llm_proxy` for
+  OpenClaw to call (keeps the balance floor, but needs a custom plugin).
+- **Negative consequences**:
+  - These searches are the one exception to "every LLM call goes through
+    `llm_proxy`": `OPENROUTER_BALANCE_FLOOR` does not stop them and
+    `/tier` does not count them. A credit limit on the OpenRouter key does.
+  - The plugin lives in OpenClaw's state dir, so a fresh install needs one
+    command, and the plugin should move with the image. Without it the
+    gateway still starts and `web_search` says no provider is available.
+- **Reversibility**: HIGH. Set `tools.web.search.enabled` to `false`.
 
 ## TR-033: Missed messages are caught up, and an offline machine says so
 
@@ -1295,9 +1321,9 @@ is not built.
     `llm_proxy` strips that tag before matching the heartbeat marker.
   - The quiet reply is `NO_REPLY`: an empty reply could surface as a
     missing-answer notice.
-  - 2026.11.5+ installs provider plugins it infers from env (Perplexity
-    from `OPENROUTER_API_KEY`) with npm, so the read-only container needs
-    `npm_config_cache=/tmp/.npm`.
+  - `openclaw plugins install` and `doctor --fix` run npm, so the read-only
+    container needs `npm_config_cache=/tmp/.npm`. An ordinary start does
+    not install a plugin (TR-034).
   - A world-writable state dir stops the gateway at start ("No safe
     OpenClaw temp root").
   - The retired `agents.defaults.heartbeat.every: "0m"` was what stopped

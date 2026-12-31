@@ -193,6 +193,12 @@
     "fs": {
       "workspaceOnly": true
     },
+    "web": {
+      "search": {
+        "enabled": true,
+        "provider": "perplexity"
+      }
+    },
     "elevated": {
       "enabled": false
     }
@@ -216,6 +222,15 @@
         "config": {
           "dreaming": {
             "enabled": false
+          }
+        }
+      },
+      "perplexity": {
+        "enabled": true,
+        "config": {
+          "webSearch": {
+            "baseUrl": "https://openrouter.ai/api/v1",
+            "model": "perplexity/sonar"
           }
         }
       }

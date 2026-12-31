@@ -92,3 +92,40 @@ def test_secrets_plan_moves_the_token_out_of_state_and_leaves_env_files():
 def test_compose_mounts_the_secrets_plan_read_only():
     mount = "./openclaw/secrets-plan.json:/opt/secrets-plan.json:ro"
     assert mount in COMPOSE.read_text()
+
+
+def test_web_search_has_a_provider_when_an_agent_may_use_it():
+    """GIVEN agents whose allow list names web_search
+    THEN the template picks the provider and enables its plugin. Without
+    both, OpenClaw never registers the tool and the assistant answers
+    "Unknown tool id: web_search"."""
+    config = json.loads(TEMPLATE.read_text())
+    entries = config["agents"]["entries"]
+    users = [a for a, e in entries.items() if "web_search" in e["tools"]["allow"]]
+    assert {"max", "max-ops"} <= set(users)
+    search = config["tools"]["web"]["search"]
+    assert search == {"enabled": True, "provider": "perplexity"}
+    assert config["plugins"]["entries"]["perplexity"]["enabled"] is True
+
+
+def test_web_search_goes_through_openrouter_and_holds_no_key():
+    """GIVEN the search plugin's settings
+    THEN requests go to OpenRouter with the cheap model, and the key stays in
+    the container's OPENROUTER_API_KEY instead of openclaw.json."""
+    plugin = json.loads(TEMPLATE.read_text())["plugins"]["entries"]["perplexity"]
+    assert plugin["config"]["webSearch"] == {
+        "baseUrl": "https://openrouter.ai/api/v1",
+        "model": "perplexity/sonar",
+    }
+
+
+def test_documented_search_plugin_matches_the_pinned_image():
+    """GIVEN the plugin is installed by hand from the deployment guide
+    THEN the version there is the pinned OpenClaw version."""
+    image = next(
+        line.rsplit(":", 1)[1].strip()
+        for line in COMPOSE.read_text().splitlines()
+        if "ghcr.io/openclaw/openclaw:" in line
+    )
+    guide = (ROOT / "docs" / "DEPLOYMENT_GUIDE.md").read_text()
+    assert f"@openclaw/perplexity-plugin@{image}" in guide

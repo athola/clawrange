@@ -369,6 +369,26 @@ dir, and check out the previous commit. The old image also needs the old
 `openclaw.json` and `sync-heartbeat.sh`, so reverting only the pin is not
 enough.
 
+### Web search
+
+The assistant's `web_search` tool uses OpenClaw's Perplexity plugin through
+OpenRouter, with the `OPENROUTER_API_KEY` from `.env`. The config template
+selects it, but the plugin itself lives in OpenClaw's state dir and a start
+does not install it. Install it once, and again after an image bump, at the
+image's version:
+
+```bash
+docker exec -u node msp-openclaw node dist/index.js \
+  plugins install @openclaw/perplexity-plugin@2026.11.6
+docker restart msp-openclaw
+```
+
+A search costs about half a cent (December 2026 price). The assistant calls
+OpenRouter directly here, so `OPENROUTER_BALANCE_FLOOR` does not stop it: set
+a credit limit on the key at OpenRouter if you want a hard cap. To turn
+search off, set `tools.web.search.enabled` to `false` in
+`openclaw/config/openclaw.json` and restart.
+
 ### Moving the proxy token out of OpenClaw's state (one time)
 
 The template's proxy `apiKey` is an env SecretRef, so `openclaw.json`
@@ -455,5 +475,6 @@ Nothing inside OpenClaw stores the value, so a rotation is env only:
 | DigitalOcean droplet (1GB) | $6 |
 | Domain (annual / 12) | ~$1 |
 | OpenRouter API (20 msg/day) | $3-8 |
+| Web search (10 a day) | ~$2 |
 | Tailscale (free tier) | $0 |
-| **Total** | **$10-15/mo** |
+| **Total** | **$12-17/mo** |
