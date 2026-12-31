@@ -154,6 +154,13 @@ class TestUnusableRun:
             assert len(done["result"]) <= limit
             assert (f"cut, {size} characters in all" in done["result"]) is cut
 
+    def test_a_cut_answer_keeps_its_end(self, monkeypatch):
+        """The merged report comes last, after pages of progress notes."""
+        text = "note " * tome_bridge.MAX_RESULT_CHARS + "RANKED GAPS"
+        result = subprocess.CompletedProcess([], 0, stdout=text, stderr="")
+        done = self._run_one(monkeypatch, lambda cmd, **kw: result)
+        assert done["result"].endswith("RANKED GAPS")
+
 
 class TestProcessOneTask:
     """End-to-end of the per-task path with HTTP and subprocess mocked."""
